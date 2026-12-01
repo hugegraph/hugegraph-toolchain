@@ -91,6 +91,13 @@ formal measurements with `--baseline` in a dedicated Linux cgroup v2 with
 at most four CPUs and 5 GiB of memory. Keep the disposable fixture and runner
 in that cgroup. Run one group at a time and keep enough memory and disk reserve.
 
+The runner samples growth on the filesystems holding the fixture, temporary
+backup files, distributions and report. It requires 8 GiB free throughout and
+defaults to a 256 MiB growth stop limit. A formal run with verified extra disk
+headroom can set `--disk-growth-mib` explicitly, up to 1024 MiB. At startup the
+available space must cover the reserve and the selected growth limit. The
+report records the limit, starting free space and peak sampled growth.
+
 ## License
 
 HugeGraph-Tools is licensed under Apache 2.0 License.

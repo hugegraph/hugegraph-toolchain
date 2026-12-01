@@ -49,7 +49,8 @@ MEMORY_RESERVE = 2048 * MIB
 DISK_RESERVE = 8192 * MIB
 CGROUP_RESERVE = 512 * MIB
 CLI_BUDGET = 1024 * MIB
-DISK_BUDGET = 256 * MIB
+DEFAULT_DISK_GROWTH_MIB = 256
+MAX_BASELINE_DISK_GROWTH_MIB = 1024
 JAVA_OPTIONS = "-Xms64m -Xmx512m -XX:MaxDirectMemorySize=128m -XX:ActiveProcessorCount=2"
 SOURCE = "hugegraph"
 VERTEX_LABEL = "bench_person"
@@ -112,8 +113,13 @@ class Budget:
         self.filesystems = {path.stat().st_dev: path for path in paths}
         self.initial_free = {device: shutil.disk_usage(path).free
                              for device, path in self.filesystems.items()}
-        if min(self.initial_free.values()) < DISK_RESERVE + DISK_BUDGET:
-            raise RuntimeError("insufficient disk headroom above the 8 GiB reserve")
+        self.disk_growth_limit = args.disk_growth_mib * MIB
+        self.peak_disk_growth = 0
+        initial_free = min(self.initial_free.values())
+        if initial_free < DISK_RESERVE + self.disk_growth_limit:
+            raise RuntimeError(f"disk preflight has {initial_free // MIB} MiB free, "
+                               f"requires {(DISK_RESERVE + self.disk_growth_limit) // MIB} MiB "
+                               "including the 8 GiB reserve")
         if (os.cpu_count() or 1) - os.getloadavg()[0] < 2:
             raise RuntimeError("benchmark requires at least two approximately idle CPUs")
         self.limits = {}
@@ -185,8 +191,13 @@ class Budget:
                 raise RuntimeError("insufficient headroom above the 512 MiB cgroup memory reserve")
         for device, path in self.filesystems.items():
             free = shutil.disk_usage(path).free
-            if free < DISK_RESERVE or self.initial_free[device] - free > DISK_BUDGET:
-                raise RuntimeError("benchmark crossed the disk reserve or growth budget")
+            growth = self.initial_free[device] - free
+            self.peak_disk_growth = max(self.peak_disk_growth, growth)
+            if free < DISK_RESERVE:
+                raise RuntimeError(f"filesystem at {path} has {free // MIB} MiB free, below the 8 GiB reserve")
+            if growth > self.disk_growth_limit:
+                raise RuntimeError(f"filesystem at {path} grew by {growth / MIB:.1f} MiB, "
+                                   f"above the {self.disk_growth_limit // MIB} MiB stop limit")
         if child_group is not None:
             processes = (line.split() for line in output("ps", "-axo", "pgid=,rss=").splitlines())
             resident = sum(int(rss) * 1024 for group, rss in processes if int(group) == child_group)
@@ -484,6 +495,10 @@ def run(args):
             "tools_jvm_options": JAVA_OPTIONS,
             "limits": {"cgroup_cpu_quota": budget.cpu_quota,
                        "cgroup_memory_bytes": min(budget.limits.values(), default=None),
+                       "disk_reserve_bytes": DISK_RESERVE,
+                       "disk_growth_limit_bytes": budget.disk_growth_limit,
+                       "sampled_peak_disk_growth_bytes": budget.peak_disk_growth,
+                       "minimum_initial_disk_free_bytes": min(budget.initial_free.values()),
                        "outer_timeout_seconds": args.timeout},
             "workload": {"seed": args.seed, "input_sha256": hashes, "vertices": len(vertices),
                          "edges": len(edges), "backup_format": "json", "tools_threads": 2,
@@ -502,6 +517,8 @@ def main():
     parser.add_argument("--rows", type=int, default=8, help="vertices and edges per sample")
     parser.add_argument("--samples", type=int, default=2, help="measurements per format after one warmup")
     parser.add_argument("--seed", type=int, default=1729)
+    parser.add_argument("--disk-growth-mib", type=int, default=DEFAULT_DISK_GROWTH_MIB,
+                        help="sampled filesystem growth stop limit (default: 256 MiB)")
     parser.add_argument("--timeout", type=int, default=240, help="outer deadline in seconds")
     args = parser.parse_args()
     if not 2 <= args.rows <= (512 if args.baseline else 16):
@@ -510,6 +527,9 @@ def main():
         parser.error("--samples must be 2 for smoke or in [2, 5] for a baseline")
     if not 1 <= args.timeout <= 600:
         parser.error("--timeout must be in [1, 600]")
+    max_growth = MAX_BASELINE_DISK_GROWTH_MIB if args.baseline else DEFAULT_DISK_GROWTH_MIB
+    if not 1 <= args.disk_growth_mib <= max_growth:
+        parser.error(f"--disk-growth-mib must be in [1, {max_growth}] for the selected mode")
     args.deadline = time.monotonic() + args.timeout
 
     def timed_out(_signal, _frame):
