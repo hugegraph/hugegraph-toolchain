@@ -110,4 +110,6 @@ Request latencies time the public batch write call. Steady-state wall time also
 includes payload construction and response checks. Warmup, persistent ID
 verification, and graph cleanup are outside those measurements. Record the
 machine, JDK, SDK, Server version and backend with any baseline. Keep loopback
-and live-Server results separate.
+and live-Server results separate. The runner enables TCP_NODELAY on the JDK 17
+loopback fixture so a small response is not dominated by delayed ACKs. The
+report records this setting.

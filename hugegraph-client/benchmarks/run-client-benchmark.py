@@ -295,6 +295,7 @@ def publish_report(source, destination, args, peak_rss, rss_limit, disk_budget, 
         "os": platform.system(),
         "architecture": platform.machine(),
         "baseline": args.baseline,
+        "loopback_tcp_nodelay": args.mode == "loopback",
         "archive_sha256": args.archive_sha256.lower() if args.archive_sha256 else None,
         "sampled_peak_group_rss_bytes": peak_rss,
         "sampled_rss_stop_bytes": rss_limit,
@@ -332,12 +333,16 @@ def run(args, temporary):
     test = "disposableServer" if is_server else "loopback"
     cpu_option = f"-XX:ActiveProcessorCount={CPU_COUNT}"
     client_jvm = f"{CLIENT_JVM} {cpu_option}"
+    test_jvm = client_jvm
+    if not is_server:
+        # The tiny HTTP response otherwise measures delayed ACKs in the JDK fixture.
+        test_jvm += " -Dsun.net.httpserver.nodelay=true"
     report_dir = temporary / "reports"
     report_dir.mkdir()
     maven_args = [
         maven, "-B", "-o", "-ntp", "-pl", "hugegraph-client",
         f"-Dtest=ClientBatchBenchmark#{test}",
-        f"-DargLine={client_jvm}",
+        f"-DargLine={test_jvm}",
         f"-Dhugegraph.bench.reportDir={report_dir}",
         f"-Dhugegraph.bench.batchSize={args.batch_size}",
         f"-Dhugegraph.bench.warmup={args.warmup}",
