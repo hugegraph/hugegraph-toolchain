@@ -49,6 +49,7 @@ source in both formats, and restores each archive to a separately created
 empty graph. It compares Schema definitions and typed data by direct REST
 reads. It also restores historical files and checks the real CLI exit code
 and resulting partial graph for a malformed edge record.
+Tools CI also runs this check when Loader runtime or CLI packaging inputs change.
 
 The test checks the fixture process and empty Schema before the first write.
 It drops only the target graphs it created and clears only its verified source

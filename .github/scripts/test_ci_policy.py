@@ -107,8 +107,25 @@ class PolicyTest(unittest.TestCase):
     def test_dependency_expansion(self):
         self.assertEqual({"client", "loader", "tools", "spark", "hubble"},
                          policy.select("toolchain", ["hugegraph-client/src/A.java"]))
-        self.assertEqual({"loader", "hubble"}, policy.select("toolchain", ["hugegraph-loader/src/A.java"]))
         self.assertEqual({"server", "pd", "store", "hstore", "cluster"}, policy.select("server", ["hugegraph-server/A.java"]))
+
+    def test_packaged_loader_inputs_select_tools_round_trip(self):
+        for path in ["hugegraph-loader/src/main/java/org/apache/hugegraph/loader/HugeGraphLoader.java",
+                     "hugegraph-loader/pom.xml", "hugegraph-loader/assembly/descriptor/assembly.xml",
+                     "hugegraph-loader/assembly/static/bin/hugegraph-loader.sh",
+                     "hugegraph-loader/assembly/static/conf/log4j2.xml"]:
+            with self.subTest(path=path):
+                plan = self.pr_plan([path])
+                self.assertEqual({"loader", "hubble", "tools"}, set(plan["selected"]))
+                self.assertIn("tools", plan["expected"])
+                self.assertEqual([path], plan["selectionReasons"]["tools"])
+
+        for path in ["hugegraph-loader/src/test/python/loader_cli_recovery.py",
+                     "hugegraph-loader/benchmarks/run-loader-benchmark.py",
+                     "hugegraph-loader/assembly/static/bin/hugegraph-spark-loader.sh"]:
+            with self.subTest(path=path):
+                self.assertEqual({"loader", "hubble"}, policy.select("toolchain", [path]))
+        self.assertEqual(set(), policy.select("toolchain", ["hugegraph-loader/README.md"]))
 
     def test_image_selection_is_separate_from_module_dependencies(self):
         for path in ["hugegraph-client/src/A.java", "hugegraph-loader/src/A.java",
