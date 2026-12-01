@@ -48,6 +48,7 @@ DISK_RESERVE = 8 * 1024 * MIB
 LOADER_BUDGET = 1024 * MIB
 CGROUP_RESERVE = 512 * MIB
 MAX_DISK_GROWTH = 512 * MIB
+CLEANUP_TIMEOUT = 10
 JVM_OPTS = "-Xms64m -Xmx512m -XX:MaxDirectMemorySize=128m -XX:ActiveProcessorCount=2"
 HOST = "127.0.0.1"
 PORT = 8080
@@ -55,6 +56,10 @@ MAX_RESPONSE = 256 * 1024
 VERTEX_LABEL = "bench_loader_vertex"
 EDGE_LABEL = "bench_loader_edge"
 SCHEMA_KEYS = ("propertykeys", "vertexlabels", "edgelabels", "indexlabels")
+
+
+class LoaderShutdownError(RuntimeError):
+    """A Loader process group could still be writing to the fixture."""
 
 
 def command_output(*args, optional=False):
@@ -272,9 +277,22 @@ class Fixture:
                 raise RuntimeError("benchmark requires an empty fixture graph")
 
     def clear(self):
-        query = urlencode({"confirm_message": "I'm sure to delete all data"})
-        self.request("DELETE", f"{self.graph}/clear?{query}")
-        self.check_empty()
+        def timed_out(_signal, _frame):
+            raise TimeoutError("fixture cleanup deadline expired")
+
+        previous_handler = signal.signal(signal.SIGALRM, timed_out)
+        signal.setitimer(signal.ITIMER_REAL, CLEANUP_TIMEOUT)
+        try:
+            query = urlencode({"confirm_message": "I'm sure to delete all data"})
+            self.request("DELETE", f"{self.graph}/clear?{query}")
+            self.check_empty()
+        except (KeyboardInterrupt, OSError, RuntimeError, ValueError, KeyError,
+                subprocess.SubprocessError) as error:
+            raise RuntimeError("fixture cleanup could not be verified. Stop and restart the owned "
+                               f"Server before retrying: {error}") from error
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
 
     def rows(self, kind, expected_count, budget):
         page = ""
@@ -376,6 +394,10 @@ def stop_loader(process):
     except ProcessLookupError:
         pass
     process.wait(timeout=5)
+    rows = command_output("ps", "-axo", "pgid=,stat=").splitlines()
+    if any(int(group) == process.pid and not status.startswith("Z")
+           for group, status in (row.split() for row in rows)):
+        raise RuntimeError("a Loader process is still running")
 
 
 def guard_loader_rss(group):
@@ -399,10 +421,12 @@ def measure_loader(launcher, directory, args, budget, env):
     budget.check()
     started = time.monotonic()
     with (directory / "loader.log").open("wb") as log:
-        process = subprocess.Popen(command, cwd=directory, env=env, stdout=log,
-                                   stderr=subprocess.STDOUT, start_new_session=True,
-                                   preexec_fn=child_limits)
+        process = None
+        failure = None
         try:
+            process = subprocess.Popen(command, cwd=directory, env=env, stdout=log,
+                                       stderr=subprocess.STDOUT, start_new_session=True,
+                                       preexec_fn=child_limits)
             next_check = started
             while True:
                 waited, status, usage = os.wait4(process.pid, os.WNOHANG)
@@ -418,8 +442,24 @@ def measure_loader(launcher, directory, args, budget, env):
                     guard_loader_rss(process.pid)
                     next_check = now + 0.5
                 time.sleep(0.05)
+        except BaseException as error:
+            failure = error
+            if process is None and isinstance(error, KeyboardInterrupt):
+                raise LoaderShutdownError("Loader launch was interrupted before its process group "
+                                          "could be verified. Stop any owned Loader processes and "
+                                          "restart the owned Server before retrying.") from error
+            raise
         finally:
-            stop_loader(process)
+            if process is not None:
+                try:
+                    stop_loader(process)
+                except (KeyboardInterrupt, OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    message = ("Loader shutdown could not be verified. Check for remaining owned "
+                               f"Loader processes in group {process.pid} and restart the owned "
+                               f"Server before retrying: {error}")
+                    if failure is not None:
+                        raise LoaderShutdownError(f"{failure}\n{message}") from failure
+                    raise LoaderShutdownError(message) from error
     if process.returncode != 0:
         raise RuntimeError(f"Loader exited with status {process.returncode}")
     peak_rss = usage.ru_maxrss * (1024 if platform.system() == "Linux" else 1)
@@ -458,9 +498,21 @@ def run(args):
             directory.mkdir()
             write_config(directory, work)
             fixture.check_empty()
-            elapsed, peak_rss = measure_loader(launcher, directory, args, budget, env)
-            verify_graph(fixture, vertices, edges, budget)
-            fixture.clear()
+            failure = None
+            try:
+                elapsed, peak_rss = measure_loader(launcher, directory, args, budget, env)
+                verify_graph(fixture, vertices, edges, budget)
+            except BaseException as error:
+                failure = error
+                raise
+            finally:
+                if not isinstance(failure, LoaderShutdownError):
+                    try:
+                        fixture.clear()
+                    except RuntimeError as cleanup_error:
+                        if failure is None:
+                            raise
+                        print(cleanup_error, file=sys.stderr)
             budget.check()
             sample = {"wall_seconds": elapsed, "loader_peak_rss_bytes": peak_rss,
                       "vertices": len(vertices), "edges": len(edges),

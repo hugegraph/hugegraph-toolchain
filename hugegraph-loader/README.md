@@ -297,8 +297,11 @@ The benchmark generates seeded CSV vertices and JSON Lines edges, warms up
 once, then repeats the CLI under the same limits. Each sample records elapsed
 wall time, records per second, and the Loader process's peak RSS. Typed
 vertices and edges are verified after timing. Fixture cleanup and validation
-are outside the measurement. The runner writes the JSON report after all
-samples pass.
+are outside the measurement. The runner attempts bounded fixture cleanup after
+each sample, including failed samples, once the Loader process group has
+stopped. If shutdown or cleanup cannot be verified, follow the diagnostic and
+restart the owned Server before retrying. The runner writes the JSON report
+after all samples and their cleanup checks pass.
 
 Formal runs require `--baseline` and a dedicated Linux cgroup v2 with
 CPU and RAM limits. Start the Server and runner in that same cgroup. The
