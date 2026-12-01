@@ -204,7 +204,7 @@ def progress(work, stage, totals, offsets, edge_offset=None, source="people"):
     if edge_offset is not None:
         edge = inputs["edges"]
         equal({}, edge["loading_items"], stage + " pending edge files")
-        equal([["edges.jsonl", edge_offset]],
+        equal([["edges.json", edge_offset]],
               [[item["name"], item["offset"]] for item in edge["loaded_items"].values()],
               stage + " confirmed edge offset")
     return {item["name"]: (item["last_modified"], item["checksum"])
@@ -231,7 +231,7 @@ def verify_recovery(distribution, fixture_root, work):
         item["input"]["path"] = str(work / suffix)
     mapping.write_text(json.dumps(config))
     original = {file.name: (file.stat().st_mtime_ns, hashlib.sha256(file.read_bytes()).hexdigest())
-                for file in [*(work / "people").glob("*.csv"), work / "edges.jsonl"]}
+                for file in [*(work / "people").glob("*.csv"), work / "edges.json"]}
     expected_vertices = [["a", "cli_person", {"age": 20}], ["b", "cli_person", {"age": 21}]]
     expected_edge = ["b", "c", "cli_knows", {"weight": 1.25}]
 
@@ -283,7 +283,7 @@ def verify_recovery(distribution, fixture_root, work):
             progress(work, "replay", (1, 0), {"people.error": ["loaded_items", 2]},
                      source="struct/failure-data")
             equal(original, {file.name: (file.stat().st_mtime_ns, hashlib.sha256(file.read_bytes()).hexdigest())
-                             for file in [*(work / "people").glob("*.csv"), work / "edges.jsonl"]},
+                             for file in [*(work / "people").glob("*.csv"), work / "edges.json"]},
                   "source files unchanged")
             print(f"Loader CLI failure, resume and replay verified on HugeGraph {version}")
         finally:
