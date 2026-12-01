@@ -31,6 +31,7 @@ import org.junit.runners.Suite;
         EdgeTest.class,
         BatchInsertTest.class,
         GraphManagerTest.class,
+        GraphBatchCompatibilityTest.class,
         GraphModeTest.class,
         AuthManagerTest.class,
         TraverserManagerTest.class,
