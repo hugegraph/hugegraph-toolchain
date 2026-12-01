@@ -254,6 +254,58 @@ Server 1.7 compatibility CI uses the pinned official ASF 1.7.0 binary archive. T
 
 See the [Flink CDC Java 17 validation](docs/flink-cdc-java17.md) for its current limits and launcher syntax.
 
-## 5. License
+## 5. CLI recovery verification
+
+Use JDK 17 and a disposable, empty Server fixture started by the
+[Loader CI](../.github/workflows/loader-ci.yml) setup. Run against the official
+1.7.0 archive or the Server built from the pinned candidate source. Python 3,
+Bash, Maven and `lsof` are required. Set `RUNNER_TEMP` to a new fixture
+directory before launching the Server. Keep the Server and the verification
+command in the same execution session. When packaging with the candidate
+SDK, use the verified candidate Maven repository and its validation mode:
+
+```sh
+mvn -pl hugegraph-client,hugegraph-loader -am -DskipTests \
+    -Dmaven.javadoc.skip=true -Dmaven.repo.local="$CANDIDATE_M2" \
+    -Dsdk.validation.mode=candidate package -ntp
+python3 hugegraph-loader/src/test/python/loader_cli_recovery.py \
+    --distribution hugegraph-loader/apache-hugegraph-loader-1.8.0 \
+    --fixture-root "$RUNNER_TEMP"
+```
+
+The script launches the assembled CLI in three separate processes. A malformed
+CSV row interrupts the first run. The next run resumes from the saved offset
+and loads the remaining vertex and JSON Lines edge. A final run imports the
+corrected failure record. The test checks exit codes, offsets and file
+identity, graph contents, and the REST write attempts that an upsert could
+otherwise hide. It verifies the fixture process before writing or clearing the
+test graph. Use `--work-dir /path/to/new/directory` to retain logs and progress
+files for troubleshooting. Stop the owned Server fixture when done.
+
+## 6. Optional Loader benchmark
+
+Run the packaged Loader against a dedicated empty Server as described above.
+Start with a small run:
+
+```sh
+python3 hugegraph-loader/benchmarks/run-loader-benchmark.py \
+    --distribution hugegraph-loader/apache-hugegraph-loader-1.8.0 \
+    --fixture-root "$RUNNER_TEMP" --rows 2 --output /path/to/new-report.json
+```
+
+The benchmark generates seeded CSV vertices and JSON Lines edges, warms up
+once, then repeats the CLI under the same limits. Each sample records elapsed
+wall time, records per second, and the Loader process's peak RSS. Typed
+vertices and edges are verified after timing. Fixture cleanup and validation
+are outside the measurement. The runner writes the JSON report after all
+samples pass.
+
+Formal runs require `--baseline` and a dedicated Linux cgroup v2 with
+CPU and RAM limits. Start the Server and runner in that same cgroup. The
+runner checks host and cgroup memory, monitors disk usage, and bounds input
+size, JVM heap, parser and insert concurrency, and run time. Keep a single
+benchmark active and use a new report path for each workload.
+
+## 7. License
 
 hugegraph-loader is licensed under Apache 2.0 License.
