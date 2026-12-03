@@ -271,6 +271,7 @@
       "detail_loading": "Loading the current graph details.",
       "detail_load_failed": "Graph details could not be loaded. Retry before saving changes.",
       "detail_retry": "Retry graph details",
+      "permission_pending": "Graph management permissions have not been confirmed. Saving is temporarily unavailable.",
       "schema": "Graph Schema",
       "sample_hlm": "Red Chamber Demo Graph",
       "sample_rank": "Tiny Movie Rank Demo",

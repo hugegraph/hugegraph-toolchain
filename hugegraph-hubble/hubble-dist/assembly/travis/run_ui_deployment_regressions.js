@@ -32,6 +32,7 @@ const REQUIRED_CHECKS = Object.freeze([
     'late GraphSpace details cannot overwrite a newly opened editor',
     'Graph context switches via actual header selectors',
     'graph alias editing preserves its draft and ignores old graph details',
+    'graph alias save survives permission revalidation and refreshes after closure',
     'partial import failure shows acknowledged writes and recovery guidance',
     'unloaded Vermeer statistics gives a scoped graph compute entry',
     'core query actions are usable at desktop and compact widths',
@@ -84,7 +85,7 @@ const screenshotNames = new Set([
     'operations-mobile-320', 'operations-mobile-375',
     'operations-mobile-compute-320', 'operations-mobile-compute-375',
     'graphspace-anonymous', 'import-write-metrics', 'datasource-creator',
-    'graph-alias-draft-recovered', 'failure',
+    'graph-alias-draft-recovered', 'graph-alias-permission-pending', 'failure',
 ].map(name => `${name}.png`));
 function main({outputDir, env = process.env, argv = process.argv.slice(2), spawn = spawnSync,
     log = console.error} = {}) {

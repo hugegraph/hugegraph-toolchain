@@ -626,6 +626,139 @@ async function main() {
                 await page.unroute(graphUrl, graphRoute);
             }
         });
+        await check('graph alias save survives permission revalidation and refreshes after closure', async () => {
+            const graphUrl = /\/api\/v1\.3\/graphspaces\/DEFAULT\/graphs\/(?:hugegraph|default_only)(?:\/get)?$/;
+            const listUrl = /\/api\/v1\.3\/graphspaces\/DEFAULT\/graphs(?:\?|$)/;
+            const authUrl = '**/api/v1.3/auth/context';
+            const permission = Promise.withResolvers();
+            const refreshPermission = Promise.withResolvers();
+            const revocation = Promise.withResolvers();
+            const saved = Promise.withResolvers();
+            const attempts = [];
+            let storedAlias = '记忆图';
+            let graphListReads = 0;
+            let authGate;
+            const graphRoute = async route => {
+                const request = route.request();
+                const parts = new URL(request.url()).pathname.split('/');
+                if (request.method() === 'GET' && parts.at(-1) === 'get') {
+                    const name = parts.at(-2);
+                    return route.fulfill({status: 200, json: {status: 200, data: {name, nickname: name}}});
+                }
+                if (request.method() !== 'PUT') return route.fallback();
+                attempts.push({graph: parts.at(-1), ...request.postDataJSON()});
+                if (attempts.length !== 2) {
+                    return route.fulfill({status: 403, json: {status: 403, message: '权限需要重新确认'}});
+                }
+                await saved.promise;
+                storedAlias = request.postDataJSON().nickname;
+                return route.fulfill({status: 200, json: {status: 200}});
+            };
+            const isGraphList = request => listUrl.test(request.url()) && new URL(request.url()).searchParams.has('page_no');
+            const listRoute = route => {
+                if (isGraphList(route.request())) graphListReads++;
+                return route.fulfill({status: 200, json: {status: 200, data: pageResult(
+                    graphsBySpace.DEFAULT.map(item => item.name === 'hugegraph' ? {...item, nickname: storedAlias} : item),
+                    new URL(route.request().url()).searchParams.get('selected')
+                )}});
+            };
+            const authRoute = async route => {
+                const gate = authGate;
+                if (!gate) return route.fallback();
+                await gate.promise;
+                if (gate === revocation) {
+                    return route.fulfill({status: 403, json: {status: 403, message: '图管理权限已失效'}});
+                }
+                return route.fallback();
+            };
+            const edit = async cardName => {
+                await page.getByRole('button', {name: new RegExp(cardName + '.*更多操作')}).click();
+                await page.getByRole('menuitem', {name: '编辑', exact: true}).click();
+            };
+            await page.route(graphUrl, graphRoute);
+            await page.route(listUrl, listRoute);
+            await page.route(authUrl, authRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                await edit('记忆图');
+                const dialog = page.getByRole('dialog', {name: '编辑图'});
+                const confirm = dialog.getByRole('button', {name: /确\s*定/});
+                const alias = dialog.locator('input#nickname');
+                const pending = dialog.getByText('图管理权限尚未确认，暂时无法保存。', {exact: true});
+                await waitForInputValue(page, alias, '记忆图');
+                await alias.fill('权限恢复后保存');
+                authGate = permission;
+                const rechecking = page.waitForRequest(authUrl);
+                await confirm.click();
+                await rechecking;
+                await pending.waitFor();
+                assert(await confirm.isDisabled());
+                assert.equal(await alias.inputValue(), '权限恢复后保存');
+                assert.equal(attempts.length, 1);
+                await page.locator('.ant-message-error').first().waitFor({state: 'hidden'});
+                await screenshot(page, 'graph-alias-permission-pending');
+                authGate = null;
+                permission.resolve();
+                await pending.waitFor({state: 'hidden'});
+
+                const retry = page.waitForRequest(request => request.method() === 'PUT' && request.url().endsWith('/graphs/hugegraph'));
+                await confirm.click();
+                await retry;
+                // Ant Design ignores Cancel while confirmLoading is active; changing spaces closes the old editor.
+                const switchSpace = space => page.evaluate(name => {
+                    history.pushState(history.state, '', '/graphspace/' + name);
+                    dispatchEvent(new PopStateEvent('popstate', {state: history.state}));
+                }, space);
+                await switchSpace('soc_graph');
+                await page.getByRole('button', {name: /测试图.*更多操作/}).waitFor();
+                await dialog.waitFor({state: 'hidden'});
+                await switchSpace('DEFAULT');
+                await edit('默认空间专属图');
+                await waitForInputValue(page, alias, '默认空间专属图');
+                await alias.fill('另一张图的草稿');
+
+                authGate = refreshPermission;
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await pending.waitFor();
+                const acknowledged = page.waitForResponse(response => response.request().method() === 'PUT' &&
+                    response.url().endsWith('/graphs/hugegraph'));
+                const readsWhilePending = graphListReads;
+                saved.resolve();
+                assert.equal((await acknowledged).status(), 200);
+                await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                assert.equal(graphListReads, readsWhilePending);
+                assert.equal(await alias.inputValue(), '另一张图的草稿');
+
+                const refreshed = page.waitForResponse(response => isGraphList(response.request()));
+                authGate = null;
+                refreshPermission.resolve();
+                await (await refreshed).finished();
+                assert.equal(graphListReads, readsWhilePending + 1);
+                await page.getByRole('button', {name: /权限恢复后保存.*更多操作/}).waitFor();
+                assert.equal(await alias.inputValue(), '另一张图的草稿');
+                assert.equal(await dialog.locator('input#graph').inputValue(), 'default_only');
+                assert.deepEqual(attempts, [
+                    {graph: 'hugegraph', nickname: '权限恢复后保存'},
+                    {graph: 'hugegraph', nickname: '权限恢复后保存'},
+                ]);
+
+                authGate = revocation;
+                await confirm.click();
+                await pending.waitFor();
+                revocation.resolve();
+                await dialog.waitFor({state: 'hidden'});
+                assert.equal(attempts.length, 3);
+            }
+            finally {
+                permission.resolve();
+                refreshPermission.resolve();
+                revocation.resolve();
+                saved.resolve();
+                await page.unroute(authUrl, authRoute);
+                await page.unroute(graphUrl, graphRoute);
+                await page.unroute(listUrl, listRoute);
+            }
+        });
         await check('partial import failure shows acknowledged writes and recovery guidance', async () => {
             await page.goto(base + '/gremlin/DEFAULT/hugegraph');
             const upload = page.locator('input[type=file]');

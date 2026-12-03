@@ -271,6 +271,7 @@
       "detail_loading": "正在加载当前图详情。",
       "detail_load_failed": "暂时无法加载图详情，请重试后再保存。",
       "detail_retry": "重试图详情",
+      "permission_pending": "图管理权限尚未确认，暂时无法保存。",
       "schema": "Graph Schema",
       "sample_hlm": "红楼梦 Demo 图",
       "sample_rank": "迷你电影 Rank Demo",

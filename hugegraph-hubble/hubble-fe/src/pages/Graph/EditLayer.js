@@ -51,6 +51,8 @@ const prefillAlias = (form, value) => {
     }
 };
 
+const allowSubmission = () => true;
+
 const cloneAlias = (graph, nickname, suffix) => {
     // A Server nickname can contain punctuation the frontend form does not accept.
     const usableAlias = typeof nickname === 'string' &&
@@ -78,6 +80,8 @@ const EditLayer = ({
     graphspace,
     graph,
     nickname,
+    submitDisabled = false,
+    isSubmissionAllowed = allowSubmission,
     validateForm = validateGraphFields,
 }) => {
     const [schemaList, setSchemaList] = useState([]);
@@ -205,7 +209,7 @@ const EditLayer = ({
 
     const onFinish = useCallback(async () => {
         const request = detailRequest.current;
-        if (graph && detailStatus !== 'ready') {
+        if (submitDisabled || !isSubmissionAllowed() || (graph && detailStatus !== 'ready')) {
             return;
         }
         if (graph && (form.getFieldValue('nickname') ?? '') === initialAlias) {
@@ -220,7 +224,7 @@ const EditLayer = ({
             message.error(t('common.msg.operation_failed'));
             return;
         }
-        if (!values || (graph && detailRequest.current !== request)) {
+        if (!values || !isSubmissionAllowed() || (graph && detailRequest.current !== request)) {
             return;
         }
         setLoading(true);
@@ -232,6 +236,9 @@ const EditLayer = ({
                 {nickname: values.nickname},
                 PAGE_ERROR_CONFIG
             ).then(res => {
+                if (res.status === 200) {
+                    refresh();
+                }
                 if (detailRequest.current !== request) {
                     return;
                 }
@@ -239,7 +246,6 @@ const EditLayer = ({
                 if (res.status === 200) {
                     message.success(t('graph.form.update_success'));
                     onCancel();
-                    refresh();
                     return;
                 }
                 message.error(res.message);
@@ -349,10 +355,12 @@ const EditLayer = ({
         graph,
         graphspace,
         initialAlias,
+        isSubmissionAllowed,
         onCancel,
         pdMode,
         refresh,
         schemaList,
+        submitDisabled,
         t,
         validateForm,
     ]);
@@ -385,9 +393,10 @@ const EditLayer = ({
             width={600}
             onOk={onFinish}
             confirmLoading={loading}
-            okButtonProps={{disabled: Boolean(graph && detailStatus !== 'ready')}}
+            okButtonProps={{disabled: submitDisabled || Boolean(graph && detailStatus !== 'ready')}}
             mask={{closable: false}}
         >
+            {submitDisabled && <p role='status'>{t('graph.form.permission_pending')}</p>}
             {graph && detailStatus === 'loading' && (
                 <p role='status'>{t('graph.form.detail_loading')}</p>
             )}
@@ -595,7 +604,10 @@ const ViewLayer = ({visible, onCancel, graphspace, graph}) => {
     );
 };
 
-const CloneLayer = ({open, onCancel, refresh, graphspace, graph, nickname}) => {
+const CloneLayer = ({
+    open, onCancel, refresh, graphspace, graph, nickname,
+    submitDisabled = false, isSubmissionAllowed = allowSubmission,
+}) => {
     const [form] = Form.useForm();
     const [loading, setLoading] = useState(false);
     const generation = useRef(0);
@@ -619,6 +631,7 @@ const CloneLayer = ({open, onCancel, refresh, graphspace, graph, nickname}) => {
     }, [open, graphspace, graph, nickname, form, t]);
 
     const handleClone = async () => {
+        if (submitDisabled || !isSubmissionAllowed()) return;
         const requestGeneration = generation.current;
         let values;
         try {
@@ -627,7 +640,7 @@ const CloneLayer = ({open, onCancel, refresh, graphspace, graph, nickname}) => {
         catch {
             return;
         }
-        if (requestGeneration !== generation.current) return;
+        if (requestGeneration !== generation.current || !isSubmissionAllowed()) return;
         setLoading(true);
         try {
             const res = await api.manage.cloneGraph(graphspace, graph, {
@@ -654,7 +667,9 @@ const CloneLayer = ({open, onCancel, refresh, graphspace, graph, nickname}) => {
 
     return (
         <Modal open={open} onCancel={onCancel} title={t('graph.clone.title')}
-            width={600} onOk={handleClone} confirmLoading={loading} destroyOnHidden>
+            width={600} onOk={handleClone} confirmLoading={loading} destroyOnHidden
+            okButtonProps={{disabled: submitDisabled}}>
+            {submitDisabled && <p role='status'>{t('graph.form.permission_pending')}</p>}
             <Alert type='info' showIcon title={t('graph.clone.schema_only')} />
             <Form form={form} labelCol={{span: 6}} preserve={false}>
                 <Form.Item label={t('graph.clone.name')} name='name'

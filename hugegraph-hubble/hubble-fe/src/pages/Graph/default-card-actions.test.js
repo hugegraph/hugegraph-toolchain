@@ -24,6 +24,7 @@ import {clearOlapTasks, recordOlapTask, useOlapTasks} from '../../modules/algori
 
 let mockAuthContext;
 let mockGraphspace;
+let mockEditorRefresh;
 
 jest.mock('../../auth/AuthContext', () => ({
     useAuthContext: () => mockAuthContext,
@@ -55,9 +56,14 @@ jest.mock('../../api', () => ({
 }));
 
 jest.mock('./EditLayer', () => ({
-    EditLayer: ({visible, graphspace, graph, nickname}) => visible
-        ? <div data-testid='edit-layer'>{[graphspace, graph, nickname].join('/')}</div>
-        : null,
+    EditLayer: ({visible, graphspace, graph, nickname, refresh, submitDisabled}) => {
+        if (!visible) return null;
+        mockEditorRefresh = refresh;
+        return <div data-testid='edit-layer'>
+            {[graphspace, graph, nickname].join('/')}
+            <button disabled={submitDisabled}>submit graph change</button>
+        </div>;
+    },
     ViewLayer: () => null,
     CloneLayer: ({open, graph}) => open ? <div data-testid='clone-layer'>{graph}</div> : null,
 }));
@@ -104,6 +110,7 @@ beforeAll(installMatchMedia);
 beforeEach(() => {
     jest.clearAllMocks();
     mockGraphspace = 'space';
+    mockEditorRefresh = undefined;
     clearOlapTasks();
     installMatchMedia();
     sessionStorage.setItem('hubble_config_', JSON.stringify({
@@ -233,6 +240,102 @@ test('closes the selected editor on a route change even when both spaces have th
     await waitFor(() => expect(screen.getByText('Destination alias')).toBeInTheDocument());
     await edit();
     expect(screen.getByTestId('edit-layer')).toHaveTextContent('other/shared/Destination alias');
+});
+
+test('keeps the selected editor during permission revalidation and closes on confirmed denial', async () => {
+    const allowed = mockAuthContext;
+    const view = render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+    const submit = () => screen.getByRole('button', {name: 'submit graph change'});
+    expect(submit()).toBeEnabled();
+
+    mockAuthContext = {context: null, loading: true};
+    view.rerender(<Graph />);
+    expect(screen.getByTestId('edit-layer')).toHaveTextContent('space/default-graph');
+    expect(submit()).toBeDisabled();
+
+    mockAuthContext = allowed;
+    view.rerender(<Graph />);
+    expect(submit()).toBeEnabled();
+
+    mockAuthContext = {context: {role: 'USER', scopes: {}}};
+    view.rerender(<Graph />);
+    expect(screen.queryByTestId('edit-layer')).not.toBeInTheDocument();
+});
+
+test('does not refresh the newly selected space from a completed edit in the old space', async () => {
+    const view = render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+    const oldRefresh = mockEditorRefresh;
+    mockGraphspace = 'other';
+    view.rerender(<Graph />);
+    await waitFor(() => expect(api.manage.getGraphList).toHaveBeenCalledTimes(2));
+
+    await act(async () => oldRefresh());
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+    {status: 403},
+    {data: {status: 401}},
+    {response: {status: 403}},
+    {response: {status: 200, data: {status: 403}}},
+])('keeps a draft after a transport failure but closes it for settled auth rejection %j', async error => {
+    const view = render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+    mockAuthContext = {context: null, loading: false, error: {response: {status: 503}}};
+    view.rerender(<Graph />);
+    expect(screen.getByTestId('edit-layer')).toBeInTheDocument();
+    expect(screen.getByRole('button', {name: 'submit graph change'})).toBeDisabled();
+
+    mockAuthContext = {context: null, loading: false, error};
+    view.rerender(<Graph />);
+    expect(screen.queryByTestId('edit-layer')).not.toBeInTheDocument();
+});
+
+test('coalesces queued and batched edit refreshes without losing a list reload', async () => {
+    const allowed = mockAuthContext;
+    const view = render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+    const refresh = mockEditorRefresh;
+    mockAuthContext = {context: null, loading: true};
+    view.rerender(<Graph />);
+    await act(async () => {
+        refresh();
+        refresh();
+    });
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
+
+    mockAuthContext = allowed;
+    view.rerender(<Graph />);
+    await waitFor(() => expect(api.manage.getGraphList).toHaveBeenCalledTimes(2));
+    await act(async () => {
+        refresh();
+        refresh();
+    });
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(3);
+});
+
+test.each(['denial', 'identity'])('discards an old queued list refresh after %s', async reason => {
+    const allowed = {...mockAuthContext, identityEpoch: 1};
+    mockAuthContext = allowed;
+    const view = render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+    const refresh = mockEditorRefresh;
+    mockAuthContext = {context: null, loading: true, identityEpoch: 1};
+    view.rerender(<Graph />);
+    await act(async () => refresh());
+
+    if (reason === 'denial') {
+        mockAuthContext = {context: null, loading: false, identityEpoch: 1, error: {status: 403}};
+        view.rerender(<Graph />);
+        mockAuthContext = allowed;
+    }
+    else {
+        mockAuthContext = {...allowed, identityEpoch: 2};
+    }
+    await act(async () => view.rerender(<Graph />));
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
 });
 
 test('keeps clone disabled when graph creation exists but schema cloning is unsupported', async () => {

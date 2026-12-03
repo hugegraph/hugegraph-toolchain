@@ -35,7 +35,7 @@ import {
     Tooltip,
     Empty,
 } from 'antd';
-import {useState, useEffect, useCallback} from 'react';
+import {useState, useEffect, useCallback, useLayoutEffect, useRef} from 'react';
 import {useTranslation} from 'react-i18next';
 import {CloneLayer, EditLayer, ViewLayer} from './EditLayer';
 import {PlusOutlined} from '@ant-design/icons';
@@ -58,6 +58,14 @@ import {TopbarPageContextSlot} from '../../components/Topbar/PageContextSlot';
 import {useAuthContext} from '../../auth/AuthContext';
 import {useGraphspaceAccess} from '../../auth/graphspaceAccess';
 import {clearOlapTasksForGraph} from '../../modules/algorithm/olapTaskRegistry';
+
+const matchesGraphScope = (selection, graphspace, identityEpoch) => (
+    selection && selection.graphspace === graphspace && selection.identityEpoch === identityEpoch
+);
+
+const isAuthRejected = error => [
+    error?.status, error?.data?.status, error?.response?.status, error?.response?.data?.status,
+].some(status => [401, 403].includes(Number(status)));
 
 const GraphRowAction = ({onAction, graph, children}) => {
     const handleClick = useCallback(() => onAction(graph), [graph, onAction]);
@@ -99,7 +107,7 @@ const Graph = () => {
     const [viewLayer, setViewLayer] = useState(false);
     const [selectGraph, setSelectGraph] = useState('');
     const [listType, setListType] = useState('image');
-    const [refresh, setRefresh] = useState(false);
+    const [listRevision, setListRevision] = useState(0);
     const [pagination, setPagination] = useState({current: 1, pageSize: 11});
     const {current: page, pageSize} = pagination;
     const [loading, setLoading] = useState(false);
@@ -115,9 +123,12 @@ const Graph = () => {
     const cloneUnavailableHint = t('graph.clone.unavailable');
     const graphDefaultMutationEnabled = isGraphDefaultMutationEnabled(pdMode);
     const {canManage, canWrite} = useGraphspaceAccess(graphspace);
-    const {context: authContext, identityEpoch} = useAuthContext();
-    const activeEditor = canManage && graphEditor?.graphspace === graphspace &&
-        graphEditor?.identityEpoch === identityEpoch ? graphEditor : null;
+    const {context: authContext, error: authError, loading: authLoading, identityEpoch} = useAuthContext();
+    const graphAccessPending = !authContext && (authLoading || !isAuthRejected(authError));
+    const activeEditor = (graphAccessPending || canManage) &&
+        matchesGraphScope(graphEditor, graphspace, identityEpoch) ? graphEditor : null;
+    const currentGraphAccess = useRef(null);
+    const pendingGraphRefresh = useRef(null);
     const [vermeerEnabled, setVermeerEnabled] = useState(false);
     const canUseGraphCompute = authContext?.role === 'SUPERADMIN' || authContext?.mode === 'NON_AUTH';
     useEffect(() => {
@@ -137,6 +148,22 @@ const Graph = () => {
         }
     }, [activeEditor, graphEditor]);
 
+    const handleRefresh = useCallback(() => {
+        setListRevision(value => value + 1);
+    }, []);
+
+    useLayoutEffect(() => {
+        currentGraphAccess.current = {activeEditor, canManage, graphAccessPending, graphspace, identityEpoch};
+        const pending = pendingGraphRefresh.current;
+        if (pending) {
+            const sameScope = matchesGraphScope(pending, graphspace, identityEpoch);
+            if (!sameScope || !graphAccessPending) {
+                pendingGraphRefresh.current = null;
+                if (sameScope && canManage) handleRefresh();
+            }
+        }
+        return () => { currentGraphAccess.current = null; };
+    }, [activeEditor, canManage, graphAccessPending, graphspace, handleRefresh, identityEpoch]);
 
     const handlePagination = useCallback(current => {
         setPagination({...pagination, current});
@@ -153,8 +180,8 @@ const Graph = () => {
 
     const handleSearch = useCallback(val => {
         setGraphname(val);
-        setRefresh(!refresh);
-    }, [refresh]);
+        handleRefresh();
+    }, [handleRefresh]);
 
     const handleSearchTextChange = useCallback(event => {
         setSearchText(event.target.value);
@@ -165,8 +192,8 @@ const Graph = () => {
         setGraphname('');
         setSearchText('');
         setPagination(value => ({...value, current: 1}));
-        setRefresh(value => !value);
-    }, []);
+        handleRefresh();
+    }, [handleRefresh]);
 
     const openGraphEditor = useCallback((kind, item) => {
         if (!canManage || (item && item.graphspace !== graphspace)) {
@@ -186,8 +213,8 @@ const Graph = () => {
     const handleClearSuccess = useCallback(() => {
         message.success(t('common.msg.success'));
         setClearSelection(null);
-        setRefresh(value => !value);
-    }, [t]);
+        handleRefresh();
+    }, [handleRefresh, t]);
 
     const handleClearCancel = useCallback(() => {
         setClearSelection(null);
@@ -219,7 +246,7 @@ const Graph = () => {
                         vertices: res.data.vertices,
                         edges: res.data.edges,
                     }));
-                    setRefresh(value => !value);
+                    handleRefresh();
                 }
                 catch (error) {
                     message.error(error.message || t('graph.sample.failed'));
@@ -229,7 +256,7 @@ const Graph = () => {
                 }
             },
         });
-    }, [graphspace, t]);
+    }, [graphspace, handleRefresh, t]);
 
     const showSchema = useCallback(graph => {
         setViewLayer(true);
@@ -247,7 +274,7 @@ const Graph = () => {
                     if (res.status === 200) {
                         clearOlapTasksForGraph(graphspace, graph);
                         message.success(t('graph.delete_confirm.success'));
-                        setRefresh(value => !value);
+                        handleRefresh();
                         return;
                     }
 
@@ -255,7 +282,7 @@ const Graph = () => {
                 });
             },
         });
-    }, [graphspace, t]);
+    }, [graphspace, handleRefresh, t]);
 
     const setDefault = useCallback(graph => {
         const hide = message.loading(t('graph.set_default.setting'), 0);
@@ -265,7 +292,7 @@ const Graph = () => {
             hide();
             if (res.status === 200) {
                 message.success(t('graph.set_default.success'));
-                setRefresh(value => !value);
+                handleRefresh();
                 return;
             }
             message.error(t('common.msg.operation_failed'));
@@ -273,7 +300,7 @@ const Graph = () => {
             hide();
             message.error(t('common.msg.operation_failed'));
         });
-    }, [graphspace, t]);
+    }, [graphspace, handleRefresh, t]);
 
     const handleSetDefault = useCallback(graph => {
         api.manage.getDefaultGraph(graphspace, {
@@ -312,9 +339,23 @@ const Graph = () => {
         setGraphEditor(current => current === graphEditor ? null : current);
     }, [graphEditor]);
 
-    const handleRefresh = useCallback(() => {
-        setRefresh(!refresh);
-    }, [refresh]);
+    const isSubmissionAllowed = useCallback(() => {
+        const access = currentGraphAccess.current;
+        return Boolean(access?.canManage && access.activeEditor === graphEditor);
+    }, [graphEditor]);
+
+    const refreshEditedGraphs = useCallback(() => {
+        const access = currentGraphAccess.current;
+        if (!matchesGraphScope(access, graphspace, identityEpoch)) {
+            return;
+        }
+        if (access.canManage) {
+            handleRefresh();
+        }
+        else if (access.graphAccessPending) {
+            pendingGraphRefresh.current = {graphspace, identityEpoch};
+        }
+    }, [graphspace, handleRefresh, identityEpoch]);
 
     const handleHideViewLayer = useCallback(() => {
         setViewLayer(false);
@@ -577,7 +618,7 @@ const Graph = () => {
             setLoading(false);
         });
 
-    }, [refresh, page, pageSize, listType, dateData, graphspace, graphname]);
+    }, [listRevision, page, pageSize, listType, dateData, graphspace, graphname]);
 
     return (
         <Spin spinning={loading}>
@@ -716,9 +757,11 @@ const Graph = () => {
                     visible={activeEditor?.kind === 'edit'}
                     onCancel={handleCloseGraphEditor}
                     graphspace={graphEditor?.graphspace}
-                    refresh={handleRefresh}
+                    refresh={refreshEditedGraphs}
                     graph={graphEditor?.graph}
                     nickname={graphEditor?.nickname}
+                    submitDisabled={!canManage}
+                    isSubmissionAllowed={isSubmissionAllowed}
                 />
                 <ViewLayer
                     visible={viewLayer}
@@ -727,8 +770,9 @@ const Graph = () => {
                     graphspace={graphspace}
                 />
                 <CloneLayer open={activeEditor?.kind === 'clone'} onCancel={handleCloseGraphEditor}
-                    refresh={handleRefresh} graphspace={graphEditor?.graphspace} graph={graphEditor?.graph}
-                    nickname={graphEditor?.nickname} />
+                    refresh={refreshEditedGraphs} graphspace={graphEditor?.graphspace} graph={graphEditor?.graph}
+                    nickname={graphEditor?.nickname} submitDisabled={!canManage}
+                    isSubmissionAllowed={isSubmissionAllowed} />
                 <ClearGraphConfirmModal
                     open={Boolean(clearSelection)}
                     graphspace={graphspace}
