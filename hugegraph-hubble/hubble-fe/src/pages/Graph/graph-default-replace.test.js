@@ -24,10 +24,17 @@ test('default graph flow handles arrays and owns one actionable error', () => {
         source.indexOf('const setDefault ='),
         source.indexOf('const handleBack =')
     );
+    const requestConfig = source.slice(
+        source.indexOf('const scopedRequestConfig ='),
+        source.indexOf('const disposeGraphOperation =')
+    );
 
     expect(defaultFlow).toContain('Array.isArray(value)');
     expect(defaultFlow).toContain('defaults.some(defaultGraph => defaultGraph !== graph)');
-    expect(defaultFlow).toContain('suppressBusinessErrorToast: true');
+    expect(defaultFlow).toContain('getDefaultGraph(graphspace, scopedRequestConfig(operation))');
+    expect(defaultFlow).toContain('setDefaultGraph(graphspace, graph, scopedRequestConfig(operation))');
+    expect(requestConfig).toContain('suppressBusinessErrorToast: true');
+    expect(defaultFlow).toContain("message.error(t('common.msg.operation_failed'))");
     expect(defaultFlow).not.toContain('message.error(res.message)');
 });
 
