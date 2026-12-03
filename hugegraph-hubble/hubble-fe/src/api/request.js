@@ -279,12 +279,14 @@ request.put = async (url, params, config) => {
 };
 
 request.delete = async (url, params, config) => {
-    const resposne = await instance.delete(
+    const response = await instance.delete(
         `${url}`,
         {...config, params}
     );
 
-    return responseData(resposne);
+    const data = responseData(response);
+    // The interceptor already showed this warning, even without a Hubble response body.
+    return response?.status === 429 && data?.status !== 429 ? {status: 429} : data;
 };
 
 export default request;

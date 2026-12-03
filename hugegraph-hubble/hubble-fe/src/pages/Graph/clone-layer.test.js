@@ -97,7 +97,7 @@ test('clones using the stored profile alias when graph detail omits it', async (
     }, {suppressBusinessErrorToast: true});
 });
 
-test('a previous clone response cannot close or refresh a reopened dialog', async () => {
+test('a successful clone after closure refreshes without changing a reopened dialog', async () => {
     let resolveClone;
     api.manage.cloneGraph.mockReturnValue(new Promise(resolve => { resolveClone = resolve; }));
     const onCancel = jest.fn();
@@ -112,8 +112,21 @@ test('a previous clone response cannot close or refresh a reopened dialog', asyn
     await userEvent.type(screen.getByLabelText('graph.clone.name'), 'next');
     await act(async () => resolveClone({status: 200, data: {name: 'copy'}}));
     expect(onCancel).not.toHaveBeenCalled();
-    expect(refresh).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText('graph.clone.name')).toHaveValue('next');
+});
+
+test('keeps a valid card alias after invalid graph detail settles', async () => {
+    const detail = Promise.withResolvers();
+    api.manage.getGraph.mockReturnValue(detail.promise);
+    api.manage.cloneGraph.mockResolvedValue({status: 200});
+    render(<CloneLayer open graphspace='DEFAULT' graph='source' nickname='Profile_alias'
+        onCancel={jest.fn()} refresh={jest.fn()} />);
+
+    const nickname = screen.getByLabelText('graph.clone.nickname_label');
+    expect(nickname).toHaveValue('Profile_alias_Copy');
+    await act(async () => detail.resolve({status: 200, data: {nickname: 'Legacy alias'}}));
+    expect(nickname).toHaveValue('Profile_alias_Copy');
 });
 
 test.each([
@@ -121,11 +134,14 @@ test.each([
     ['zh-CN', '图'.repeat(48), '图'.repeat(46) + '复制'],
     ['en-US', '', 'source_Copy'],
     ['en-US', 'Old alias with spaces', 'source_Copy'],
+    ['en-US', '1alias', '1alias_Copy'],
+    ['en-US', '_alias', '_alias_Copy'],
 ])('submits a valid %s default alias for source nickname %s', async (language, nickname, expectedAlias) => {
     mockLanguage = language;
     api.manage.getGraph.mockResolvedValue({status: 200, data: {nickname}});
     api.manage.cloneGraph.mockResolvedValue({status: 200});
-    render(<CloneLayer open graphspace='DEFAULT' graph='source' onCancel={jest.fn()} refresh={jest.fn()} />);
+    render(<CloneLayer open graphspace='DEFAULT' graph='source' nickname={nickname.includes(' ') || !nickname
+        ? undefined : 'Card_alias'} onCancel={jest.fn()} refresh={jest.fn()} />);
     await waitFor(() => expect(screen.getByLabelText('graph.clone.nickname_label')).toHaveValue(expectedAlias));
     await userEvent.type(screen.getByLabelText('graph.clone.name'), 'target');
     await userEvent.click(screen.getByRole('button', {name: /ok/i}));

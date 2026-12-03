@@ -96,10 +96,11 @@ const isCNName = () => ({
 });
 
 // Chinese characters, letters, numbers, underscore
+const hasOnlyPropertyNameCharacters = value => !/[^\u4E00-\u9FA5\uFE30-\uFFA0_a-zA-Z0-9]+/.test(value);
+
 const isPropertyName = msg => ({
     validator(_, value) {
-        let res = /[^\u4E00-\u9FA5\uFE30-\uFFA0_a-zA-Z0-9]+/.test(value);
-        if (res) {
+        if (!hasOnlyPropertyNameCharacters(value)) {
             return Promise.reject(
                 typeof msg === 'string' ? msg : validationMessage('property_name_rule')
             );
@@ -202,6 +203,7 @@ export {
     isName,
     isCNName,
     isPropertyName,
+    hasOnlyPropertyNameCharacters,
     isNoramlName,
     isJDBC,
     isAccountName,

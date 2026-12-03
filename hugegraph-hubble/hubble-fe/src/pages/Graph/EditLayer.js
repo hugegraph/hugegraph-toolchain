@@ -53,11 +53,9 @@ const prefillAlias = (form, value) => {
 
 const allowSubmission = () => true;
 
-const cloneAlias = (graph, nickname, suffix) => {
-    // A Server nickname can contain punctuation the frontend form does not accept.
-    const usableAlias = typeof nickname === 'string' &&
-        /^[a-zA-Z\u4E00-\u9FA5][a-zA-Z0-9_\u4E00-\u9FA5]*$/.test(nickname);
-    const source = usableAlias ? nickname : graph;
+const cloneAlias = (graph, suffix, ...aliases) => {
+    const source = aliases.find(alias => typeof alias === 'string' && alias
+        && rules.hasOnlyPropertyNameCharacters(alias)) || graph;
     return source.slice(0, GRAPH_ALIAS_LIMIT - suffix.length) + suffix;
 };
 
@@ -610,23 +608,27 @@ const CloneLayer = ({
 }) => {
     const [form] = Form.useForm();
     const [loading, setLoading] = useState(false);
+    const [sourceLoading, setSourceLoading] = useState(false);
     const generation = useRef(0);
     const {t} = useTranslation();
 
     useEffect(() => {
         generation.current += 1;
         setLoading(false);
+        setSourceLoading(open);
         if (!open) return;
         form.resetFields();
         const suffix = t('graph.clone.nickname_suffix');
-        prefillAlias(form, cloneAlias(graph, nickname, suffix));
+        prefillAlias(form, cloneAlias(graph, suffix, nickname));
         let active = true;
         api.manage.getGraph(graphspace, graph, PAGE_ERROR_CONFIG).then(res => {
             if (active && res.status === 200) {
-                const sourceAlias = getResourceAlias(graph, res.data?.nickname) || nickname;
-                prefillAlias(form, cloneAlias(graph, sourceAlias, suffix));
+                const detailAlias = getResourceAlias(graph, res.data?.nickname);
+                prefillAlias(form, cloneAlias(graph, suffix, detailAlias, nickname));
             }
-        }).catch(() => {});
+        }).catch(() => {}).finally(() => {
+            if (active) setSourceLoading(false);
+        });
         return () => { active = false; generation.current += 1; };
     }, [open, graphspace, graph, nickname, form, t]);
 
@@ -646,14 +648,14 @@ const CloneLayer = ({
             const res = await api.manage.cloneGraph(graphspace, graph, {
                 graphspace, name: values.name, nickname: values.nickname, load_data: 0,
             }, {suppressBusinessErrorToast: true});
+            if (res?.status === 200) refresh();
             if (requestGeneration !== generation.current) return;
-            if (res.status !== 200) {
-                message.error(res.message || t('graph.clone.failed'));
+            if (res?.status !== 200) {
+                message.error(res?.message || t('graph.clone.failed'));
                 return;
             }
             message.success(t('graph.clone.success'));
             onCancel();
-            refresh();
         }
         catch (error) {
             if (requestGeneration === generation.current) {
@@ -680,8 +682,8 @@ const CloneLayer = ({
                     <Input placeholder={t('graph.clone.name_duplicate')} />
                 </Form.Item>
                 <Form.Item label={t('graph.clone.nickname_label')} name='nickname'
-                    rules={[rules.required(), rules.isPropertyName, {type: 'string', max: GRAPH_ALIAS_LIMIT}]}>
-                    <Input />
+                    rules={[rules.required(), rules.isPropertyName(), {type: 'string', max: GRAPH_ALIAS_LIMIT}]}>
+                    <Input aria-busy={sourceLoading} />
                 </Form.Item>
             </Form>
         </Modal>

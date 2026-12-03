@@ -52,6 +52,9 @@ jest.mock('../../api', () => ({
         getGraphList: jest.fn(),
         clearGraph: jest.fn(),
         delGraph: jest.fn(),
+        getDefaultGraph: jest.fn(),
+        setDefaultGraph: jest.fn(),
+        loadSampleGraph: jest.fn(),
     },
 }));
 
@@ -158,7 +161,9 @@ test.each([200, 500])('clears only the deleted graph task history after status %
         confirm.mock.calls[0][0].onOk();
         await Promise.resolve();
     });
-    expect(api.manage.delGraph).toHaveBeenCalledWith('space', 'graph-a', {suppressBusinessErrorToast: true});
+    expect(api.manage.delGraph).toHaveBeenCalledWith('space', 'graph-a', {
+        suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+    });
     await waitFor(() => expect(deleted.current).toHaveLength(status === 200 ? 0 : 1));
     expect(other.current).toEqual([{id: -2, algorithm: 'WCC'}]);
     confirm.mockRestore();
@@ -193,6 +198,30 @@ test('dismisses the pending graph delete message when the request rejects', asyn
         expect(error).toHaveBeenCalledTimes(1);
         expect(error).toHaveBeenCalledWith('graph.delete_confirm.failed');
         expect(history.current).toEqual([{id: -1, algorithm: 'PageRank'}]);
+    } finally {
+        confirm.mockRestore();
+        loading.mockRestore();
+        error.mockRestore();
+    }
+});
+
+test.each([
+    [{status: 409, message: 'Graph has active tasks'}, 'Graph has active tasks'],
+    [{status: 503, message: 'internal failure'}, 'graph.delete_confirm.failed'],
+    [{status: 429, message: 'request throttled'}, null],
+])('shows at most one applicable page message for delete status %j', async (response, expected) => {
+    api.manage.delGraph.mockResolvedValue(response);
+    const dismissLoading = jest.fn();
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(dismissLoading);
+    const error = jest.spyOn(message, 'error').mockImplementation(() => {});
+    const confirm = jest.spyOn(Modal, 'confirm').mockImplementation(() => ({}));
+    try {
+        render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
+        await act(async () => confirm.mock.calls[0][0].onOk());
+        expect(dismissLoading).toHaveBeenCalledTimes(1);
+        expect(error.mock.calls).toEqual(expected ? [[expected]] : []);
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
     } finally {
         confirm.mockRestore();
         loading.mockRestore();
@@ -246,7 +275,9 @@ test('offers one conservative graph clear action and calls its canonical API', a
     fireEvent.click(await screen.findByTestId('clear-confirm-modal'));
 
     await waitFor(() => expect(api.manage.clearGraph)
-        .toHaveBeenCalledWith('space', 'graph-a'));
+        .toHaveBeenCalledWith('space', 'graph-a', {
+            suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+        }));
 });
 
 test('opens schema clone from the graph card', async () => {
@@ -270,8 +301,7 @@ test('closes the selected editor on a route change even when both spaces have th
     mockGraphspace = 'other';
     view.rerender(<Graph />);
     expect(screen.queryByTestId('edit-layer')).not.toBeInTheDocument();
-    fireEvent.click(within(screen.getByTestId('graph-card-menu')).getByText('common.action.edit'));
-    expect(screen.queryByTestId('edit-layer')).not.toBeInTheDocument();
+    expect(screen.queryByText('Source alias')).not.toBeInTheDocument();
 
     await waitFor(() => expect(screen.getByText('Destination alias')).toBeInTheDocument());
     await edit();
@@ -309,6 +339,264 @@ test('does not refresh the newly selected space from a completed edit in the old
 
     await act(async () => oldRefresh());
     expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+});
+
+test.each([false, true])('refreshes the same readable scope without manage permission (queued %p)', async queued => {
+    const view = render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+    const refresh = mockEditorRefresh;
+    if (queued) {
+        mockAuthContext = {context: null, loading: true};
+        view.rerender(<Graph />);
+        await act(async () => refresh());
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
+    }
+
+    mockAuthContext = {context: {role: 'USER', actions: {graphspaces: ['read']}, scopes: {}}};
+    view.rerender(<Graph />);
+    if (!queued) await act(async () => refresh());
+    await waitFor(() => expect(api.manage.getGraphList).toHaveBeenCalledTimes(2));
+    expect(api.manage.getGraphList.mock.calls[1][0]).toBe('space');
+    expect(screen.queryByTestId('edit-layer')).not.toBeInTheDocument();
+    expect(within(screen.getByTestId('graph-card-menu')).getByText('common.action.edit')
+        .closest('[role="menuitem"]')).toHaveAttribute('aria-disabled', 'true');
+});
+
+test('ignores an old space list after the current space shows its graphs', async () => {
+    const old = Promise.withResolvers();
+    api.manage.getGraphList.mockReturnValueOnce(old.promise).mockResolvedValueOnce({
+        status: 200, data: {records: [{name: 'shared', nickname: 'Visible alias', graphspace: 'other'}], total: 1},
+    });
+    const view = render(<Graph />);
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
+    mockGraphspace = 'other';
+    view.rerender(<Graph />);
+    expect(await screen.findByText('Visible alias')).toBeInTheDocument();
+    await act(async () => old.resolve({
+        status: 200, data: {records: [{name: 'shared', nickname: 'Late alias', graphspace: 'space'}], total: 12},
+    }));
+    expect(screen.getByText('Visible alias')).toBeInTheDocument();
+    expect(screen.queryByText('Late alias')).not.toBeInTheDocument();
+});
+
+test('does not render foreign records in a current graphspace response', async () => {
+    api.manage.getGraphList.mockResolvedValue({
+        status: 200, data: {records: [
+            {name: 'local', nickname: 'Local graph', graphspace: 'space'},
+            {name: 'foreign', nickname: 'Foreign graph', graphspace: 'other'},
+        ], total: 2},
+    });
+    render(<Graph />);
+    expect(await screen.findByText('Local graph')).toBeInTheDocument();
+    expect(screen.queryByText('Foreign graph')).not.toBeInTheDocument();
+});
+
+test.each(['space', 'identity'])('hides prior data during a %s change even when the new list fails', async reason => {
+    mockAuthContext = {...mockAuthContext, identityEpoch: 1};
+    const nextList = Promise.withResolvers();
+    const view = render(<Graph />);
+    expect(await screen.findByText('Default graph')).toBeInTheDocument();
+    api.manage.getGraphList.mockReturnValueOnce(nextList.promise);
+    if (reason === 'space') mockGraphspace = 'other';
+    else mockAuthContext = {...mockAuthContext, identityEpoch: 2};
+    view.rerender(<Graph />);
+    expect(screen.queryByText('Default graph')).not.toBeInTheDocument();
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+
+    await act(async () => nextList.resolve({status: 503}));
+    expect(await screen.findByText('graph.unavailable')).toBeInTheDocument();
+    expect(screen.queryByText('Default graph')).not.toBeInTheDocument();
+});
+
+test.each(['space', 'identity', 'permissions'])('invalidates an unsubmitted delete on %s change', async reason => {
+    mockAuthContext = {...mockAuthContext, identityEpoch: 1};
+    const destroy = jest.fn();
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy});
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
+        const previousConfirm = confirm.mock.calls[0][0];
+        if (reason === 'space') mockGraphspace = 'other';
+        else if (reason === 'identity') mockAuthContext = {...mockAuthContext, identityEpoch: 2};
+        else mockAuthContext = {context: {role: 'USER', scopes: {}}, identityEpoch: 1};
+        view.rerender(<Graph />);
+        expect(destroy).toHaveBeenCalledTimes(1);
+        await act(async () => previousConfirm.onOk());
+        expect(api.manage.delGraph).not.toHaveBeenCalled();
+    } finally {
+        confirm.mockRestore();
+    }
+});
+
+test.each([200, 409])('does not notify or reload the new space for a previous delete result %i', async status => {
+    const deletion = Promise.withResolvers();
+    api.manage.delGraph.mockReturnValue(deletion.promise);
+    const dismissLoading = jest.fn();
+    const destroy = jest.fn();
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(dismissLoading);
+    const success = jest.spyOn(message, 'success').mockImplementation(() => {});
+    const error = jest.spyOn(message, 'error').mockImplementation(() => {});
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy});
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
+        const pending = confirm.mock.calls[0][0].onOk();
+        const signal = api.manage.delGraph.mock.calls[0][2].signal;
+        expect(signal.aborted).toBe(false);
+        mockGraphspace = 'other';
+        view.rerender(<Graph />);
+        await waitFor(() => expect(api.manage.getGraphList).toHaveBeenCalledTimes(2));
+        expect(signal.aborted).toBe(true);
+        expect(dismissLoading).toHaveBeenCalledTimes(1);
+        await act(async () => {
+            deletion.resolve({status});
+            await pending;
+        });
+        expect(destroy).toHaveBeenCalledTimes(1);
+        expect(dismissLoading).toHaveBeenCalledTimes(1);
+        expect(success).not.toHaveBeenCalled();
+        expect(error).not.toHaveBeenCalled();
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+    } finally {
+        confirm.mockRestore();
+        loading.mockRestore();
+        success.mockRestore();
+        error.mockRestore();
+    }
+});
+
+test('a late default-graph lookup cannot open a confirmation or write in the new space', async () => {
+    const lookup = Promise.withResolvers();
+    api.manage.getDefaultGraph.mockReturnValue(lookup.promise);
+    api.manage.getGraphList.mockResolvedValue({
+        status: 200, data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
+    });
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('graph.menu.set_default'));
+        const signal = api.manage.getDefaultGraph.mock.calls[0][1].signal;
+        expect(signal.aborted).toBe(false);
+        mockGraphspace = 'other';
+        view.rerender(<Graph />);
+        await act(async () => lookup.resolve({status: 200, data: {default_graph: 'previous'}}));
+        expect(signal.aborted).toBe(true);
+        expect(confirm).not.toHaveBeenCalled();
+        expect(api.manage.setDefaultGraph).not.toHaveBeenCalled();
+    } finally {
+        confirm.mockRestore();
+    }
+});
+
+test('dismisses a sample confirmation when write permission is lost', async () => {
+    const destroy = jest.fn();
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy});
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('graph.menu.load_hlm_sample'));
+        const previousConfirm = confirm.mock.calls[0][0];
+        mockAuthContext = {context: {role: 'USER', scopes: {}}};
+        view.rerender(<Graph />);
+        expect(destroy).toHaveBeenCalledTimes(1);
+        await act(async () => previousConfirm.onOk());
+        expect(api.manage.loadSampleGraph).not.toHaveBeenCalled();
+    } finally {
+        confirm.mockRestore();
+    }
+});
+
+test.each([false, true])('preserves a writable sample through management downgrade (already sent %p)', async sent => {
+    const finished = Promise.withResolvers();
+    api.manage.loadSampleGraph.mockReturnValue(finished.promise);
+    const destroy = jest.fn();
+    const update = jest.fn();
+    const success = jest.spyOn(message, 'success').mockImplementation(() => {});
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy, update});
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('graph.menu.load_hlm_sample'));
+        const yes = confirm.mock.calls[0][0].onOk;
+        let pending;
+        if (sent) pending = yes();
+        mockAuthContext = {context: null, loading: true};
+        view.rerender(<Graph />);
+        expect(destroy).not.toHaveBeenCalled();
+        expect(update).toHaveBeenLastCalledWith({okButtonProps: {disabled: true}});
+        expect(yes()).toBe(false);
+        expect(api.manage.loadSampleGraph).toHaveBeenCalledTimes(sent ? 1 : 0);
+
+        mockAuthContext = {context: {role: 'USER', scopes: {write_graphspaces: ['space']}}};
+        view.rerender(<Graph />);
+        expect(destroy).not.toHaveBeenCalled();
+        expect(update).toHaveBeenLastCalledWith({okButtonProps: {disabled: false}});
+        if (!sent) pending = yes();
+        expect(api.manage.loadSampleGraph).toHaveBeenCalledTimes(1);
+        expect(api.manage.loadSampleGraph.mock.calls[0][3].signal.aborted).toBe(false);
+        await act(async () => {
+            finished.resolve({status: 200, data: {vertices: 1, edges: 0}});
+            await pending;
+        });
+        await waitFor(() => expect(api.manage.getGraphList).toHaveBeenCalledTimes(2));
+        expect(success).toHaveBeenCalledTimes(1);
+    } finally {
+        confirm.mockRestore();
+        success.mockRestore();
+    }
+});
+
+test.each([false, true])('waits for verified write permission after a sample succeeds (write %p)', async writable => {
+    const finished = Promise.withResolvers();
+    api.manage.loadSampleGraph.mockReturnValue(finished.promise);
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('graph.menu.load_hlm_sample'));
+        const pending = confirm.mock.calls[0][0].onOk();
+        mockAuthContext = {context: null, loading: true};
+        view.rerender(<Graph />);
+        await act(async () => {
+            finished.resolve({status: 200, data: {vertices: 1, edges: 0}});
+            await pending;
+        });
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
+        mockAuthContext = {context: {role: 'USER', scopes: {write_graphspaces: writable ? ['space'] : []}}};
+        await act(async () => view.rerender(<Graph />));
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(writable ? 2 : 1);
+    } finally {
+        confirm.mockRestore();
+    }
+});
+
+test.each([
+    [{status: 401}, true],
+    [{status: 403}, true],
+    [{status: 503}, false],
+    [new Error('connection lost'), false],
+])('only evicts the current graph list on an authorization rejection %j', async (failure, evict) => {
+    render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+    expect(screen.getByText('Default graph')).toBeInTheDocument();
+    if (failure instanceof Error) api.manage.getGraphList.mockRejectedValueOnce(failure);
+    else api.manage.getGraphList.mockResolvedValueOnce(failure);
+    await act(async () => mockEditorRefresh());
+    expect(await screen.findByText('graph.unavailable')).toBeInTheDocument();
+    expect(Boolean(screen.queryByText('Default graph'))).toBe(!evict);
+});
+
+test('ignores an older refresh failure after the same graph list has recovered', async () => {
+    const oldRefresh = Promise.withResolvers();
+    render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+    api.manage.getGraphList.mockReturnValueOnce(oldRefresh.promise).mockResolvedValueOnce({
+        status: 200, data: {records: [{name: 'default-graph', nickname: 'Saved alias', graphspace: 'space'}], total: 1},
+    });
+
+    await act(async () => mockEditorRefresh());
+    await act(async () => mockEditorRefresh());
+    expect(await screen.findByText('Saved alias')).toBeInTheDocument();
+    await act(async () => oldRefresh.reject(new Error('obsolete request failed')));
+    expect(screen.queryByText('graph.unavailable')).not.toBeInTheDocument();
+    expect(screen.getByText('Saved alias')).toBeInTheDocument();
 });
 
 test.each([
@@ -371,7 +659,7 @@ test.each(['denial', 'identity'])('discards an old queued list refresh after %s'
         mockAuthContext = {...allowed, identityEpoch: 2};
     }
     await act(async () => view.rerender(<Graph />));
-    expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(reason === 'identity' ? 2 : 1);
 });
 
 test('keeps clone disabled when graph creation exists but schema cloning is unsupported', async () => {
@@ -426,6 +714,7 @@ test('disables graph deletion when the server cannot manage graphs', async () =>
 });
 
 test('disables example dataset writes for the protected built-in graphspace', async () => {
+    mockGraphspace = 'neizhianli';
     api.manage.getGraphList.mockResolvedValue({
         status: 200,
         data: {
@@ -553,7 +842,7 @@ test('retries a failed graph list without losing the current graphspace', async 
     expect(api.manage.getGraphList).toHaveBeenLastCalledWith(
         'space',
         expect.objectContaining({page_no: 1}),
-        {suppressBusinessErrorToast: true}
+        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)}
     );
 });
 
@@ -603,6 +892,7 @@ test('shows a read-only empty state without mutation links', async () => {
 });
 
 test('falls back to the real GraphSpace name in list mode when alias is empty', async () => {
+    mockGraphspace = 'space-name';
     api.manage.getGraphList.mockResolvedValue({
         status: 200,
         data: {
