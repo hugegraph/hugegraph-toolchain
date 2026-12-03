@@ -378,20 +378,27 @@ async function main() {
             await page.getByRole('button', {name: /记忆图.*更多操作/}).click();
             assert.equal(await page.getByRole('menuitem', {name: '克隆 Schema', exact: true}).getAttribute('aria-disabled'), 'true');
             state.schemaCloneEnabled = true;
+            const detailUrl = '**/api/v1.3/graphspaces/DEFAULT/graphs/hugegraph/get';
+            await page.route(detailUrl, route => route.fulfill({status: 200, json: {
+                status: 200, data: {name: 'hugegraph', backend: 'memory', nickname: 'hugegraph'},
+            }}));
             await page.goto(base + '/graphspace/DEFAULT');
             await page.getByRole('button', {name: /记忆图.*更多操作/}).click();
+            const cloneDetail = page.waitForResponse(detailUrl);
             await page.getByRole('menuitem', {name: '克隆 Schema', exact: true}).click();
+            await (await cloneDetail).finished();
             const dialog = page.getByRole('dialog');
             assert(await dialog.getByText(/不复制顶点或边数据/).isVisible());
             await dialog.getByLabel('克隆图名称').fill('copy');
-            await dialog.getByLabel('克隆图显示名称').fill('Copy');
+            await waitForInputValue(page, dialog.getByLabel('克隆图显示名称'), '记忆图复制');
             await screenshot(page, 'graph-schema-clone-dialog');
             const posted = page.waitForResponse(response => response.url().endsWith('/graphs/hugegraph/clone')
                 && response.request().method() === 'POST');
             await dialog.getByRole('button', {name: /确\s*定/}).click();
             assert.equal((await posted).status(), 200);
-            assert.deepEqual(state.schemaClones, [{graphspace: 'DEFAULT', name: 'copy', nickname: 'Copy', load_data: 0}]);
+            assert.deepEqual(state.schemaClones, [{graphspace: 'DEFAULT', name: 'copy', nickname: '记忆图复制', load_data: 0}]);
             await screenshot(page, 'graph-schema-cloned');
+            await page.unroute(detailUrl);
         });
         await check('profile displays stored remarks and saves a 30-day session', async () => {
             await page.goto(base + '/profile');
@@ -508,6 +515,116 @@ async function main() {
             await execute.click();
             await page.getByRole('group', {name: '节点：当前结果 2；全图总数未获取', exact: true}).waitFor();
             await screenshot(page, 'graph-context-switch');
+        });
+        await check('graph alias editing preserves its draft and ignores old graph details', async () => {
+            const graphUrl = /\/api\/v1\.3\/graphspaces\/(?:DEFAULT|soc_graph)\/graphs\/(?:hugegraph|default_only)(?:\/get)?$/;
+            const source = Promise.withResolvers();
+            const current = Promise.withResolvers();
+            const switched = Promise.withResolvers();
+            const writes = [];
+            const reads = [];
+            let currentReads = 0;
+            let sourceReads = 0;
+            const graphRoute = async route => {
+                const request = route.request();
+                const segments = new URL(request.url()).pathname.split('/');
+                const graphspace = segments[4];
+                const graph = segments.at(-1) === 'get' ? segments.at(-2) : segments.at(-1);
+                if (request.method() === 'PUT') {
+                    writes.push({graphspace, graph, body: request.postDataJSON()});
+                    return route.fulfill({status: 200, json: {status: 200}});
+                }
+                if (request.method() !== 'GET') return route.fallback();
+                reads.push({graphspace, graph});
+                if (graph === 'default_only' && ++currentReads === 1) {
+                    return route.fulfill({status: 503, json: {status: 503, message: '暂时无法读取图'}});
+                }
+                if (graph === 'default_only') await current.promise;
+                if (graphspace === 'DEFAULT' && graph === 'hugegraph') {
+                    await (++sourceReads === 1 ? source.promise : switched.promise);
+                }
+                return route.fulfill({status: 200, json: {
+                    status: 200, data: {name: graph, graphspace, nickname: graph},
+                }});
+            };
+            const edit = async cardName => {
+                await page.getByRole('button', {name: new RegExp(cardName + '.*更多操作')}).click();
+                await page.getByRole('menuitem', {name: '编辑', exact: true}).click();
+            };
+            await page.route(graphUrl, graphRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                const oldRequest = page.waitForRequest(request => request.url().endsWith('/graphs/hugegraph/get'));
+                await edit('记忆图');
+                await oldRequest;
+                const dialog = page.getByRole('dialog', {name: '编辑图'});
+                const confirm = dialog.getByRole('button', {name: /确\s*定/});
+                const alias = dialog.locator('input#nickname');
+                assert(await confirm.isDisabled());
+                await dialog.getByRole('button', {name: /取\s*消/}).click();
+                await dialog.waitFor({state: 'hidden'});
+
+                await edit('默认空间专属图');
+                const retry = dialog.getByRole('button', {name: '重试图详情'});
+                await retry.waitFor();
+                assert(await confirm.isDisabled());
+                await alias.fill('新的图备注');
+                const retried = page.waitForResponse(response => response.url().endsWith('/graphs/default_only/get')
+                    && response.status() === 200);
+                await retry.click();
+                assert(await confirm.isDisabled());
+                current.resolve();
+                await (await retried).finished();
+
+                const late = page.waitForResponse(response => response.url().endsWith('/graphs/hugegraph/get'));
+                source.resolve();
+                await (await late).finished();
+                await screenshot(page, 'graph-alias-draft-recovered');
+                assert.equal(await alias.inputValue(), '新的图备注');
+                assert.equal(await dialog.locator('input#graph').inputValue(), 'default_only');
+                const saved = page.waitForResponse(response => response.url().endsWith('/graphs/default_only')
+                    && response.request().method() === 'PUT');
+                await confirm.click();
+                assert.equal((await saved).status(), 200);
+                assert.deepEqual(writes, [{graphspace: 'DEFAULT', graph: 'default_only', body: {nickname: '新的图备注'}}]);
+                await dialog.waitFor({state: 'hidden'});
+
+                const switching = page.waitForRequest(request => request.url().endsWith('/DEFAULT/graphs/hugegraph/get'));
+                await edit('记忆图');
+                await switching;
+                await alias.fill('原空间草稿');
+                // A same-document history change keeps the Graph page mounted.
+                await page.evaluate(() => {
+                    history.pushState(history.state, '', '/graphspace/soc_graph');
+                    dispatchEvent(new PopStateEvent('popstate', {state: history.state}));
+                });
+                await page.getByRole('button', {name: /测试图.*更多操作/}).waitFor();
+                await dialog.waitFor({state: 'hidden'});
+                assert(!reads.some(item => item.graphspace === 'soc_graph'));
+                assert.equal(writes.length, 1);
+                await edit('记忆图');
+                await waitForInputValue(page, alias, '记忆图');
+                const oldSpace = page.waitForResponse(response => response.url().endsWith('/DEFAULT/graphs/hugegraph/get'));
+                switched.resolve();
+                await (await oldSpace).finished();
+                await confirm.click();
+                await dialog.waitFor({state: 'hidden'});
+                assert.equal(writes.length, 1, 'Confirming an unchanged profile alias must not write it');
+
+                await edit('记忆图');
+                await waitForInputValue(page, alias, '记忆图');
+                await alias.fill('目标空间别名');
+                await confirm.click();
+                await dialog.waitFor({state: 'hidden'});
+                assert.deepEqual(writes.at(-1), {graphspace: 'soc_graph', graph: 'hugegraph', body: {nickname: '目标空间别名'}});
+                assert.equal(writes.length, 2);
+            }
+            finally {
+                source.resolve();
+                current.resolve();
+                switched.resolve();
+                await page.unroute(graphUrl, graphRoute);
+            }
         });
         await check('partial import failure shows acknowledged writes and recovery guidance', async () => {
             await page.goto(base + '/gremlin/DEFAULT/hugegraph');

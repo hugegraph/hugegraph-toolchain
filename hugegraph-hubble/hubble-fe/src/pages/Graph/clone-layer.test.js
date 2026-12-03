@@ -19,15 +19,26 @@ import {act, render, screen, waitFor} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {CloneLayer} from './EditLayer';
 import * as api from '../../api';
+import english from '../../i18n/resources/en-US/modules/pages.json';
+import chinese from '../../i18n/resources/zh-CN/modules/pages.json';
 
-jest.mock('react-i18next', () => ({useTranslation: () => ({t: key => key})}));
-jest.mock('../../utils/rules', () => ({
-    required: () => ({required: true}), isName: {}, isPropertyName: {},
+let mockLanguage = 'en-US';
+const mockTranslate = (key, values) => {
+    if (key === 'graph.clone.nickname' || key === 'graph.clone.nickname_suffix') {
+        const resource = mockLanguage === 'en-US' ? english : chinese;
+        return resource.graph.clone[key.split('.').at(-1)]?.replace('{{nickname}}', values?.nickname) ?? key;
+    }
+    return key;
+};
+jest.mock('react-i18next', () => ({
+    initReactI18next: {type: '3rdParty', init: jest.fn()},
+    useTranslation: () => ({t: mockTranslate}),
 }));
 jest.mock('../../api', () => ({manage: {getGraph: jest.fn(), cloneGraph: jest.fn()}}));
 
 beforeEach(() => {
     jest.clearAllMocks();
+    mockLanguage = 'en-US';
     window.matchMedia = jest.fn().mockReturnValue({matches: false,
         addListener: jest.fn(), removeListener: jest.fn()});
     api.manage.getGraph.mockResolvedValue({status: 200, data: {nickname: 'Original'}});
@@ -68,9 +79,22 @@ test('displays a server rejection instead of suggesting an existing graph is a p
     api.manage.cloneGraph.mockResolvedValue({status: 400, message: "The graph 'copy' has existed"});
     render(<CloneLayer open graphspace='DEFAULT' graph='source' onCancel={jest.fn()} refresh={jest.fn()} />);
     await userEvent.type(screen.getByLabelText('graph.clone.name'), 'copy');
-    await waitFor(() => expect(screen.getByLabelText('graph.clone.nickname_label')).toHaveValue('graph.clone.nickname'));
+    await waitFor(() => expect(screen.getByLabelText('graph.clone.nickname_label')).toHaveValue('Original_Copy'));
     await userEvent.click(screen.getByRole('button', {name: /ok/i}));
     expect(await screen.findByText("The graph 'copy' has existed")).toBeInTheDocument();
+});
+
+test('clones using the stored profile alias when graph detail omits it', async () => {
+    api.manage.getGraph.mockResolvedValue({status: 200, data: {name: 'source'}});
+    api.manage.cloneGraph.mockResolvedValue({status: 200});
+    render(<CloneLayer open graphspace='DEFAULT' graph='source' nickname='Profile_alias'
+        onCancel={jest.fn()} refresh={jest.fn()} />);
+    await userEvent.type(screen.getByLabelText('graph.clone.name'), 'copy');
+    expect(screen.getByLabelText('graph.clone.nickname_label')).toHaveValue('Profile_alias_Copy');
+    await userEvent.click(screen.getByRole('button', {name: /ok/i}));
+    expect(api.manage.cloneGraph).toHaveBeenCalledWith('DEFAULT', 'source', {
+        graphspace: 'DEFAULT', name: 'copy', nickname: 'Profile_alias_Copy', load_data: 0,
+    }, {suppressBusinessErrorToast: true});
 });
 
 test('a previous clone response cannot close or refresh a reopened dialog', async () => {
@@ -80,7 +104,7 @@ test('a previous clone response cannot close or refresh a reopened dialog', asyn
     const refresh = jest.fn();
     const view = render(<CloneLayer open graphspace='DEFAULT' graph='source' onCancel={onCancel} refresh={refresh} />);
     await userEvent.type(screen.getByLabelText('graph.clone.name'), 'copy');
-    await waitFor(() => expect(screen.getByLabelText('graph.clone.nickname_label')).toHaveValue('graph.clone.nickname'));
+    await waitFor(() => expect(screen.getByLabelText('graph.clone.nickname_label')).toHaveValue('Original_Copy'));
     await userEvent.click(screen.getByRole('button', {name: /ok/i}));
     await waitFor(() => expect(api.manage.cloneGraph).toHaveBeenCalled());
     view.rerender(<CloneLayer open={false} graphspace='DEFAULT' graph='source' onCancel={onCancel} refresh={refresh} />);
@@ -90,4 +114,22 @@ test('a previous clone response cannot close or refresh a reopened dialog', asyn
     expect(onCancel).not.toHaveBeenCalled();
     expect(refresh).not.toHaveBeenCalled();
     expect(screen.getByLabelText('graph.clone.name')).toHaveValue('next');
+});
+
+test.each([
+    ['en-US', 'A'.repeat(48), 'A'.repeat(43) + '_Copy'],
+    ['zh-CN', '图'.repeat(48), '图'.repeat(46) + '复制'],
+    ['en-US', '', 'source_Copy'],
+    ['en-US', 'Old alias with spaces', 'source_Copy'],
+])('submits a valid %s default alias for source nickname %s', async (language, nickname, expectedAlias) => {
+    mockLanguage = language;
+    api.manage.getGraph.mockResolvedValue({status: 200, data: {nickname}});
+    api.manage.cloneGraph.mockResolvedValue({status: 200});
+    render(<CloneLayer open graphspace='DEFAULT' graph='source' onCancel={jest.fn()} refresh={jest.fn()} />);
+    await waitFor(() => expect(screen.getByLabelText('graph.clone.nickname_label')).toHaveValue(expectedAlias));
+    await userEvent.type(screen.getByLabelText('graph.clone.name'), 'target');
+    await userEvent.click(screen.getByRole('button', {name: /ok/i}));
+    await waitFor(() => expect(api.manage.cloneGraph).toHaveBeenCalledWith('DEFAULT', 'source', {
+        graphspace: 'DEFAULT', name: 'target', nickname: expectedAlias, load_data: 0,
+    }, {suppressBusinessErrorToast: true}));
 });

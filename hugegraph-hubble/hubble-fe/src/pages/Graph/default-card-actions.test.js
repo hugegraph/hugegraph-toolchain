@@ -23,6 +23,7 @@ import * as api from '../../api';
 import {clearOlapTasks, recordOlapTask, useOlapTasks} from '../../modules/algorithm/olapTaskRegistry';
 
 let mockAuthContext;
+let mockGraphspace;
 
 jest.mock('../../auth/AuthContext', () => ({
     useAuthContext: () => mockAuthContext,
@@ -39,7 +40,7 @@ jest.mock('react-router-dom', () => {
         ...router,
         Link: ({children, to}) => <a href={to}>{children}</a>,
         useNavigate: () => jest.fn(),
-        useParams: () => ({graphspace: 'space'}),
+        useParams: () => ({graphspace: mockGraphspace}),
     };
 });
 
@@ -54,13 +55,16 @@ jest.mock('../../api', () => ({
 }));
 
 jest.mock('./EditLayer', () => ({
-    EditLayer: () => null,
+    EditLayer: ({visible, graphspace, graph, nickname}) => visible
+        ? <div data-testid='edit-layer'>{[graphspace, graph, nickname].join('/')}</div>
+        : null,
     ViewLayer: () => null,
     CloneLayer: ({open, graph}) => open ? <div data-testid='clone-layer'>{graph}</div> : null,
 }));
 
-jest.mock('./Card', () => ({menus}) => (
+jest.mock('./Card', () => ({item, menus}) => (
     <div data-testid='graph-card-menu'>
+        <span>{item.nickname}</span>
         {menus.map(item => (
             <div
                 key={item.key}
@@ -99,6 +103,7 @@ beforeAll(installMatchMedia);
 
 beforeEach(() => {
     jest.clearAllMocks();
+    mockGraphspace = 'space';
     clearOlapTasks();
     installMatchMedia();
     sessionStorage.setItem('hubble_config_', JSON.stringify({
@@ -206,6 +211,28 @@ test('opens schema clone from the graph card', async () => {
     const menu = await screen.findByTestId('graph-card-menu');
     fireEvent.click(within(menu).getByText('graph.menu.clone'));
     expect(screen.getByTestId('clone-layer')).toHaveTextContent('default-graph');
+});
+
+test('closes the selected editor on a route change even when both spaces have the same graph name', async () => {
+    api.manage.getGraphList.mockImplementation(async graphspace => ({
+        status: 200,
+        data: {records: [{name: 'shared', nickname: graphspace === 'space' ? 'Source alias' : 'Destination alias'}]},
+    }));
+    const view = render(<Graph />);
+    const edit = async () => fireEvent.click(within(await screen.findByTestId('graph-card-menu'))
+        .getByText('common.action.edit'));
+    await edit();
+    expect(screen.getByTestId('edit-layer')).toHaveTextContent('space/shared');
+
+    mockGraphspace = 'other';
+    view.rerender(<Graph />);
+    expect(screen.queryByTestId('edit-layer')).not.toBeInTheDocument();
+    fireEvent.click(within(screen.getByTestId('graph-card-menu')).getByText('common.action.edit'));
+    expect(screen.queryByTestId('edit-layer')).not.toBeInTheDocument();
+
+    await waitFor(() => expect(screen.getByText('Destination alias')).toBeInTheDocument());
+    await edit();
+    expect(screen.getByTestId('edit-layer')).toHaveTextContent('other/shared/Destination alias');
 });
 
 test('keeps clone disabled when graph creation exists but schema cloning is unsupported', async () => {

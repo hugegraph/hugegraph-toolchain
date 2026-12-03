@@ -95,9 +95,8 @@ const Graph = () => {
     const [dateData, setDateData] = useState('');
     const [graphname, setGraphname] = useState('');
     const [searchText, setSearchText] = useState('');
-    const [editLayer, setEditLayer] = useState(false);
+    const [graphEditor, setGraphEditor] = useState(null);
     const [viewLayer, setViewLayer] = useState(false);
-    const [cloneLayer, setCloneLayer] = useState(false);
     const [selectGraph, setSelectGraph] = useState('');
     const [listType, setListType] = useState('image');
     const [refresh, setRefresh] = useState(false);
@@ -117,6 +116,8 @@ const Graph = () => {
     const graphDefaultMutationEnabled = isGraphDefaultMutationEnabled(pdMode);
     const {canManage, canWrite} = useGraphspaceAccess(graphspace);
     const {context: authContext, identityEpoch} = useAuthContext();
+    const activeEditor = canManage && graphEditor?.graphspace === graphspace &&
+        graphEditor?.identityEpoch === identityEpoch ? graphEditor : null;
     const [vermeerEnabled, setVermeerEnabled] = useState(false);
     const canUseGraphCompute = authContext?.role === 'SUPERADMIN' || authContext?.mode === 'NON_AUTH';
     useEffect(() => {
@@ -129,6 +130,12 @@ const Graph = () => {
         }
         return () => { active = false; };
     }, [canUseGraphCompute, identityEpoch]);
+
+    useEffect(() => {
+        if (graphEditor && !activeEditor) {
+            setGraphEditor(null);
+        }
+    }, [activeEditor, graphEditor]);
 
 
     const handlePagination = useCallback(current => {
@@ -161,20 +168,16 @@ const Graph = () => {
         setRefresh(value => !value);
     }, []);
 
-    const showEditLayer = useCallback(() => {
-        setEditLayer(true);
-        setSelectGraph('');
-    }, []);
+    const openGraphEditor = useCallback((kind, item) => {
+        if (!canManage || (item && item.graphspace !== graphspace)) {
+            return;
+        }
+        setGraphEditor({kind, graphspace, identityEpoch, graph: item?.name, nickname: item?.nickname});
+    }, [canManage, graphspace, identityEpoch]);
 
-    const editGraph = useCallback(graph => {
-        setSelectGraph(graph);
-        setEditLayer(true);
-    }, []);
+    const showEditLayer = useCallback(() => openGraphEditor('edit'), [openGraphEditor]);
 
-    const showClone = useCallback(graph => {
-        setSelectGraph(graph);
-        setCloneLayer(true);
-    }, []);
+    const showClone = useCallback(item => openGraphEditor('clone', item), [openGraphEditor]);
 
     const clearGraph = useCallback(graph => {
         setClearSelection({graph});
@@ -305,9 +308,9 @@ const Graph = () => {
         }
     }, [navigate]);
 
-    const handleHideEditLayer = useCallback(() => {
-        setEditLayer(false);
-    }, []);
+    const handleCloseGraphEditor = useCallback(() => {
+        setGraphEditor(current => current === graphEditor ? null : current);
+    }, [graphEditor]);
 
     const handleRefresh = useCallback(() => {
         setRefresh(!refresh);
@@ -462,8 +465,8 @@ const Graph = () => {
                                     </GraphRowAction>
                                 )
                         )}
-                        {canManage && schemaCloneEnabled
-                            ? <GraphRowAction onAction={showClone} graph={row.name}>
+                        {canManage && schemaCloneEnabled && row.graphspace === graphspace
+                            ? <GraphRowAction onAction={showClone} graph={row}>
                                 {t('graph.menu.clone')}
                             </GraphRowAction>
                             : <Tooltip title={!schemaCloneEnabled ? cloneUnavailableHint : undefined}>
@@ -479,6 +482,7 @@ const Graph = () => {
         const itemGraphspace = item.graphspace || graphspace;
         const immutable = itemGraphspace === 'neizhianli';
         const sampleDisabled = immutable || !canWrite || Boolean(sampleLoading);
+        const canEditItem = canManage && item.graphspace === graphspace;
         return [
             {
                 key: 'clear',
@@ -501,12 +505,12 @@ const Graph = () => {
             },
             {
                 key: 'edit',
-                disabled: immutable || !canManage,
-                label: immutable || !canManage
+                disabled: immutable || !canEditItem,
+                label: immutable || !canEditItem
                     ? <span className={style.disable}>{t('common.action.edit')}</span>
                     : t('common.action.edit'),
-                onClick: immutable || !canManage
-                    ? undefined : () => editGraph(item.name),
+                onClick: immutable || !canEditItem
+                    ? undefined : () => openGraphEditor('edit', item),
             },
             {
                 key: 'sample-hlm',
@@ -541,11 +545,11 @@ const Graph = () => {
             },
             {
                 key: 'clone',
-                disabled: !canManage || !schemaCloneEnabled,
+                disabled: !canEditItem || !schemaCloneEnabled,
                 label: !schemaCloneEnabled
                     ? <Tooltip title={cloneUnavailableHint}>{t('graph.menu.clone')}</Tooltip>
                     : t('graph.menu.clone'),
-                onClick: canManage && schemaCloneEnabled ? () => showClone(item.name) : undefined,
+                onClick: canEditItem && schemaCloneEnabled ? () => showClone(item) : undefined,
             },
         ].filter(Boolean);
     };
@@ -561,7 +565,7 @@ const Graph = () => {
             page_size: pageSize,
         }, {suppressBusinessErrorToast: true}).then(res => {
             if (res.status === 200) {
-                setData(res.data.records);
+                setData(res.data.records.map(item => ({...item, graphspace: item.graphspace || graphspace})));
                 setPagination(value => ({...value, total: res.data.total}));
 
                 return;
@@ -709,11 +713,12 @@ const Graph = () => {
                     )
                 }
                 <EditLayer
-                    visible={editLayer}
-                    onCancel={handleHideEditLayer}
-                    graphspace={graphspace}
+                    visible={activeEditor?.kind === 'edit'}
+                    onCancel={handleCloseGraphEditor}
+                    graphspace={graphEditor?.graphspace}
                     refresh={handleRefresh}
-                    graph={selectGraph}
+                    graph={graphEditor?.graph}
+                    nickname={graphEditor?.nickname}
                 />
                 <ViewLayer
                     visible={viewLayer}
@@ -721,8 +726,9 @@ const Graph = () => {
                     graph={selectGraph}
                     graphspace={graphspace}
                 />
-                <CloneLayer open={cloneLayer} onCancel={() => setCloneLayer(false)}
-                    refresh={handleRefresh} graphspace={graphspace} graph={selectGraph} />
+                <CloneLayer open={activeEditor?.kind === 'clone'} onCancel={handleCloseGraphEditor}
+                    refresh={handleRefresh} graphspace={graphEditor?.graphspace} graph={graphEditor?.graph}
+                    nickname={graphEditor?.nickname} />
                 <ClearGraphConfirmModal
                     open={Boolean(clearSelection)}
                     graphspace={graphspace}
