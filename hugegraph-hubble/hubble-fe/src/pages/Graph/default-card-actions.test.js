@@ -17,7 +17,7 @@
  */
 
 import {act, fireEvent, render, renderHook, screen, waitFor, within} from '@testing-library/react';
-import {Modal} from 'antd';
+import {message, Modal} from 'antd';
 import Graph from './index';
 import * as api from '../../api';
 import {clearOlapTasks, recordOlapTask, useOlapTasks} from '../../modules/algorithm/olapTaskRegistry';
@@ -158,10 +158,46 @@ test.each([200, 500])('clears only the deleted graph task history after status %
         confirm.mock.calls[0][0].onOk();
         await Promise.resolve();
     });
-    expect(api.manage.delGraph).toHaveBeenCalledWith('space', 'graph-a');
+    expect(api.manage.delGraph).toHaveBeenCalledWith('space', 'graph-a', {suppressBusinessErrorToast: true});
     await waitFor(() => expect(deleted.current).toHaveLength(status === 200 ? 0 : 1));
     expect(other.current).toEqual([{id: -2, algorithm: 'WCC'}]);
     confirm.mockRestore();
+});
+
+test('dismisses the pending graph delete message when the request rejects', async () => {
+    api.manage.getGraphList.mockResolvedValue({
+        status: 200,
+        data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
+    });
+    let rejectDelete;
+    api.manage.delGraph.mockReturnValue(new Promise((_, reject) => {rejectDelete = reject;}));
+    const hide = jest.fn();
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(hide);
+    const error = jest.spyOn(message, 'error').mockImplementation(() => {});
+    const confirm = jest.spyOn(Modal, 'confirm').mockImplementation(() => ({}));
+    recordOlapTask({graphSpace: 'space', graph: 'graph-a', id: -1, algorithm: 'PageRank'});
+    const {result: history} = renderHook(() => useOlapTasks('space', 'graph-a'));
+    try {
+        render(<Graph />);
+        const menu = await screen.findByTestId('graph-card-menu');
+        fireEvent.click(within(menu).getByText('common.action.delete'));
+        const deletion = confirm.mock.calls[0][0].onOk();
+        expect(deletion?.then).toEqual(expect.any(Function));
+        expect(hide).not.toHaveBeenCalled();
+
+        await act(async () => {
+            rejectDelete(new Error('connection lost'));
+            await deletion;
+        });
+        expect(hide).toHaveBeenCalledTimes(1);
+        expect(error).toHaveBeenCalledTimes(1);
+        expect(error).toHaveBeenCalledWith('graph.delete_confirm.failed');
+        expect(history.current).toEqual([{id: -1, algorithm: 'PageRank'}]);
+    } finally {
+        confirm.mockRestore();
+        loading.mockRestore();
+        error.mockRestore();
+    }
 });
 
 test('disables every clear action for the default graph card', async () => {

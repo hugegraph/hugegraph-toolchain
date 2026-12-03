@@ -267,11 +267,13 @@ const Graph = () => {
         Modal.confirm({
             title: t('graph.delete_confirm.title'),
             content: t('graph.delete_confirm.irreversible'),
-            onOk: () => {
+            onOk: async () => {
                 const hide = message.loading(t('graph.delete_confirm.deleting'), 0);
-                api.manage.delGraph(graphspace, graph).then(res => {
-                    hide();
-                    if (res.status === 200) {
+                try {
+                    const res = await api.manage.delGraph(graphspace, graph, {
+                        suppressBusinessErrorToast: true,
+                    });
+                    if (res?.status === 200) {
                         clearOlapTasksForGraph(graphspace, graph);
                         message.success(t('graph.delete_confirm.success'));
                         handleRefresh();
@@ -279,7 +281,13 @@ const Graph = () => {
                     }
 
                     message.error(t('graph.delete_confirm.failed'));
-                });
+                }
+                catch {
+                    message.error(t('graph.delete_confirm.failed'));
+                }
+                finally {
+                    hide();
+                }
             },
         });
     }, [graphspace, handleRefresh, t]);
