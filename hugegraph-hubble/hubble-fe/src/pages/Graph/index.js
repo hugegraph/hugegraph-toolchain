@@ -35,7 +35,7 @@ import {
     Tooltip,
     Empty,
 } from 'antd';
-import {useState, useEffect, useCallback} from 'react';
+import {useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef} from 'react';
 import {useTranslation} from 'react-i18next';
 import {CloneLayer, EditLayer, ViewLayer} from './EditLayer';
 import {PlusOutlined} from '@ant-design/icons';
@@ -59,6 +59,75 @@ import {useAuthContext} from '../../auth/AuthContext';
 import {useGraphspaceAccess} from '../../auth/graphspaceAccess';
 import {clearOlapTasksForGraph} from '../../modules/algorithm/olapTaskRegistry';
 
+const matchesGraphScope = (selection, graphspace, identityEpoch) => (
+    selection && selection.graphspace === graphspace && selection.identityEpoch === identityEpoch
+);
+
+const isAuthRejected = error => [
+    error?.status, error?.data?.status, error?.response?.status, error?.response?.data?.status,
+].some(status => [401, 403].includes(Number(status)));
+
+const scopedConfirmation = (operation, options) => {
+    const dismiss = () => modal?.destroy?.();
+    const modal = Modal.confirm({
+        ...options,
+        onOk: () => operation.dismissals.has(dismiss) && !operation.signal.aborted && operation.canSubmit
+            && options.onOk(),
+        afterClose: () => {
+            operation.dismissals.delete(dismiss);
+            operation.confirmations.delete(modal);
+        },
+    });
+    operation.dismissals.add(dismiss);
+    operation.confirmations.add(modal);
+};
+
+const scopedLoading = (operation, text) => {
+    const hide = message.loading(text, 0);
+    operation.dismissals.add(hide);
+    return () => {
+        if (operation.dismissals.delete(hide)) hide();
+    };
+};
+
+const scopedRequestConfig = operation => ({
+    signal: operation.signal,
+    suppressBusinessErrorToast: true,
+});
+
+const disposeGraphOperation = operation => {
+    if (!operation) return;
+    operation.controller.abort();
+    for (const dismiss of operation.dismissals) dismiss();
+    operation.dismissals.clear();
+    operation.confirmations.clear();
+};
+
+const useGraphOperation = (scope, permitted, checking = false) => {
+    const current = useRef(null);
+    useLayoutEffect(() => {
+        if (current.current?.scope !== scope || (!checking && !permitted)) {
+            disposeGraphOperation(current.current);
+            current.current = null;
+        }
+        if (permitted && !current.current) {
+            const controller = new AbortController();
+            current.current = {scope, controller, signal: controller.signal, dismissals: new Set(),
+                confirmations: new Set()};
+        }
+        const operation = current.current;
+        if (operation) {
+            operation.canSubmit = permitted;
+            for (const modal of operation.confirmations) modal?.update?.({okButtonProps: {disabled: !permitted}});
+        }
+    }, [scope, permitted, checking]);
+    useLayoutEffect(() => () => {
+        disposeGraphOperation(current.current);
+        current.current = null;
+    }, []);
+    return current;
+};
+
 const GraphRowAction = ({onAction, graph, children}) => {
     const handleClick = useCallback(() => onAction(graph), [graph, onAction]);
 
@@ -80,6 +149,7 @@ const GraphNicknameColumn = ({canEdit, onSave, row, t}) => {
 
     return (
         <EditableNicknameCell
+            key={String(canEdit)}
             canEdit={canEdit}
             name={row.name}
             nickname={row.nickname}
@@ -91,22 +161,18 @@ const GraphNicknameColumn = ({canEdit, onSave, row, t}) => {
 
 const Graph = () => {
     const {t} = useTranslation();
-    const [data, setData] = useState([]);
+    const [list, setList] = useState(null);
     const [dateData, setDateData] = useState('');
     const [graphname, setGraphname] = useState('');
     const [searchText, setSearchText] = useState('');
-    const [editLayer, setEditLayer] = useState(false);
-    const [viewLayer, setViewLayer] = useState(false);
-    const [cloneLayer, setCloneLayer] = useState(false);
-    const [selectGraph, setSelectGraph] = useState('');
+    const [graphEditor, setGraphEditor] = useState(null);
+    const [viewSelection, setViewSelection] = useState(null);
     const [listType, setListType] = useState('image');
-    const [refresh, setRefresh] = useState(false);
+    const [listRevision, setListRevision] = useState(0);
     const [pagination, setPagination] = useState({current: 1, pageSize: 11});
     const {current: page, pageSize} = pagination;
-    const [loading, setLoading] = useState(false);
-    const [listUnavailable, setListUnavailable] = useState(false);
     const [clearSelection, setClearSelection] = useState(null);
-    const [sampleLoading, setSampleLoading] = useState('');
+    const [pendingSample, setPendingSample] = useState(null);
     const {graphspace} = useParams();
     const navigate = useNavigate();
     const pdMode = isPdEnabled();
@@ -116,7 +182,26 @@ const Graph = () => {
     const cloneUnavailableHint = t('graph.clone.unavailable');
     const graphDefaultMutationEnabled = isGraphDefaultMutationEnabled(pdMode);
     const {canManage, canWrite} = useGraphspaceAccess(graphspace);
-    const {context: authContext, identityEpoch} = useAuthContext();
+    const {context: authContext, error: authError, loading: authLoading, identityEpoch} = useAuthContext();
+    const listScope = useMemo(() => ({graphspace, identityEpoch}), [graphspace, identityEpoch]);
+    const visibleList = list?.scope === listScope ? list : null;
+    const data = visibleList?.records ?? [];
+    const totalGraphs = visibleList?.total ?? 0;
+    const loading = visibleList?.loading ?? true;
+    const listUnavailable = visibleList?.unavailable ?? false;
+    const visibleView = viewSelection?.scope === listScope ? viewSelection : null;
+    const graphAccessPending = !authContext && (authLoading || !isAuthRejected(authError));
+    const operationScope = useMemo(() => ({listScope, canManage}), [listScope, canManage]);
+    const operationRef = useGraphOperation(operationScope, canManage);
+    const sampleOperationRef = useGraphOperation(listScope, canWrite, graphAccessPending);
+    const visibleClear = clearSelection?.scope === operationScope ? clearSelection : null;
+    const sampleLoading = pendingSample?.scope === listScope && !pendingSample.signal.aborted ? pendingSample.key : '';
+    // The graph list endpoint applies the current reader's Server-side authorization.
+    const canRefreshGraphs = Boolean(authContext);
+    const activeEditor = (graphAccessPending || canManage) &&
+        matchesGraphScope(graphEditor, graphspace, identityEpoch) ? graphEditor : null;
+    const currentGraphAccess = useRef(null);
+    const pendingGraphRefresh = useRef(null);
     const [vermeerEnabled, setVermeerEnabled] = useState(false);
     const canUseGraphCompute = authContext?.role === 'SUPERADMIN' || authContext?.mode === 'NON_AUTH';
     useEffect(() => {
@@ -130,6 +215,30 @@ const Graph = () => {
         return () => { active = false; };
     }, [canUseGraphCompute, identityEpoch]);
 
+    useEffect(() => {
+        if (graphEditor && !activeEditor) {
+            setGraphEditor(null);
+        }
+    }, [activeEditor, graphEditor]);
+
+    const handleRefresh = useCallback(() => {
+        setListRevision(value => value + 1);
+    }, []);
+
+    useLayoutEffect(() => {
+        currentGraphAccess.current = {
+            activeEditor, canManage, canRefreshGraphs, graphAccessPending, graphspace, identityEpoch,
+        };
+        const pending = pendingGraphRefresh.current;
+        if (pending) {
+            const sameScope = matchesGraphScope(pending, graphspace, identityEpoch);
+            if (!sameScope || !graphAccessPending) {
+                pendingGraphRefresh.current = null;
+                if (sameScope && canRefreshGraphs && (!pending.requiresWrite || canWrite)) handleRefresh();
+            }
+        }
+        return () => { currentGraphAccess.current = null; };
+    }, [activeEditor, canManage, canRefreshGraphs, canWrite, graphAccessPending, graphspace, handleRefresh, identityEpoch]);
 
     const handlePagination = useCallback(current => {
         setPagination({...pagination, current});
@@ -146,8 +255,8 @@ const Graph = () => {
 
     const handleSearch = useCallback(val => {
         setGraphname(val);
-        setRefresh(!refresh);
-    }, [refresh]);
+        handleRefresh();
+    }, [handleRefresh]);
 
     const handleSearchTextChange = useCallback(event => {
         setSearchText(event.target.value);
@@ -158,124 +267,145 @@ const Graph = () => {
         setGraphname('');
         setSearchText('');
         setPagination(value => ({...value, current: 1}));
-        setRefresh(value => !value);
-    }, []);
+        handleRefresh();
+    }, [handleRefresh]);
 
-    const showEditLayer = useCallback(() => {
-        setEditLayer(true);
-        setSelectGraph('');
-    }, []);
+    const openGraphEditor = useCallback((kind, item) => {
+        if (!canManage || (item && item.graphspace !== graphspace)) {
+            return;
+        }
+        setGraphEditor({kind, graphspace, identityEpoch, graph: item?.name, nickname: item?.nickname});
+    }, [canManage, graphspace, identityEpoch]);
 
-    const editGraph = useCallback(graph => {
-        setSelectGraph(graph);
-        setEditLayer(true);
-    }, []);
+    const showEditLayer = useCallback(() => openGraphEditor('edit'), [openGraphEditor]);
 
-    const showClone = useCallback(graph => {
-        setSelectGraph(graph);
-        setCloneLayer(true);
-    }, []);
+    const showClone = useCallback(item => openGraphEditor('clone', item), [openGraphEditor]);
 
     const clearGraph = useCallback(graph => {
-        setClearSelection({graph});
-    }, []);
+        if (!operationScope.canManage || operationRef.current?.scope !== operationScope) return;
+        setClearSelection({graph, scope: operationScope});
+    }, [operationRef, operationScope]);
 
     const handleClearSuccess = useCallback(() => {
+        if (!visibleClear || operationRef.current?.scope !== visibleClear.scope) return;
         message.success(t('common.msg.success'));
         setClearSelection(null);
-        setRefresh(value => !value);
-    }, [t]);
+        handleRefresh();
+    }, [handleRefresh, operationRef, t, visibleClear]);
 
     const handleClearCancel = useCallback(() => {
         setClearSelection(null);
     }, []);
 
     const handleClearConfirm = useCallback(() => {
-        return api.manage.clearGraph(graphspace, clearSelection.graph);
-    }, [clearSelection, graphspace]);
+        const operation = operationRef.current;
+        if (!visibleClear || operation?.scope !== visibleClear.scope) {
+            return Promise.reject(new Error(t('graph.clear_confirm.request_failed')));
+        }
+        return api.manage.clearGraph(graphspace, visibleClear.graph, scopedRequestConfig(operation));
+    }, [graphspace, operationRef, t, visibleClear]);
 
     const loadSample = useCallback((graph, dataset) => {
-        Modal.confirm({
+        const operation = sampleOperationRef.current;
+        if (!operation?.canSubmit || operation.scope !== listScope) return;
+        scopedConfirmation(operation, {
             title: t(`graph.sample.${dataset}_title`),
             content: t(`graph.sample.${dataset}_description`, {graph}),
             okText: t('graph.sample.confirm'),
             cancelText: t('common.action.cancel'),
             onOk: async () => {
-                setSampleLoading(`${graph}:${dataset}`);
+                setPendingSample({scope: listScope, signal: operation.signal, key: `${graph}:${dataset}`});
                 try {
                     const res = await api.manage.loadSampleGraph(
                         graphspace,
                         graph,
                         dataset,
-                        {suppressBusinessErrorToast: true}
+                        scopedRequestConfig(operation)
                     );
+                    if (operation.signal.aborted) return;
                     if (res.status !== 200) {
                         throw new Error(res.message || t('graph.sample.failed'));
                     }
-                    message.success(t('graph.sample.success', {
-                        vertices: res.data.vertices,
-                        edges: res.data.edges,
-                    }));
-                    setRefresh(value => !value);
+                    if (operation.canSubmit) {
+                        message.success(t('graph.sample.success', {vertices: res.data.vertices, edges: res.data.edges}));
+                        handleRefresh();
+                    }
+                    else if (!matchesGraphScope(pendingGraphRefresh.current, graphspace, identityEpoch)) {
+                        pendingGraphRefresh.current = {graphspace, identityEpoch, requiresWrite: true};
+                    }
                 }
                 catch (error) {
-                    message.error(error.message || t('graph.sample.failed'));
+                    if (!operation.signal.aborted && operation.canSubmit) {
+                        message.error(error.message || t('graph.sample.failed'));
+                    }
                 }
                 finally {
-                    setSampleLoading('');
+                    if (!operation.signal.aborted) setPendingSample(null);
                 }
             },
         });
-    }, [graphspace, t]);
+    }, [graphspace, handleRefresh, identityEpoch, listScope, sampleOperationRef, t]);
 
     const showSchema = useCallback(graph => {
-        setViewLayer(true);
-        setSelectGraph(graph);
-    }, []);
+        setViewSelection({graph, scope: listScope});
+    }, [listScope]);
 
     const deleteGraph = useCallback(graph => {
-        Modal.confirm({
+        const operation = operationRef.current;
+        if (!operationScope.canManage || operation?.scope !== operationScope) return;
+        scopedConfirmation(operation, {
             title: t('graph.delete_confirm.title'),
             content: t('graph.delete_confirm.irreversible'),
-            onOk: () => {
-                const hide = message.loading(t('graph.delete_confirm.deleting'), 0);
-                api.manage.delGraph(graphspace, graph).then(res => {
-                    hide();
-                    if (res.status === 200) {
+            onOk: async () => {
+                const hide = scopedLoading(operation, t('graph.delete_confirm.deleting'));
+                const showFailure = failure => {
+                    if (failure?.status === 429) return;
+                    const fallback = t('graph.delete_confirm.failed');
+                    const isClientError = failure?.status >= 400 && failure.status < 500;
+                    message.error(isClientError ? sanitizePublicError(failure.message, fallback) : fallback);
+                };
+                try {
+                    const res = await api.manage.delGraph(graphspace, graph, scopedRequestConfig(operation));
+                    if (operation.signal.aborted) return;
+                    if (res?.status === 200) {
                         clearOlapTasksForGraph(graphspace, graph);
                         message.success(t('graph.delete_confirm.success'));
-                        setRefresh(value => !value);
+                        handleRefresh();
                         return;
                     }
 
-                    message.error(t('graph.delete_confirm.failed'));
-                });
+                    showFailure(res);
+                }
+                catch (error) {
+                    if (!operation.signal.aborted) showFailure(error?.response?.data ?? error?.data);
+                }
+                finally {
+                    hide();
+                }
             },
         });
-    }, [graphspace, t]);
+    }, [graphspace, handleRefresh, operationRef, operationScope, t]);
 
-    const setDefault = useCallback(graph => {
-        const hide = message.loading(t('graph.set_default.setting'), 0);
-        return api.manage.setDefaultGraph(graphspace, graph, {
-            suppressBusinessErrorToast: true,
-        }).then(res => {
-            hide();
+    const setDefault = useCallback((graph, operation) => {
+        const hide = scopedLoading(operation, t('graph.set_default.setting'));
+        return api.manage.setDefaultGraph(graphspace, graph, scopedRequestConfig(operation)).then(res => {
+            if (operation.signal.aborted) return;
             if (res.status === 200) {
                 message.success(t('graph.set_default.success'));
-                setRefresh(value => !value);
+                handleRefresh();
                 return;
             }
             message.error(t('common.msg.operation_failed'));
         }).catch(() => {
-            hide();
-            message.error(t('common.msg.operation_failed'));
-        });
-    }, [graphspace, t]);
+            if (!operation.signal.aborted) message.error(t('common.msg.operation_failed'));
+        }).finally(hide);
+    }, [graphspace, handleRefresh, t]);
 
     const handleSetDefault = useCallback(graph => {
-        api.manage.getDefaultGraph(graphspace, {
-            suppressBusinessErrorToast: true,
-        }).then(res => {
+        const operation = operationRef.current;
+        if (!operationScope.canManage || operation?.scope !== operationScope) return;
+        api.manage.getDefaultGraph(graphspace, scopedRequestConfig(operation)).then(res => {
+            if (operation.signal.aborted) return;
             if (res.status !== 200) {
                 message.error(t('common.msg.operation_failed'));
                 return;
@@ -284,17 +414,19 @@ const Graph = () => {
             const value = res.data.default_graph;
             const defaults = Array.isArray(value) ? value : [value].filter(Boolean);
             if (defaults.some(defaultGraph => defaultGraph !== graph)) {
-                Modal.confirm({
+                scopedConfirmation(operation, {
                     title: t('graph.set_default_confirm'),
-                    onOk: () => setDefault(graph),
+                    onOk: () => setDefault(graph, operation),
                 });
 
                 return;
             }
 
-            setDefault(graph);
-        }).catch(() => message.error(t('common.msg.operation_failed')));
-    }, [graphspace, setDefault, t]);
+            setDefault(graph, operation);
+        }).catch(() => {
+            if (!operation.signal.aborted) message.error(t('common.msg.operation_failed'));
+        });
+    }, [graphspace, operationRef, operationScope, setDefault, t]);
 
     const handleBack = useCallback(() => {
         if (isPdEnabled()) {
@@ -305,16 +437,30 @@ const Graph = () => {
         }
     }, [navigate]);
 
-    const handleHideEditLayer = useCallback(() => {
-        setEditLayer(false);
-    }, []);
+    const handleCloseGraphEditor = useCallback(() => {
+        setGraphEditor(current => current === graphEditor ? null : current);
+    }, [graphEditor]);
 
-    const handleRefresh = useCallback(() => {
-        setRefresh(!refresh);
-    }, [refresh]);
+    const isSubmissionAllowed = useCallback(() => {
+        const access = currentGraphAccess.current;
+        return Boolean(access?.canManage && access.activeEditor === graphEditor);
+    }, [graphEditor]);
+
+    const refreshEditedGraphs = useCallback(() => {
+        const access = currentGraphAccess.current;
+        if (!matchesGraphScope(access, graphspace, identityEpoch)) {
+            return;
+        }
+        if (access.canRefreshGraphs) {
+            handleRefresh();
+        }
+        else if (access.graphAccessPending) {
+            pendingGraphRefresh.current = {graphspace, identityEpoch};
+        }
+    }, [graphspace, handleRefresh, identityEpoch]);
 
     const handleHideViewLayer = useCallback(() => {
-        setViewLayer(false);
+        setViewSelection(null);
     }, []);
 
     const handleDatePickerChange = useCallback((_, val) => setDateData(val), []);
@@ -323,37 +469,41 @@ const Graph = () => {
     const saveNickname = useCallback(async (row, nickname) => {
         const rowGraphspace = row.graphspace || graphspace;
         const fallbackError = t('common.msg.operation_failed');
+        const operation = operationRef.current;
+        if (!operationScope.canManage || operation?.scope !== operationScope || rowGraphspace !== graphspace) {
+            return;
+        }
         try {
             const update = await api.manage.updateGraph(
                 rowGraphspace,
                 row.name,
                 {nickname},
-                {suppressBusinessErrorToast: true}
+                scopedRequestConfig(operation)
             );
+            if (operation.signal.aborted) return;
             if (update.status !== 200) {
                 throw new Error(sanitizePublicError(update.message, fallbackError));
             }
 
-            const detail = await api.manage.getGraph(rowGraphspace, row.name, {
-                suppressBusinessErrorToast: true,
-            });
+            const detail = await api.manage.getGraph(rowGraphspace, row.name, scopedRequestConfig(operation));
+            if (operation.signal.aborted) return;
             if (detail.status !== 200) {
                 throw new Error(sanitizePublicError(detail.message, fallbackError));
             }
 
             const serverNickname = detail.data?.nickname ?? '';
-            setData(current => current.map(item => (
-                item.name === row.name && (item.graphspace || graphspace) === rowGraphspace
-                    ? {...item, ...detail.data, nickname: serverNickname}
-                    : item
-            )));
+            setList(current => current?.scope === listScope ? {...current, records: current.records.map(item => (
+                item.name === row.name && item.graphspace === rowGraphspace
+                    ? {...item, ...detail.data, nickname: serverNickname} : item
+            ))} : current);
             return serverNickname;
         }
         catch (error) {
+            if (operation.signal.aborted) return;
             const errorMessage = error?.response?.data?.message || error?.message;
             throw new Error(sanitizePublicError(errorMessage, fallbackError), {cause: error});
         }
-    }, [graphspace, t]);
+    }, [graphspace, listScope, operationRef, operationScope, t]);
 
     const emptyState = (
         <Empty
@@ -462,8 +612,8 @@ const Graph = () => {
                                     </GraphRowAction>
                                 )
                         )}
-                        {canManage && schemaCloneEnabled
-                            ? <GraphRowAction onAction={showClone} graph={row.name}>
+                        {canManage && schemaCloneEnabled && row.graphspace === graphspace
+                            ? <GraphRowAction onAction={showClone} graph={row}>
                                 {t('graph.menu.clone')}
                             </GraphRowAction>
                             : <Tooltip title={!schemaCloneEnabled ? cloneUnavailableHint : undefined}>
@@ -479,6 +629,7 @@ const Graph = () => {
         const itemGraphspace = item.graphspace || graphspace;
         const immutable = itemGraphspace === 'neizhianli';
         const sampleDisabled = immutable || !canWrite || Boolean(sampleLoading);
+        const canEditItem = canManage && item.graphspace === graphspace;
         return [
             {
                 key: 'clear',
@@ -501,12 +652,12 @@ const Graph = () => {
             },
             {
                 key: 'edit',
-                disabled: immutable || !canManage,
-                label: immutable || !canManage
+                disabled: immutable || !canEditItem,
+                label: immutable || !canEditItem
                     ? <span className={style.disable}>{t('common.action.edit')}</span>
                     : t('common.action.edit'),
-                onClick: immutable || !canManage
-                    ? undefined : () => editGraph(item.name),
+                onClick: immutable || !canEditItem
+                    ? undefined : () => openGraphEditor('edit', item),
             },
             {
                 key: 'sample-hlm',
@@ -541,39 +692,48 @@ const Graph = () => {
             },
             {
                 key: 'clone',
-                disabled: !canManage || !schemaCloneEnabled,
+                disabled: !canEditItem || !schemaCloneEnabled,
                 label: !schemaCloneEnabled
                     ? <Tooltip title={cloneUnavailableHint}>{t('graph.menu.clone')}</Tooltip>
                     : t('graph.menu.clone'),
-                onClick: canManage && schemaCloneEnabled ? () => showClone(item.name) : undefined,
+                onClick: canEditItem && schemaCloneEnabled ? () => showClone(item) : undefined,
             },
         ].filter(Boolean);
     };
 
     useEffect(() => {
-        setLoading(true);
-        setListUnavailable(false);
+        const controller = new AbortController();
+        const {signal} = controller;
+        setList(current => {
+            const prior = current?.scope === listScope ? current : {scope: listScope, records: [], total: 0};
+            return {...prior, request: signal, unavailable: false, loading: true};
+        });
+        const settle = updates => {
+            if (!signal.aborted) {
+                setList(current => current?.request === signal ? {...current, ...updates, loading: false} : current);
+            }
+        };
+        const fail = failure => settle(isAuthRejected(failure)
+            ? {unavailable: true, records: [], total: 0} : {unavailable: true});
 
         api.manage.getGraphList(graphspace, {
             create_time: dateData,
             query: graphname,
             page_no: page,
             page_size: pageSize,
-        }, {suppressBusinessErrorToast: true}).then(res => {
+        }, {signal, suppressBusinessErrorToast: true}).then(res => {
+            if (signal.aborted) return;
             if (res.status === 200) {
-                setData(res.data.records);
-                setPagination(value => ({...value, total: res.data.total}));
-
+                const records = res.data.records.filter(item => !item.graphspace || item.graphspace === graphspace)
+                    .map(item => ({...item, graphspace}));
+                settle({records, total: res.data.total, unavailable: false});
                 return;
             }
-            setListUnavailable(true);
-        }).catch(() => {
-            setListUnavailable(true);
-        }).finally(() => {
-            setLoading(false);
-        });
+            fail(res);
+        }).catch(fail);
 
-    }, [refresh, page, pageSize, listType, dateData, graphspace, graphname]);
+        return () => controller.abort();
+    }, [listScope, listRevision, page, pageSize, listType, dateData, graphspace, graphname]);
 
     return (
         <Spin spinning={loading}>
@@ -638,7 +798,7 @@ const Graph = () => {
                 {listType === 'image'
                     ? (
                         <>
-                            {!listUnavailable && data.length === 0 && emptyState}
+                            {!loading && !listUnavailable && data.length === 0 && emptyState}
                             <Row gutter={[10, 10]} justify='start'>
                                 {data.map(item => {
                                     const menus = getMenus(item);
@@ -674,7 +834,7 @@ const Graph = () => {
                                     <Pagination
                                         current={pagination.current}
                                         pageSize={pagination.pageSize}
-                                        total={pagination.total}
+                                        total={totalGraphs}
                                         onChange={handlePagination}
                                         showSizeChanger={false}
                                     />
@@ -701,32 +861,37 @@ const Graph = () => {
                                 dataSource={data}
                                 rowKey='name'
                                 scroll={{x: 'max-content'}}
-                                locale={{emptyText: listUnavailable ? null : emptyState}}
-                                pagination={pagination}
+                                locale={{emptyText: loading || listUnavailable ? null : emptyState}}
+                                pagination={{...pagination, total: totalGraphs}}
                                 onChange={handleTable}
                             />
                         </>
                     )
                 }
                 <EditLayer
-                    visible={editLayer}
-                    onCancel={handleHideEditLayer}
-                    graphspace={graphspace}
-                    refresh={handleRefresh}
-                    graph={selectGraph}
+                    visible={activeEditor?.kind === 'edit'}
+                    onCancel={handleCloseGraphEditor}
+                    graphspace={graphEditor?.graphspace}
+                    refresh={refreshEditedGraphs}
+                    graph={graphEditor?.graph}
+                    nickname={graphEditor?.nickname}
+                    submitDisabled={!canManage}
+                    isSubmissionAllowed={isSubmissionAllowed}
                 />
                 <ViewLayer
-                    visible={viewLayer}
+                    visible={Boolean(visibleView)}
                     onCancel={handleHideViewLayer}
-                    graph={selectGraph}
+                    graph={visibleView?.graph}
                     graphspace={graphspace}
                 />
-                <CloneLayer open={cloneLayer} onCancel={() => setCloneLayer(false)}
-                    refresh={handleRefresh} graphspace={graphspace} graph={selectGraph} />
+                <CloneLayer open={activeEditor?.kind === 'clone'} onCancel={handleCloseGraphEditor}
+                    refresh={refreshEditedGraphs} graphspace={graphEditor?.graphspace} graph={graphEditor?.graph}
+                    nickname={graphEditor?.nickname} submitDisabled={!canManage}
+                    isSubmissionAllowed={isSubmissionAllowed} />
                 <ClearGraphConfirmModal
-                    open={Boolean(clearSelection)}
+                    open={Boolean(visibleClear)}
                     graphspace={graphspace}
-                    graph={clearSelection?.graph || ''}
+                    graph={visibleClear?.graph || ''}
                     onCancel={handleClearCancel}
                     onSuccess={handleClearSuccess}
                     onConfirm={handleClearConfirm}

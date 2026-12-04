@@ -131,11 +131,16 @@ describe.each(['./request'])('%s error semantics', modulePath => {
         expect(messageError).toHaveBeenCalledWith('request.failed');
     });
 
-    it.each([{code: 'ERR_CANCELED'}, {__CANCEL__: true}])(
+    it.each([
+        {code: 'ERR_CANCELED'}, {__CANCEL__: true},
+        {code: 'ERR_CANCELED', response: {status: 401}},
+        {code: 'ERR_CANCELED', response: {status: 429}},
+    ])(
         'keeps intentional cancellation rejected without an error toast (%j)', async error => {
-            const {reject, messageError, clearLogin} = loadResponseHandlers(modulePath);
+            const {reject, messageError, modalWarning, clearLogin} = loadResponseHandlers(modulePath);
             await expect(reject(error)).rejects.toBe(error);
             expect(messageError).not.toHaveBeenCalled();
+            expect(modalWarning).not.toHaveBeenCalled();
             expect(clearLogin).not.toHaveBeenCalled();
         }
     );
@@ -472,6 +477,41 @@ describe.each(['./request'])('%s error semantics', modulePath => {
         expect(reject(error)).toBe(error.response);
         expect(reject(error)).toBe(error.response);
         expect(modalWarning).toHaveBeenCalledTimes(1);
+        expect(messageError).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ['', 'request.throttled'],
+        [{message: '  '}, 'request.throttled'],
+        [{message: 42}, 'request.throttled'],
+        [{message: 'Retry later'}, 'Retry later'],
+        [{status: 429, message: 'Retry later'}, 'Retry later'],
+    ])('keeps one readable warning and a DELETE throttle status for response body %j', async (data, content) => {
+            const {instance, reject, request, modalWarning, messageError} = loadResponseHandlers(modulePath);
+            const url = '/graphspaces/DEFAULT/graphs/source';
+            const config = {suppressBusinessErrorToast: true};
+            instance.delete.mockImplementation((_, options) =>
+                reject({config: {...options, url}, response: {status: 429, data}}));
+
+            await expect(request.delete(url, undefined, config)).resolves.toMatchObject({status: 429});
+            expect(modalWarning).toHaveBeenCalledTimes(1);
+            expect(modalWarning).toHaveBeenCalledWith(expect.objectContaining({content}));
+            expect(messageError).not.toHaveBeenCalled();
+        }
+    );
+
+    it('keeps DELETE error payloads and transport rejection semantics intact', async () => {
+        const {instance, reject, request, messageError} = loadResponseHandlers(modulePath);
+        const url = '/graphspaces/DEFAULT/graphs/source';
+        const options = {suppressBusinessErrorToast: true};
+        const businessFailure = {status: 409, message: 'Graph has active tasks'};
+        instance.delete.mockImplementationOnce((_, config) =>
+            reject({config, response: {status: 409, data: businessFailure}}));
+        const offline = new Error('Network Error');
+        instance.delete.mockImplementationOnce((_, config) => reject(Object.assign(offline, {config})));
+
+        await expect(request.delete(url, undefined, options)).resolves.toEqual(businessFailure);
+        await expect(request.delete(url, undefined, options)).rejects.toBe(offline);
         expect(messageError).not.toHaveBeenCalled();
     });
 

@@ -371,6 +371,131 @@ test('recovers from an update request rejection and allows retry', async () => {
     messageError.mockRestore();
 });
 
+test('preserves typed aliases while loading and ignores a previous graph response', async () => {
+    const graphA = deferred();
+    const graphB = deferred();
+    api.manage.getGraph.mockReturnValueOnce(graphA.promise).mockReturnValueOnce(graphB.promise);
+    api.manage.updateGraph.mockResolvedValue({status: 200});
+    const editor = (visible, graph) => (
+        <EditLayer visible={visible} onCancel={jest.fn()} refresh={jest.fn()} graphspace='DEFAULT' graph={graph} />
+    );
+    const view = render(editor(true, 'graph_a'));
+    expect(screen.getByRole('button', {name: 'OK'})).toBeDisabled();
+    view.rerender(editor(false, 'graph_a'));
+    view.rerender(editor(true, 'graph_b'));
+    const nickname = () => screen.getByPlaceholderText('graph.form.nickname_placeholder');
+    await act(async () => fireEvent.change(nickname(), {target: {value: 'Draft_alias'}}));
+    expect(screen.getByRole('button', {name: 'OK'})).toBeDisabled();
+
+    await act(async () => graphB.resolve({status: 200, data: {name: 'graph_b', nickname: 'AliasB'}}));
+    await act(async () => graphA.resolve({status: 200, data: {name: 'graph_a', nickname: 'AliasA'}}));
+    expect(nickname()).toHaveValue('Draft_alias');
+    expect(screen.getByPlaceholderText('graph.form.name_placeholder')).toHaveValue('graph_b');
+    await userEvent.click(screen.getByRole('button', {name: 'OK'}));
+    await waitFor(() => expect(api.manage.updateGraph).toHaveBeenCalledWith(
+        'DEFAULT', 'graph_b', {nickname: 'Draft_alias'}, {suppressBusinessErrorToast: true}
+    ));
+});
+
+test('makes the graph detail failure retryable before an alias can be written', async () => {
+    api.manage.getGraph.mockResolvedValueOnce({status: 503}).mockResolvedValueOnce({
+        status: 200, data: {name: 'graph_a', nickname: 'Saved_alias'},
+    });
+    render(<EditLayer visible onCancel={jest.fn()} refresh={jest.fn()} graphspace='DEFAULT' graph='graph_a' />);
+    expect(await screen.findByText('graph.form.detail_load_failed')).toBeInTheDocument();
+    expect(screen.getByRole('button', {name: 'OK'})).toBeDisabled();
+    expect(api.manage.updateGraph).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', {name: 'graph.form.detail_retry'}));
+    await waitFor(() => expect(screen.getByPlaceholderText('graph.form.nickname_placeholder'))
+        .toHaveValue('Saved_alias'));
+    expect(screen.getByRole('button', {name: 'OK'})).toBeEnabled();
+});
+
+test('refreshes a late confirmed save without changing the reopened graph editor', async () => {
+    api.manage.getGraph.mockImplementation(async (_, name) => ({status: 200, data: {name}}));
+    const save = deferred();
+    api.manage.updateGraph.mockReturnValue(save.promise);
+    const refresh = jest.fn();
+    const onCancel = jest.fn();
+    const editor = (visible, graph) => (
+        <EditLayer visible={visible} onCancel={onCancel} refresh={refresh} graphspace='DEFAULT' graph={graph} />
+    );
+    const view = render(editor(true, 'graph_a'));
+    const ok = () => screen.getByRole('button', {name: 'OK'});
+    const alias = () => screen.getByPlaceholderText('graph.form.nickname_placeholder');
+    await waitFor(() => expect(ok()).toBeEnabled());
+    fireEvent.change(alias(), {target: {value: 'Saved_alias'}});
+    fireEvent.click(ok());
+    await waitFor(() => expect(api.manage.updateGraph).toHaveBeenCalledTimes(1));
+
+    view.rerender(editor(false, 'graph_a'));
+    view.rerender(editor(true, 'graph_b'));
+    await waitFor(() => expect(ok()).toBeEnabled());
+    fireEvent.change(alias(), {target: {value: 'New_draft'}});
+    await act(async () => save.resolve({status: 200}));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(alias()).toHaveValue('New_draft');
+    expect(screen.getByPlaceholderText('graph.form.name_placeholder')).toHaveValue('graph_b');
+});
+
+test('blocks a submission if permission still needs confirmation after validation', async () => {
+    api.manage.getGraph.mockResolvedValue({status: 200, data: {name: 'graph_a'}});
+    const validation = deferred();
+    const validateForm = jest.fn(() => validation.promise);
+    const isSubmissionAllowed = jest.fn(() => true);
+    const editor = submitDisabled => (
+        <EditLayer visible graphspace='DEFAULT' graph='graph_a' onCancel={jest.fn()} refresh={jest.fn()}
+            validateForm={validateForm} isSubmissionAllowed={isSubmissionAllowed} submitDisabled={submitDisabled} />
+    );
+    const view = render(editor(false));
+    const ok = () => screen.getByRole('button', {name: 'OK'});
+    const alias = screen.getByPlaceholderText('graph.form.nickname_placeholder');
+    await waitFor(() => expect(ok()).toBeEnabled());
+    fireEvent.change(alias, {target: {value: 'Draft_alias'}});
+    fireEvent.click(ok());
+    expect(validateForm).toHaveBeenCalledTimes(1);
+
+    isSubmissionAllowed.mockReturnValue(false);
+    view.rerender(editor(true));
+    await act(async () => validation.resolve({nickname: 'Draft_alias'}));
+    expect(ok()).toBeDisabled();
+    expect(alias).toHaveValue('Draft_alias');
+    expect(api.manage.updateGraph).not.toHaveBeenCalled();
+});
+
+test('keeps the stored profile alias when graph detail substitutes the graph name', async () => {
+    api.manage.getGraph.mockResolvedValue({status: 200, data: {name: 'graph_a', nickname: 'graph_a'}});
+    render(<EditLayer visible onCancel={jest.fn()} refresh={jest.fn()} graphspace='DEFAULT'
+        graph='graph_a' nickname='Profile_alias' />);
+    await waitFor(() => expect(screen.getByPlaceholderText('graph.form.nickname_placeholder'))
+        .toHaveValue('Profile_alias'));
+    expect(screen.getByRole('button', {name: 'OK'})).toBeEnabled();
+});
+
+test.each([
+    ['Legacy alias with spaces', false],
+    ['Stale_alias', false],
+    ['Stale_alias', true],
+])('closes with a profile alias %s and changed back %s without writing', async (nickname, changedBack) => {
+    api.manage.getGraph.mockResolvedValue({status: 200, data: {name: 'graph_a'}});
+    api.manage.updateGraph.mockResolvedValue({status: 200});
+    const onCancel = jest.fn();
+    const refresh = jest.fn();
+    render(<EditLayer visible onCancel={onCancel} refresh={refresh} graphspace='DEFAULT'
+        graph='graph_a' nickname={nickname} />);
+    const alias = screen.getByPlaceholderText('graph.form.nickname_placeholder');
+    await waitFor(() => expect(alias).toHaveValue(nickname));
+    if (changedBack) {
+        fireEvent.change(alias, {target: {value: 'Another_alias'}});
+        fireEvent.change(alias, {target: {value: nickname}});
+    }
+    fireEvent.click(screen.getByRole('button', {name: 'OK'}));
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    expect(api.manage.updateGraph).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+});
+
 test('keeps the resolved update business-error message and resets loading', async () => {
     api.manage.getGraph.mockResolvedValue({
         status: 200,
@@ -395,6 +520,7 @@ test('keeps the resolved update business-error message and resets loading', asyn
 
     const alias = screen.getByPlaceholderText('graph.form.nickname_placeholder');
     await waitFor(() => expect(alias).toHaveValue('Movies'));
+    fireEvent.change(alias, {target: {value: 'Movie_Catalog'}});
     const confirm = screen.getByRole('button', {name: 'OK'});
     await userEvent.click(confirm);
 

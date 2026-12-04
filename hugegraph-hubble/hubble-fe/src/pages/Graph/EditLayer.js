@@ -27,6 +27,7 @@ import {getResourceAlias} from '../../utils/displayName';
 import {isPdEnabled} from '../../utils/config';
 
 const PAGE_ERROR_CONFIG = {suppressBusinessErrorToast: true};
+const GRAPH_ALIAS_LIMIT = 48;
 const DUPLICATE_SCHEMA_TEMPLATE
     = 'Cannot create schema template since it has been created';
 
@@ -43,6 +44,20 @@ const errorMessage = error => (
 const isDuplicateSchemaError = error => (
     (error?.message || error?.response?.data?.message) === DUPLICATE_SCHEMA_TEMPLATE
 );
+
+const prefillAlias = (form, value) => {
+    if (!form.isFieldTouched('nickname')) {
+        form.setFields([{name: 'nickname', value, touched: false}]);
+    }
+};
+
+const allowSubmission = () => true;
+
+const cloneAlias = (graph, suffix, ...aliases) => {
+    const source = aliases.find(alias => typeof alias === 'string' && alias
+        && rules.hasOnlyPropertyNameCharacters(alias)) || graph;
+    return source.slice(0, GRAPH_ALIAS_LIMIT - suffix.length) + suffix;
+};
 
 export const validateGraphFields = async form => {
     try {
@@ -62,12 +77,20 @@ const EditLayer = ({
     refresh,
     graphspace,
     graph,
+    nickname,
+    submitDisabled = false,
+    isSubmissionAllowed = allowSubmission,
     validateForm = validateGraphFields,
 }) => {
     const [schemaList, setSchemaList] = useState([]);
     const [schemaLoading, setSchemaLoading] = useState(false);
     const [schemaError, setSchemaError] = useState(false);
     const [loading, setLoading] = useState(false);
+    const [detail, setDetail] = useState(null);
+    const detailRequest = useRef(null);
+    const editorScope = useMemo(() => ({graphspace, graph, visible}), [graphspace, graph, visible]);
+    const detailStatus = detail?.scope === editorScope ? detail.status : 'loading';
+    const initialAlias = detail?.initialAlias;
     const [form] = Form.useForm();
     const {t} = useTranslation();
     const pdMode = isPdEnabled();
@@ -156,7 +179,41 @@ const EditLayer = ({
         form.setFieldValue('schema', undefined);
     }, [form]);
 
+    const loadGraphDetail = useCallback(async () => {
+        const request = Symbol('graph-detail');
+        detailRequest.current = request;
+        setDetail({scope: editorScope, status: 'loading'});
+        try {
+            const result = await api.manage.getGraph(graphspace, graph, PAGE_ERROR_CONFIG);
+            if (detailRequest.current !== request) {
+                return;
+            }
+            if (result?.status !== 200 || result.data?.name !== graph ||
+                (result.data.graphspace && result.data.graphspace !== graphspace)) {
+                setDetail({scope: editorScope, status: 'failed'});
+                return;
+            }
+            // Hubble can fill the detail nickname with the graph name; the card has the profile alias.
+            const initialAlias = getResourceAlias(graph, result.data.nickname) || getResourceAlias(graph, nickname);
+            prefillAlias(form, initialAlias);
+            setDetail({scope: editorScope, status: 'ready', initialAlias});
+        }
+        catch {
+            if (detailRequest.current === request) {
+                setDetail({scope: editorScope, status: 'failed'});
+            }
+        }
+    }, [editorScope, form, graph, graphspace, nickname]);
+
     const onFinish = useCallback(async () => {
+        const request = detailRequest.current;
+        if (submitDisabled || !isSubmissionAllowed() || (graph && detailStatus !== 'ready')) {
+            return;
+        }
+        if (graph && (form.getFieldValue('nickname') ?? '') === initialAlias) {
+            onCancel();
+            return;
+        }
         let values;
         try {
             values = await validateForm(form);
@@ -165,7 +222,7 @@ const EditLayer = ({
             message.error(t('common.msg.operation_failed'));
             return;
         }
-        if (!values) {
+        if (!values || !isSubmissionAllowed() || (graph && detailRequest.current !== request)) {
             return;
         }
         setLoading(true);
@@ -177,15 +234,23 @@ const EditLayer = ({
                 {nickname: values.nickname},
                 PAGE_ERROR_CONFIG
             ).then(res => {
+                if (res.status === 200) {
+                    refresh();
+                }
+                if (detailRequest.current !== request) {
+                    return;
+                }
                 setLoading(false);
                 if (res.status === 200) {
                     message.success(t('graph.form.update_success'));
                     onCancel();
-                    refresh();
                     return;
                 }
                 message.error(res.message);
             }).catch(() => {
+                if (detailRequest.current !== request) {
+                    return;
+                }
                 setLoading(false);
                 message.error(t('common.msg.operation_failed'));
             });
@@ -282,39 +347,40 @@ const EditLayer = ({
             message.error(error.message || t('common.msg.operation_failed'));
         });
     }, [
+        detailStatus,
         ensureBuiltinTemplate,
         form,
         graph,
         graphspace,
+        initialAlias,
+        isSubmissionAllowed,
         onCancel,
         pdMode,
         refresh,
         schemaList,
+        submitDisabled,
         t,
         validateForm,
     ]);
 
     useEffect(() => {
         if (!visible) {
-            return;
+            return undefined;
         }
+        form.resetFields();
+        setLoading(false);
+        if (graph) {
+            form.setFieldValue('graph', graph);
+            loadGraphDetail();
+        }
+        return () => { detailRequest.current = null; };
+    }, [visible, graph, form, loadGraphDetail]);
 
-        if (!graph) {
+    useEffect(() => {
+        if (visible && !graph) {
             loadSchemaTemplates();
         }
-
-        if (graph) {
-            api.manage.getGraph(graphspace, graph).then(res => {
-                if (res.status === 200) {
-                    form.setFieldsValue({
-                        ...res.data,
-                        graph: res.data.name,
-                        nickname: getResourceAlias(res.data.name, res.data.nickname),
-                    });
-                }
-            });
-        }
-    }, [visible, graph, form, graphspace, loadSchemaTemplates]);
+    }, [visible, graph, loadSchemaTemplates]);
 
     return (
         <Modal
@@ -325,8 +391,18 @@ const EditLayer = ({
             width={600}
             onOk={onFinish}
             confirmLoading={loading}
+            okButtonProps={{disabled: submitDisabled || Boolean(graph && detailStatus !== 'ready')}}
             mask={{closable: false}}
         >
+            {submitDisabled && <p role='status'>{t('graph.form.permission_pending')}</p>}
+            {graph && detailStatus === 'loading' && (
+                <p role='status'>{t('graph.form.detail_loading')}</p>
+            )}
+            {graph && detailStatus === 'failed' && (
+                <Alert type='error' showIcon title={t('graph.form.detail_load_failed')} action={
+                    <Button size='small' onClick={loadGraphDetail}>{t('graph.form.detail_retry')}</Button>
+                } />
+            )}
             <Form
                 form={form}
                 labelCol={{span: 6}}
@@ -344,7 +420,7 @@ const EditLayer = ({
                     label={t('graph.form.nickname')}
                     extra={t('graph.form.nickname_help')}
                     // Keep this validation aligned with Server GraphManager.checkNickname().
-                    rules={[rules.isPropertyName(), {type: 'string', max: 48}]}
+                    rules={[rules.isPropertyName(), {type: 'string', max: GRAPH_ALIAS_LIMIT}]}
                     name='nickname'
                 >
                     <Input placeholder={t('graph.form.nickname_placeholder')} />
@@ -526,29 +602,38 @@ const ViewLayer = ({visible, onCancel, graphspace, graph}) => {
     );
 };
 
-const CloneLayer = ({open, onCancel, refresh, graphspace, graph}) => {
+const CloneLayer = ({
+    open, onCancel, refresh, graphspace, graph, nickname,
+    submitDisabled = false, isSubmissionAllowed = allowSubmission,
+}) => {
     const [form] = Form.useForm();
     const [loading, setLoading] = useState(false);
+    const [sourceLoading, setSourceLoading] = useState(false);
     const generation = useRef(0);
     const {t} = useTranslation();
 
     useEffect(() => {
         generation.current += 1;
         setLoading(false);
+        setSourceLoading(open);
         if (!open) return;
         form.resetFields();
+        const suffix = t('graph.clone.nickname_suffix');
+        prefillAlias(form, cloneAlias(graph, suffix, nickname));
         let active = true;
-        api.manage.getGraph(graphspace, graph).then(res => {
+        api.manage.getGraph(graphspace, graph, PAGE_ERROR_CONFIG).then(res => {
             if (active && res.status === 200) {
-                form.setFieldsValue({
-                    nickname: t('graph.clone.nickname', {nickname: res.data.nickname || graph}),
-                });
+                const detailAlias = getResourceAlias(graph, res.data?.nickname);
+                prefillAlias(form, cloneAlias(graph, suffix, detailAlias, nickname));
             }
-        }).catch(() => {});
+        }).catch(() => {}).finally(() => {
+            if (active) setSourceLoading(false);
+        });
         return () => { active = false; generation.current += 1; };
-    }, [open, graphspace, graph, form, t]);
+    }, [open, graphspace, graph, nickname, form, t]);
 
     const handleClone = async () => {
+        if (submitDisabled || !isSubmissionAllowed()) return;
         const requestGeneration = generation.current;
         let values;
         try {
@@ -557,20 +642,20 @@ const CloneLayer = ({open, onCancel, refresh, graphspace, graph}) => {
         catch {
             return;
         }
-        if (requestGeneration !== generation.current) return;
+        if (requestGeneration !== generation.current || !isSubmissionAllowed()) return;
         setLoading(true);
         try {
             const res = await api.manage.cloneGraph(graphspace, graph, {
                 graphspace, name: values.name, nickname: values.nickname, load_data: 0,
             }, {suppressBusinessErrorToast: true});
+            if (res?.status === 200) refresh();
             if (requestGeneration !== generation.current) return;
-            if (res.status !== 200) {
-                message.error(res.message || t('graph.clone.failed'));
+            if (res?.status !== 200) {
+                message.error(res?.message || t('graph.clone.failed'));
                 return;
             }
             message.success(t('graph.clone.success'));
             onCancel();
-            refresh();
         }
         catch (error) {
             if (requestGeneration === generation.current) {
@@ -584,7 +669,9 @@ const CloneLayer = ({open, onCancel, refresh, graphspace, graph}) => {
 
     return (
         <Modal open={open} onCancel={onCancel} title={t('graph.clone.title')}
-            width={600} onOk={handleClone} confirmLoading={loading} destroyOnHidden>
+            width={600} onOk={handleClone} confirmLoading={loading} destroyOnHidden
+            okButtonProps={{disabled: submitDisabled}}>
+            {submitDisabled && <p role='status'>{t('graph.form.permission_pending')}</p>}
             <Alert type='info' showIcon title={t('graph.clone.schema_only')} />
             <Form form={form} labelCol={{span: 6}} preserve={false}>
                 <Form.Item label={t('graph.clone.name')} name='name'
@@ -595,8 +682,8 @@ const CloneLayer = ({open, onCancel, refresh, graphspace, graph}) => {
                     <Input placeholder={t('graph.clone.name_duplicate')} />
                 </Form.Item>
                 <Form.Item label={t('graph.clone.nickname_label')} name='nickname'
-                    rules={[rules.required(), rules.isPropertyName, {type: 'string', max: 48}]}>
-                    <Input />
+                    rules={[rules.required(), rules.isPropertyName(), {type: 'string', max: GRAPH_ALIAS_LIMIT}]}>
+                    <Input aria-busy={sourceLoading} />
                 </Form.Item>
             </Form>
         </Modal>

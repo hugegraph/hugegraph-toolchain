@@ -107,8 +107,8 @@ const getGraph = (graphspace, graph, config) => {
     return request.get(`/graphspaces/${graphspace}/graphs/${graph}/get`, config);
 };
 
-const delGraph = (graphspace, graph) => {
-    return request.delete(`/graphspaces/${graphspace}/graphs/${graph}`);
+const delGraph = (graphspace, graph, config) => {
+    return request.delete(`/graphspaces/${graphspace}/graphs/${graph}`, undefined, config);
 };
 
 const getGraphView = (graphspace, graph, config) => {
@@ -126,8 +126,9 @@ const getDefaultGraph = (graphspace, config) => {
     return config ? request.get(path, config) : request.get(path);
 };
 
-const clearGraph = (graphspace, graph) => {
-    return request.post(`/graphspaces/${graphspace}/graphs/${graph}/clear`);
+const clearGraph = (graphspace, graph, config) => {
+    const path = `/graphspaces/${graphspace}/graphs/${graph}/clear`;
+    return config ? request.post(path, undefined, config) : request.post(path);
 };
 
 const loadSampleGraph = (graphspace, graph, dataset, config = {}) => {
