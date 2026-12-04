@@ -1,0 +1,9 @@
+{
+  "propertykeys": [["age","INT","SINGLE"], ["weight","DOUBLE","SINGLE"]],
+  "vertexlabels": [["portable_person","CUSTOMIZE_STRING",["age"],[]]],
+  "edgelabels": [["portable_link","portable_person","portable_person","SINGLE",["weight"]]],
+  "indexlabels": [],
+  "vertices": [["alice","portable_person",{"age":31}], ["bob","portable_person",{"age":24}]],
+  "edges": [["alice","bob","portable_link",{"weight":1.25}]],
+  "edge_ids": ["Salice>1>1>>Sbob"]
+}
