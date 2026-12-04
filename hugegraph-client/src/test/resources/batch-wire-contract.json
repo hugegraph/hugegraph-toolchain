@@ -1,0 +1,18 @@
+{
+  "vertices": [
+    {"id": 4294967297, "label": "account", "type": "vertex", "properties": {"name": "数値"}},
+    {"id": "4294967297", "label": "alias", "type": "vertex", "properties": {"name": "text"}}
+  ],
+  "edges": [
+    {
+      "id": null,
+      "label": "links",
+      "type": "edge",
+      "outV": 4294967297,
+      "inV": "4294967297",
+      "outVLabel": "account",
+      "inVLabel": "alias",
+      "properties": {"weight": 3}
+    }
+  ]
+}
