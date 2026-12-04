@@ -114,11 +114,8 @@ public class BackupManager extends BackupRestoreBaseManager {
     }
 
     public void backup(List<HugeType> types) {
-        try {
-            this.doBackup(types);
-        } finally {
-            this.shutdown(this.type());
-        }
+        this.runBackup(() -> this.doBackup(types));
+        this.printSummary();
     }
 
     public void doBackup(List<HugeType> types) {
@@ -148,7 +145,6 @@ public class BackupManager extends BackupRestoreBaseManager {
                               "Bad backup type: %s", type));
             }
         }
-        this.printSummary();
     }
 
     protected void backupVertices() {
