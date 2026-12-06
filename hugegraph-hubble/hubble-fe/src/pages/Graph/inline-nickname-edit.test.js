@@ -223,6 +223,37 @@ test('keeps a rejected PUT draft visible with an inline error', async () => {
         {nickname: 'Keep draft'},
         {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)}
     );
+    fireEvent.click(screen.getByRole('button', {name: 'common.action.cancel'}));
+    expect(screen.getByText('Movie graph')).toBeInTheDocument();
+}, 10000);
+
+test('cancels to the refreshed nickname after an accepted PUT and failed detail read', async () => {
+    api.manage.updateGraph.mockResolvedValue({status: 200});
+    api.manage.getGraph.mockResolvedValue({status: 503});
+    await renderGraph();
+    await openListMode();
+    const refreshed = Promise.withResolvers();
+    api.manage.getGraphList.mockReturnValueOnce(refreshed.promise);
+    const editButton = () => screen.getByRole('button', {name: 'common.action.edit graph.form.nickname'});
+
+    fireEvent.click(editButton());
+    const input = screen.getByRole('textbox', {name: 'graph.form.nickname'});
+    fireEvent.change(input, {target: {value: 'Movies'}});
+    fireEvent.click(screen.getByRole('button', {name: 'common.action.save'}));
+
+    expect(await screen.findByText('common.msg.operation_failed')).toHaveAttribute('role', 'alert');
+    expect(api.manage.getGraphList.mock.results.at(-1).value).toBe(refreshed.promise);
+    await act(async () => refreshed.resolve({
+        status: 200,
+        data: {records: [{name: 'movie_graph', nickname: 'Movies from server', graphspace: 'space'}], total: 1},
+    }));
+    expect(input).toHaveValue('Movies');
+
+    fireEvent.keyDown(input, {key: 'Escape'});
+    expect(screen.getByText('Movies from server')).toBeInTheDocument();
+    fireEvent.click(editButton());
+    expect(screen.getByRole('textbox', {name: 'graph.form.nickname'})).toHaveValue('Movies from server');
+    expect(api.manage.updateGraph).toHaveBeenCalledTimes(1);
 }, 10000);
 
 test('preserves the nickname draft and inline error while rechecking permissions', async () => {

@@ -34,9 +34,9 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
     const savingRef = useRef(false);
 
     useEffect(() => {
+        const nextValue = getResourceAlias(name, nickname);
+        setValue(nextValue);
         if (!editingRef.current) {
-            const nextValue = getResourceAlias(name, nickname);
-            setValue(nextValue);
             setDraft(nextValue);
         }
     }, [name, nickname]);
