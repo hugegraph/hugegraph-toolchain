@@ -295,7 +295,9 @@ test('verifies the old graph is absent before reusing its name and retains new t
     previous.start();
     recordOlapTask({graphSpace: 'DEFAULT', graph: 'reused_graph', id: -1, algorithm: 'PageRank'});
     api.manage.getSchemaList.mockResolvedValue({status: 200, data: {records: []}});
-    api.manage.getGraph.mockResolvedValueOnce({status: 200}).mockResolvedValueOnce({status: 404});
+    api.manage.getGraph.mockResolvedValueOnce({status: 200})
+        .mockResolvedValueOnce({status: 404, message: 'GraphSpace does not exist'})
+        .mockResolvedValueOnce({status: 404, data: {graph_absent: true}});
     const create = deferred();
     api.manage.addGraph.mockReturnValue(create.promise);
     const onCancel = jest.fn();
@@ -305,8 +307,11 @@ test('verifies the old graph is absent before reusing its name and retains new t
     const current = within(dialog);
     await waitFor(() => expect(current.getByRole('combobox')).toBeEnabled());
     fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'reused_graph'}});
+    const submit = () => act(async () => {
+        fireEvent.click(current.getByRole('button', {name: 'OK'}));
+    });
 
-    await userEvent.click(current.getByRole('button', {name: 'OK'}));
+    await submit();
     await waitFor(() => expect(message.error)
         .toHaveBeenCalledWith('graph.form.wait_for_previous_deletion'));
     expect(api.manage.addGraph).not.toHaveBeenCalled();
@@ -314,11 +319,16 @@ test('verifies the old graph is absent before reusing its name and retains new t
     expect(getLatestOlapTask('DEFAULT', 'reused_graph', 'PageRank')?.id).toBe(-1);
 
     previous.defer();
-    await userEvent.click(current.getByRole('button', {name: 'OK'}));
+    await submit();
     await waitFor(() => expect(message.error).toHaveBeenCalledTimes(2));
     expect(api.manage.addGraph).not.toHaveBeenCalled();
 
-    await userEvent.click(current.getByRole('button', {name: 'OK'}));
+    await submit();
+    await waitFor(() => expect(message.error).toHaveBeenCalledTimes(3));
+    expect(api.manage.addGraph).not.toHaveBeenCalled();
+    expect(getLatestOlapTask('DEFAULT', 'reused_graph', 'PageRank')?.id).toBe(-1);
+
+    await submit();
     await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledTimes(1));
     expect(getLatestOlapTask('DEFAULT', 'reused_graph', 'PageRank')).toBeUndefined();
     recordOlapTask({graphSpace: 'DEFAULT', graph: 'reused_graph', id: -2, algorithm: 'PageRank'});

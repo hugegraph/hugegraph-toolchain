@@ -145,7 +145,7 @@ test('updates only nickname through the existing PUT contract and uses its serve
         'space',
         'movie_graph',
         {nickname: 'Movies'},
-        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+        {suppressBusinessErrorToast: true, preserveThrottleStatus: true,
             shouldHandleResponseEffects: expect.any(Function)}
     ));
     await waitFor(() => expect(api.manage.getGraph).toHaveBeenCalledWith(
@@ -195,14 +195,16 @@ test('does not grant graph administration to a read-write GraphSpace scope', asy
     })).not.toBeInTheDocument();
 });
 
-test('keeps a rejected PUT draft visible with an inline error', async () => {
-    api.manage.updateGraph.mockRejectedValue({
-        config: {suppressBusinessErrorToast: true},
-        response: {
-            status: 409,
-            data: {status: 409, message: 'Nickname already exists'},
-        },
-    });
+test.each([
+    ['conflicted', {response: {status: 409, data: {message: 'Nickname already exists'}}}, 'Nickname already exists'],
+    ['throttled', null, 'common.msg.operation_failed'],
+])('keeps a %s PUT draft visible with an inline error', async (_failure, rejection, notice) => {
+    if (rejection) {
+        api.manage.updateGraph.mockRejectedValue(rejection);
+    }
+    else {
+        api.manage.updateGraph.mockResolvedValue({status: 429});
+    }
     await renderGraph();
     await openListMode();
 
@@ -213,17 +215,18 @@ test('keeps a rejected PUT draft visible with an inline error', async () => {
     fireEvent.change(input, {target: {value: 'Keep draft'}});
     fireEvent.click(screen.getByRole('button', {name: 'common.action.save'}));
 
-    expect(await screen.findByText('Nickname already exists'))
+    expect(await screen.findByText(notice))
         .toHaveAttribute('role', 'alert');
     expect(screen.getByRole('textbox', {name: 'graph.form.nickname'}))
         .toHaveValue('Keep draft');
-    expect(screen.getAllByText('Nickname already exists')).toHaveLength(1);
+    expect(screen.getAllByText(notice)).toHaveLength(1);
     expect(screen.getByRole('button', {name: 'common.action.save'})).toBeEnabled();
+    expect(api.manage.getGraph).not.toHaveBeenCalled();
     expect(api.manage.updateGraph).toHaveBeenCalledWith(
         'space',
         'movie_graph',
         {nickname: 'Keep draft'},
-        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+        {suppressBusinessErrorToast: true, preserveThrottleStatus: true,
             shouldHandleResponseEffects: expect.any(Function)}
     );
     fireEvent.click(screen.getByRole('button', {name: 'common.action.cancel'}));
@@ -319,6 +322,45 @@ test('finishes an accepted nickname change through a permission recheck', async 
     view.rerender(<Graph />);
     expect(screen.getByText('Nickname from server')).toBeInTheDocument();
     expect(api.manage.updateGraph).toHaveBeenCalledTimes(1);
+}, 10000);
+
+test.each(['reader downgrade', 'auth-context denial'])('refreshes after a dispatched nickname PUT and %s', async loss => {
+    const write = Promise.withResolvers();
+    api.manage.updateGraph.mockImplementation((_space, _graph, _body, {signal}) => {
+        signal?.addEventListener('abort', () => write.reject(new Error('Request canceled')), {once: true});
+        return write.promise;
+    });
+    const view = await renderGraph();
+    await openListMode();
+    const edit = () => screen.queryByRole('button', {name: 'common.action.edit graph.form.nickname'});
+    fireEvent.click(edit());
+    const alias = screen.getByRole('textbox', {name: 'graph.form.nickname'});
+    fireEvent.change(alias, {target: {value: 'Saved nickname'}});
+    fireEvent.keyDown(alias, {key: 'Enter'});
+    await waitFor(() => expect(api.manage.updateGraph).toHaveBeenCalledTimes(1));
+    const config = api.manage.updateGraph.mock.calls[0][3];
+    expect(config.shouldHandleResponseEffects()).toBe(true);
+
+    const denied = loss === 'auth-context denial';
+    const reads = api.manage.getGraphList.mock.calls.length + (denied ? 1 : 0);
+    mockAuthContext = denied
+        ? {context: null, error: {status: 403}}
+        : {context: {mode: 'PD', role: 'USER', scopes: {}}};
+    view.rerender(<Graph />);
+    expect(edit()).not.toBeInTheDocument();
+    expect(await screen.findByText('Movie graph')).toBeInTheDocument();
+    expect(config.shouldHandleResponseEffects()).toBe(false);
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(reads);
+
+    api.manage.getGraphList.mockResolvedValue({
+        status: 200,
+        data: {records: [{name: 'movie_graph', nickname: 'Saved nickname', graphspace: 'space'}], total: 1},
+    });
+    await act(async () => write.resolve({status: 200}));
+
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(reads + 1);
+    expect(screen.getByText('Saved nickname')).toBeInTheDocument();
+    expect(api.manage.getGraph).not.toHaveBeenCalled();
 }, 10000);
 
 test.each([false, true])('reloads an accepted nickname only in the same reader scope (identity change %p)',

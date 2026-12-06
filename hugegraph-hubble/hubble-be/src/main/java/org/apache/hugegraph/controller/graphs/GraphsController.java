@@ -54,6 +54,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.common.Constant;
+import org.apache.hugegraph.common.Response;
 import org.apache.hugegraph.controller.BaseController;
 import org.apache.hugegraph.service.graphs.GraphsService;
 import org.apache.hugegraph.service.load.JobManagerService;
@@ -219,9 +220,16 @@ public class GraphsController extends BaseController {
     public Object get(@PathVariable("graphspace") String graphspace,
                       @PathVariable("graph") String graph) {
         Map<String, String> vermeerInfo = getVermeerGraph(graphspace, graph);
-        Object result = graphsService.get(this.authClient(graphspace, graph),
-                                          graphspace, graph, vermeerInfo);
-        return result;
+        HugeClient client = this.authClient(graphspace, graph);
+        try {
+            return this.graphsService.get(client, graphspace, graph, vermeerInfo);
+        } catch (GraphsService.NamedGraphAbsentException e) {
+            return Response.builder()
+                           .status(e.status())
+                           .data(ImmutableMap.of("graph_absent", true))
+                           .message(e.getMessage())
+                           .build();
+        }
     }
 
     @PostMapping("{graph}/statistics")

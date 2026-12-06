@@ -652,17 +652,21 @@ test.each([500, 'network'])('reconciles an uncertain delete when reopening its s
         expect(api.manage.getGraph).not.toHaveBeenCalled();
         expect(oldHistory.current).toHaveLength(1);
 
-        api.manage.getGraph.mockResolvedValueOnce({status: 403}).mockResolvedValueOnce({status: 404});
-        mockGraphspace = 'space';
-        await act(async () => view.rerender(<Graph />));
-        expect(api.manage.getGraph).toHaveBeenLastCalledWith('space', 'default-graph', expect.any(Object));
-        expect(oldHistory.current).toHaveLength(1);
+        const reopen = async response => {
+            api.manage.getGraph.mockResolvedValueOnce(response);
+            mockGraphspace = 'space';
+            await act(async () => view.rerender(<Graph />));
+            expect(api.manage.getGraph).toHaveBeenLastCalledWith('space', 'default-graph', expect.any(Object));
+            mockGraphspace = 'other';
+            view.rerender(<Graph />);
+        };
 
-        mockGraphspace = 'other';
-        view.rerender(<Graph />);
-        mockGraphspace = 'space';
-        await act(async () => view.rerender(<Graph />));
-        expect(api.manage.getGraph).toHaveBeenCalledTimes(2);
+        await reopen({status: 403});
+        expect(oldHistory.current).toHaveLength(1);
+        await reopen({status: 404, message: 'GraphSpace does not exist'});
+        expect(oldHistory.current).toHaveLength(1);
+        await reopen({status: 404, data: {graph_absent: true}});
+        expect(api.manage.getGraph).toHaveBeenCalledTimes(3);
         expect(oldHistory.current).toHaveLength(0);
         expect(otherHistory.current).toEqual([{id: -2, algorithm: 'WCC'}]);
     } finally {

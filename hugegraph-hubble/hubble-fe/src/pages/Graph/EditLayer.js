@@ -39,7 +39,7 @@ const canReuseGraphName = async (graphspace, graph, stillAllowed) => {
         const response = await api.manage.getGraph(graphspace, graph, {
             ...PAGE_ERROR_CONFIG, shouldHandleResponseEffects: stillAllowed,
         });
-        if (response?.status !== 404 || !stillAllowed()) return false;
+        if (response?.status !== 404 || response.data?.graph_absent !== true || !stillAllowed()) return false;
         cleanup.confirm();
         return !getDeferredOlapTaskCleanup(graphspace, graph);
     }

@@ -276,7 +276,7 @@ request.put = async (url, params, config) => {
         config
     );
 
-    return responseData(resposne);
+    return responseData(resposne, config?.preserveThrottleStatus);
 };
 
 request.delete = async (url, params, config) => {

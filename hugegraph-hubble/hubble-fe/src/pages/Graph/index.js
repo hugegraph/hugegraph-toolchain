@@ -577,29 +577,26 @@ const Graph = () => {
         if (!canSubmitGraphOperation(operation) || operation.scope !== listScope || rowGraphspace !== graphspace) {
             return;
         }
-        const refreshAcceptedNickname = () => {
-            if (currentGraphAccess.current?.listScope === listScope) refreshEditedGraphs();
-        };
         let updated = false;
         try {
             const update = await api.manage.updateGraph(
                 rowGraphspace,
                 row.name,
                 {nickname},
-                scopedRequestConfig(operation)
+                graphWriteConfig(operation)
             );
-            updated = update.status === 200;
-            if (operation.signal.aborted) {
-                if (updated) refreshAcceptedNickname();
+            updated = update?.status === 200;
+            if (!isGraphOperationCurrent(operation)) {
+                if (updated) refreshEditedGraphs();
                 return;
             }
             if (!updated) {
-                throw new Error(sanitizePublicError(update.message, fallbackError));
+                throw new Error(sanitizePublicError(update?.message, fallbackError));
             }
 
             const detail = await api.manage.getGraph(rowGraphspace, row.name, scopedRequestConfig(operation));
-            if (operation.signal.aborted) {
-                refreshAcceptedNickname();
+            if (!isGraphOperationCurrent(operation)) {
+                refreshEditedGraphs();
                 return;
             }
             if (detail.status !== 200) {
@@ -614,8 +611,8 @@ const Graph = () => {
             return serverNickname;
         }
         catch (error) {
-            if (updated) refreshAcceptedNickname();
-            if (operation.signal.aborted) return;
+            if (updated) refreshEditedGraphs();
+            if (!isGraphOperationCurrent(operation)) return;
             const errorMessage = error?.response?.data?.message || error?.message;
             throw new Error(sanitizePublicError(errorMessage, fallbackError), {cause: error});
         }
@@ -846,7 +843,9 @@ const Graph = () => {
                     const response = await api.manage.getGraph(graphspace, graph, {
                         ...requestConfig, suppressAuthRevalidation: true,
                     });
-                    if (isCurrent() && response?.status === 404) confirm();
+                    if (isCurrent() && response?.status === 404 && response.data?.graph_absent === true) {
+                        confirm();
+                    }
                 }
                 catch {
                     // Keep the uncertain deletion for a later authorized read.

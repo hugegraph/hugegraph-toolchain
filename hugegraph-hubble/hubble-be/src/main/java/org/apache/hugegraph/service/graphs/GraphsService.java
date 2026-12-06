@@ -91,6 +91,8 @@ public class GraphsService {
     );
     private static final String SERVER_NOT_FOUND =
             "class org.apache.hugegraph.exception.NotFoundException";
+    private static final String BAIDU_SERVER_NOT_FOUND =
+            "class com.baidu.hugegraph.exception.NotFoundException";
 
     @Autowired
     private SchemaService schemaService;
@@ -139,9 +141,10 @@ public class GraphsService {
             info.putAll(client.graphs().getGraph(graph));
         } catch (ServerException e) {
             // Only the Server's named lookup exception establishes graph absence.
+            String exception = e.exception();
             if (e.status() == Constant.STATUS_NOT_FOUND &&
-                SERVER_NOT_FOUND.equals(e.exception())) {
-                throw new ExternalException(e.status(), "Graph not found", e);
+                (SERVER_NOT_FOUND.equals(exception) || BAIDU_SERVER_NOT_FOUND.equals(exception))) {
+                throw new NamedGraphAbsentException(e);
             }
             throw e;
         }
@@ -883,5 +886,12 @@ public class GraphsService {
         res.put("edge", edgeCount);
         res.put("approximate", true);
         return res;
+    }
+
+    public static final class NamedGraphAbsentException extends ExternalException {
+
+        private NamedGraphAbsentException(ServerException cause) {
+            super(Constant.STATUS_NOT_FOUND, "Graph not found", cause);
+        }
     }
 }

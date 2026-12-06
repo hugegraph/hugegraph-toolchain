@@ -1174,6 +1174,7 @@ async function main() {
                 sample: Promise.withResolvers(), lookup: Promise.withResolvers(),
                 manager: Promise.withResolvers(), setDefault: Promise.withResolvers(),
                 clear: Promise.withResolvers(),
+                nickname: Promise.withResolvers(), nicknameAfterDenial: Promise.withResolvers(),
             };
             const graphPath = (space, resource) => `/api/v1.3/graphspaces/${space}/graphs/${resource}`;
             const defaultDelete = graphPath('DEFAULT', 'default_only');
@@ -1182,9 +1183,12 @@ async function main() {
             const clearPath = graphPath('DEFAULT', 'hugegraph/clear');
             const lookupPath = graphPath('DEFAULT', 'default');
             const defaultPath = graphPath('DEFAULT', 'hugegraph/default');
+            const nicknamePath = graphPath('DEFAULT', 'hugegraph');
+            const savedNickname = '降权后确认的别名';
             let auth = {reader: false};
             let preflights = 0;
             let defaultWrites = 0;
+            let nicknameDetailReads = 0;
             const remove = (space, name) => {
                 records[space] = records[space].filter(item => item.name !== name);
             };
@@ -1203,6 +1207,10 @@ async function main() {
                     defaultWrites++;
                     updateMemoryGraph({default: true});
                 }}],
+                ['PUT ' + nicknamePath, {gate: pending.nickname, apply: request => {
+                    assert.deepEqual(request.postDataJSON(), {nickname: savedNickname});
+                    updateMemoryGraph({nickname: savedNickname});
+                }}],
             ]);
             for (const write of writes.values()) write.accepted = Promise.withResolvers();
             const graphRoute = async route => {
@@ -1218,12 +1226,15 @@ async function main() {
                     if (++preflights === 1) await pending.lookup.promise;
                     return response(route, {default_graph: []});
                 }
+                if (request.method() === 'GET' && url.pathname === nicknamePath + '/get') {
+                    nicknameDetailReads++;
+                }
                 const write = writes.get(`${request.method()} ${url.pathname}`);
                 if (!write || (url.pathname === samplePath && url.searchParams.get('dataset') !== 'hlm')) {
                     return route.fallback();
                 }
                 // Change the isolated server fixture on receipt, then hold the client's acknowledgment.
-                write.apply();
+                write.apply(request);
                 write.accepted.resolve();
                 await write.gate.promise;
                 return response(route, write.data ?? {});
@@ -1231,6 +1242,9 @@ async function main() {
             const authRoute = async route => {
                 const {reader, gate} = auth;
                 if (gate) await gate.promise;
+                if (reader === 'denied') {
+                    return route.fulfill({status: 403, json: {status: 403, message: '图管理权限已失效'}});
+                }
                 if (!reader) return route.fallback();
                 return response(route, {mode: 'AUTH', role: 'USER', username: 'smoke_admin',
                     capabilities: ['graphspaces_read'], actions: {graphspaces: ['read']},
@@ -1361,6 +1375,49 @@ async function main() {
                 await settleWithoutSuccess(switchingDelete, pending.deleteSoc);
                 assert.deepEqual(listReads, before, 'A confirmed old-space DELETE must not reload the current space');
                 assert(await actions('记忆图').isVisible());
+
+                await page.getByText('列表模式', {exact: true}).click();
+                const row = page.getByRole('row').filter({has: page.getByText('hugegraph', {exact: true})});
+                const editNickname = row.getByRole('button', {name: '编辑 别名 / 备注名'});
+                const rename = async nickname => {
+                    await editNickname.click();
+                    await row.getByRole('textbox', {name: '别名 / 备注名'}).fill(nickname);
+                    return requestDuring('PUT', nicknamePath,
+                        () => row.getByRole('button', {name: '保存', exact: true}).click());
+                };
+                const nickname = await rename(savedNickname);
+                const detailReadsBefore = nicknameDetailReads;
+                await refreshForReader(nickname, pending.nickname, async () => {
+                    await editNickname.waitFor({state: 'hidden'});
+                    await row.getByRole('link', {name: savedNickname}).waitFor();
+                });
+                assert.equal(nicknameDetailReads, detailReadsBefore, 'A retired alias editor must not fetch detail');
+
+                await changeAuth(false);
+                const nicknameAfterDenial = '授权列表重新读取的别名';
+                writes.set('PUT ' + nicknamePath, {
+                    gate: pending.nicknameAfterDenial,
+                    accepted: Promise.withResolvers(),
+                    apply: request => assert.deepEqual(request.postDataJSON(), {nickname: nicknameAfterDenial}),
+                });
+                const deniedNicknameWrite = await rename(nicknameAfterDenial);
+                const authorizedList = page.waitForResponse(reply => list('DEFAULT')(reply.request()));
+                const deniedContext = await (await startAuthRecheck('denied')).response();
+                assert.equal(deniedContext.status(), 403);
+                await (await authorizedList).finished();
+                await row.getByRole('link', {name: savedNickname}).waitFor();
+                await editNickname.waitFor({state: 'hidden'});
+
+                const readsAfterDenial = listReads.DEFAULT;
+                const reloaded = page.waitForResponse(reply => list('DEFAULT')(reply.request()));
+                reloaded.catch(() => {});
+                updateMemoryGraph({nickname: nicknameAfterDenial});
+                await settleWithoutSuccess(deniedNicknameWrite, pending.nicknameAfterDenial, async () => {
+                    await (await reloaded).finished();
+                    await row.getByRole('link', {name: nicknameAfterDenial}).waitFor();
+                });
+                assert.equal(listReads.DEFAULT, readsAfterDenial + 1);
+                assert.equal(nicknameDetailReads, detailReadsBefore);
             }
             finally {
                 for (const gate of Object.values(pending)) gate.resolve();

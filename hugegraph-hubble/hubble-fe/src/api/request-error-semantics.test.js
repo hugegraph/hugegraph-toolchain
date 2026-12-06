@@ -556,18 +556,20 @@ describe.each(['./request'])('%s error semantics', modulePath => {
         expect(messageError).not.toHaveBeenCalled();
     });
 
-    it.each(['http', 'business'])('keeps opted-in graph %s throttles recognizable and warns once', async mode => {
-        const {instance, resolve, reject, request, modalWarning} = loadResponseHandlers(modulePath);
-        const options = {suppressBusinessErrorToast: true, preserveThrottleStatus: true};
-        instance.post.mockImplementation((url, _data, config) => {
-            const merged = {...config, url};
-            return mode === 'http'
-                ? reject({config: merged, response: {status: 429, data: ''}})
-                : resolve({config: merged, status: 200, data: {status: 429}});
-        });
-        await expect(request.post('/graphs/g/default', undefined, options)).resolves.toMatchObject({status: 429});
-        expect(modalWarning).toHaveBeenCalledTimes(1);
-    });
+    it.each([['post', 'http'], ['post', 'business'], ['put', 'http'], ['put', 'business']])(
+        'keeps opted-in %s graph %s throttles recognizable and warns once', async (method, mode) => {
+            const {instance, resolve, reject, request, modalWarning} = loadResponseHandlers(modulePath);
+            const options = {suppressBusinessErrorToast: true, preserveThrottleStatus: true};
+            instance[method].mockImplementation((url, _data, config) => {
+                const merged = {...config, url};
+                return mode === 'http'
+                    ? reject({config: merged, response: {status: 429, data: ''}})
+                    : resolve({config: merged, status: 200, data: {status: 429}});
+            });
+            await expect(request[method]('/graphs/g', {}, options)).resolves.toMatchObject({status: 429});
+            expect(modalWarning).toHaveBeenCalledTimes(1);
+        }
+    );
 
     it.each(['business', 'http'])('keeps silent configuration %s throttling feedback inline', mode => {
         const {resolve, reject, modalWarning, messageError} = loadResponseHandlers(modulePath);
