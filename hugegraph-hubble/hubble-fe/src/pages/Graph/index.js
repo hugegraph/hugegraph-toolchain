@@ -134,7 +134,7 @@ const GraphRowAction = ({onAction, graph, children}) => {
     return <Button type='link' onClick={handleClick}>{children}</Button>;
 };
 
-const GraphNicknameColumn = ({canEdit, onSave, row, t}) => {
+const GraphNicknameColumn = ({canEdit, checking, onSave, row, t}) => {
     const handleSave = useCallback(nickname => onSave(row, nickname), [onSave, row]);
     const renderValue = useCallback(displayName => (
         <Link to={`/gremlin/${row.graphspace || 'DEFAULT'}/${row.name}`}>
@@ -149,7 +149,7 @@ const GraphNicknameColumn = ({canEdit, onSave, row, t}) => {
 
     return (
         <EditableNicknameCell
-            key={String(canEdit)}
+            key={String(canEdit || checking)}
             canEdit={canEdit}
             name={row.name}
             nickname={row.nickname}
@@ -191,10 +191,10 @@ const Graph = () => {
     const listUnavailable = visibleList?.unavailable ?? false;
     const visibleView = viewSelection?.scope === listScope ? viewSelection : null;
     const graphAccessPending = !authContext && (authLoading || !isAuthRejected(authError));
-    const operationScope = useMemo(() => ({listScope, canManage}), [listScope, canManage]);
-    const operationRef = useGraphOperation(operationScope, canManage);
+    const operationRef = useGraphOperation(listScope, canManage, graphAccessPending);
     const sampleOperationRef = useGraphOperation(listScope, canWrite, graphAccessPending);
-    const visibleClear = clearSelection?.scope === operationScope ? clearSelection : null;
+    const visibleClear = (graphAccessPending || canManage) && clearSelection?.scope === listScope
+        ? clearSelection : null;
     const sampleLoading = pendingSample?.scope === listScope && !pendingSample.signal.aborted ? pendingSample.key : '';
     // The graph list endpoint applies the current reader's Server-side authorization.
     const canRefreshGraphs = Boolean(authContext);
@@ -202,6 +202,7 @@ const Graph = () => {
         matchesGraphScope(graphEditor, graphspace, identityEpoch) ? graphEditor : null;
     const currentGraphAccess = useRef(null);
     const pendingGraphRefresh = useRef(null);
+    const pendingGraphErrors = useRef([]);
     const [vermeerEnabled, setVermeerEnabled] = useState(false);
     const canUseGraphCompute = authContext?.role === 'SUPERADMIN' || authContext?.mode === 'NON_AUTH';
     useEffect(() => {
@@ -221,24 +222,76 @@ const Graph = () => {
         }
     }, [activeEditor, graphEditor]);
 
+    useEffect(() => {
+        if (clearSelection && !visibleClear) {
+            setClearSelection(null);
+        }
+    }, [clearSelection, visibleClear]);
+
     const handleRefresh = useCallback(() => {
         setListRevision(value => value + 1);
     }, []);
 
     useLayoutEffect(() => {
         currentGraphAccess.current = {
-            activeEditor, canManage, canRefreshGraphs, graphAccessPending, graphspace, identityEpoch,
+            activeEditor, canManage, canRefreshGraphs, graphAccessPending, graphspace, identityEpoch, listScope,
         };
         const pending = pendingGraphRefresh.current;
         if (pending) {
             const sameScope = matchesGraphScope(pending, graphspace, identityEpoch);
             if (!sameScope || !graphAccessPending) {
                 pendingGraphRefresh.current = null;
-                if (sameScope && canRefreshGraphs && (!pending.requiresWrite || canWrite)) handleRefresh();
+                if (sameScope && canRefreshGraphs) handleRefresh();
+            }
+        }
+        const errors = pendingGraphErrors.current.filter(error => error.scope === listScope);
+        pendingGraphErrors.current = graphAccessPending ? errors : [];
+        if (canRefreshGraphs) {
+            for (const {canShowDetail, detail, fallback} of errors) {
+                message.error(canShowDetail?.() ? detail : fallback);
             }
         }
         return () => { currentGraphAccess.current = null; };
-    }, [activeEditor, canManage, canRefreshGraphs, canWrite, graphAccessPending, graphspace, handleRefresh, identityEpoch]);
+    }, [activeEditor, canManage, canRefreshGraphs, graphAccessPending, graphspace, handleRefresh, identityEpoch,
+        listScope]);
+
+    const refreshEditedGraphs = useCallback(() => {
+        const access = currentGraphAccess.current;
+        if (!matchesGraphScope(access, graphspace, identityEpoch)) {
+            return;
+        }
+        if (access.canRefreshGraphs) {
+            handleRefresh();
+        }
+        else if (access.graphAccessPending) {
+            pendingGraphRefresh.current = {graphspace, identityEpoch};
+        }
+    }, [graphspace, handleRefresh, identityEpoch]);
+
+    const reportGraphError = useCallback((operation, detail, fallback = detail) => {
+        const access = currentGraphAccess.current;
+        if (operation.signal.aborted || access?.listScope !== operation.scope) return;
+        if (access.graphAccessPending) {
+            pendingGraphErrors.current.push({
+                scope: operation.scope, detail, fallback, canShowDetail: () => !operation.signal.aborted,
+            });
+        }
+        else if (operation.canSubmit) {
+            message.error(detail);
+        }
+    }, []);
+
+    const reportCreationPartial = useCallback(noticeKey => {
+        const access = currentGraphAccess.current;
+        if (access?.listScope !== listScope) return;
+        const fallback = t(noticeKey);
+        if (access.graphAccessPending) {
+            pendingGraphErrors.current.push({scope: listScope, fallback});
+        }
+        else if (access.canRefreshGraphs) {
+            message.error(fallback);
+        }
+    }, [listScope, t]);
 
     const handlePagination = useCallback(current => {
         setPagination({...pagination, current});
@@ -282,16 +335,18 @@ const Graph = () => {
     const showClone = useCallback(item => openGraphEditor('clone', item), [openGraphEditor]);
 
     const clearGraph = useCallback(graph => {
-        if (!operationScope.canManage || operationRef.current?.scope !== operationScope) return;
-        setClearSelection({graph, scope: operationScope});
-    }, [operationRef, operationScope]);
+        const operation = operationRef.current;
+        if (!operation?.canSubmit || operation.scope !== listScope) return;
+        setClearSelection({graph, scope: listScope});
+    }, [listScope, operationRef]);
 
     const handleClearSuccess = useCallback(() => {
-        if (!visibleClear || operationRef.current?.scope !== visibleClear.scope) return;
-        message.success(t('common.msg.success'));
+        const operation = operationRef.current;
+        if (!visibleClear || operation?.scope !== visibleClear.scope) return;
+        if (operation.canSubmit) message.success(t('common.msg.success'));
         setClearSelection(null);
-        handleRefresh();
-    }, [handleRefresh, operationRef, t, visibleClear]);
+        refreshEditedGraphs();
+    }, [operationRef, refreshEditedGraphs, t, visibleClear]);
 
     const handleClearCancel = useCallback(() => {
         setClearSelection(null);
@@ -299,7 +354,7 @@ const Graph = () => {
 
     const handleClearConfirm = useCallback(() => {
         const operation = operationRef.current;
-        if (!visibleClear || operation?.scope !== visibleClear.scope) {
+        if (!operation?.canSubmit || !visibleClear || operation.scope !== visibleClear.scope) {
             return Promise.reject(new Error(t('graph.clear_confirm.request_failed')));
         }
         return api.manage.clearGraph(graphspace, visibleClear.graph, scopedRequestConfig(operation));
@@ -328,23 +383,19 @@ const Graph = () => {
                     }
                     if (operation.canSubmit) {
                         message.success(t('graph.sample.success', {vertices: res.data.vertices, edges: res.data.edges}));
-                        handleRefresh();
                     }
-                    else if (!matchesGraphScope(pendingGraphRefresh.current, graphspace, identityEpoch)) {
-                        pendingGraphRefresh.current = {graphspace, identityEpoch, requiresWrite: true};
-                    }
+                    refreshEditedGraphs();
                 }
                 catch (error) {
-                    if (!operation.signal.aborted && operation.canSubmit) {
-                        message.error(error.message || t('graph.sample.failed'));
-                    }
+                    const fallback = t('graph.sample.failed');
+                    reportGraphError(operation, sanitizePublicError(error?.message, fallback), fallback);
                 }
                 finally {
                     if (!operation.signal.aborted) setPendingSample(null);
                 }
             },
         });
-    }, [graphspace, handleRefresh, identityEpoch, listScope, sampleOperationRef, t]);
+    }, [graphspace, listScope, refreshEditedGraphs, reportGraphError, sampleOperationRef, t]);
 
     const showSchema = useCallback(graph => {
         setViewSelection({graph, scope: listScope});
@@ -352,7 +403,7 @@ const Graph = () => {
 
     const deleteGraph = useCallback(graph => {
         const operation = operationRef.current;
-        if (!operationScope.canManage || operation?.scope !== operationScope) return;
+        if (!operation?.canSubmit || operation.scope !== listScope) return;
         scopedConfirmation(operation, {
             title: t('graph.delete_confirm.title'),
             content: t('graph.delete_confirm.irreversible'),
@@ -362,15 +413,16 @@ const Graph = () => {
                     if (failure?.status === 429) return;
                     const fallback = t('graph.delete_confirm.failed');
                     const isClientError = failure?.status >= 400 && failure.status < 500;
-                    message.error(isClientError ? sanitizePublicError(failure.message, fallback) : fallback);
+                    const detail = isClientError ? sanitizePublicError(failure.message, fallback) : fallback;
+                    reportGraphError(operation, detail, fallback);
                 };
                 try {
                     const res = await api.manage.delGraph(graphspace, graph, scopedRequestConfig(operation));
                     if (operation.signal.aborted) return;
                     if (res?.status === 200) {
                         clearOlapTasksForGraph(graphspace, graph);
-                        message.success(t('graph.delete_confirm.success'));
-                        handleRefresh();
+                        if (operation.canSubmit) message.success(t('graph.delete_confirm.success'));
+                        refreshEditedGraphs();
                         return;
                     }
 
@@ -384,32 +436,33 @@ const Graph = () => {
                 }
             },
         });
-    }, [graphspace, handleRefresh, operationRef, operationScope, t]);
+    }, [graphspace, listScope, operationRef, refreshEditedGraphs, reportGraphError, t]);
 
     const setDefault = useCallback((graph, operation) => {
+        if (!operation.canSubmit || operation.signal.aborted) return;
         const hide = scopedLoading(operation, t('graph.set_default.setting'));
         return api.manage.setDefaultGraph(graphspace, graph, scopedRequestConfig(operation)).then(res => {
             if (operation.signal.aborted) return;
             if (res.status === 200) {
-                message.success(t('graph.set_default.success'));
-                handleRefresh();
+                if (operation.canSubmit) message.success(t('graph.set_default.success'));
+                refreshEditedGraphs();
                 return;
             }
-            message.error(t('common.msg.operation_failed'));
+            reportGraphError(operation, t('common.msg.operation_failed'));
         }).catch(() => {
-            if (!operation.signal.aborted) message.error(t('common.msg.operation_failed'));
+            reportGraphError(operation, t('common.msg.operation_failed'));
         }).finally(hide);
-    }, [graphspace, handleRefresh, t]);
+    }, [graphspace, refreshEditedGraphs, reportGraphError, t]);
 
     const handleSetDefault = useCallback(graph => {
         const operation = operationRef.current;
-        if (!operationScope.canManage || operation?.scope !== operationScope) return;
+        if (!operation?.canSubmit || operation.scope !== listScope) return;
         api.manage.getDefaultGraph(graphspace, scopedRequestConfig(operation)).then(res => {
-            if (operation.signal.aborted) return;
             if (res.status !== 200) {
-                message.error(t('common.msg.operation_failed'));
+                reportGraphError(operation, t('common.msg.operation_failed'));
                 return;
             }
+            if (operation.signal.aborted || !operation.canSubmit) return;
 
             const value = res.data.default_graph;
             const defaults = Array.isArray(value) ? value : [value].filter(Boolean);
@@ -424,9 +477,9 @@ const Graph = () => {
 
             setDefault(graph, operation);
         }).catch(() => {
-            if (!operation.signal.aborted) message.error(t('common.msg.operation_failed'));
+            reportGraphError(operation, t('common.msg.operation_failed'));
         });
-    }, [graphspace, operationRef, operationScope, setDefault, t]);
+    }, [graphspace, listScope, operationRef, reportGraphError, setDefault, t]);
 
     const handleBack = useCallback(() => {
         if (isPdEnabled()) {
@@ -446,19 +499,6 @@ const Graph = () => {
         return Boolean(access?.canManage && access.activeEditor === graphEditor);
     }, [graphEditor]);
 
-    const refreshEditedGraphs = useCallback(() => {
-        const access = currentGraphAccess.current;
-        if (!matchesGraphScope(access, graphspace, identityEpoch)) {
-            return;
-        }
-        if (access.canRefreshGraphs) {
-            handleRefresh();
-        }
-        else if (access.graphAccessPending) {
-            pendingGraphRefresh.current = {graphspace, identityEpoch};
-        }
-    }, [graphspace, handleRefresh, identityEpoch]);
-
     const handleHideViewLayer = useCallback(() => {
         setViewSelection(null);
     }, []);
@@ -470,9 +510,13 @@ const Graph = () => {
         const rowGraphspace = row.graphspace || graphspace;
         const fallbackError = t('common.msg.operation_failed');
         const operation = operationRef.current;
-        if (!operationScope.canManage || operation?.scope !== operationScope || rowGraphspace !== graphspace) {
+        if (!operation?.canSubmit || operation.scope !== listScope || rowGraphspace !== graphspace) {
             return;
         }
+        const refreshAcceptedNickname = () => {
+            if (currentGraphAccess.current?.listScope === listScope) refreshEditedGraphs();
+        };
+        let updated = false;
         try {
             const update = await api.manage.updateGraph(
                 rowGraphspace,
@@ -480,13 +524,20 @@ const Graph = () => {
                 {nickname},
                 scopedRequestConfig(operation)
             );
-            if (operation.signal.aborted) return;
-            if (update.status !== 200) {
+            updated = update.status === 200;
+            if (operation.signal.aborted) {
+                if (updated) refreshAcceptedNickname();
+                return;
+            }
+            if (!updated) {
                 throw new Error(sanitizePublicError(update.message, fallbackError));
             }
 
             const detail = await api.manage.getGraph(rowGraphspace, row.name, scopedRequestConfig(operation));
-            if (operation.signal.aborted) return;
+            if (operation.signal.aborted) {
+                refreshAcceptedNickname();
+                return;
+            }
             if (detail.status !== 200) {
                 throw new Error(sanitizePublicError(detail.message, fallbackError));
             }
@@ -499,11 +550,12 @@ const Graph = () => {
             return serverNickname;
         }
         catch (error) {
+            if (updated) refreshAcceptedNickname();
             if (operation.signal.aborted) return;
             const errorMessage = error?.response?.data?.message || error?.message;
             throw new Error(sanitizePublicError(errorMessage, fallbackError), {cause: error});
         }
-    }, [graphspace, listScope, operationRef, operationScope, t]);
+    }, [graphspace, listScope, operationRef, refreshEditedGraphs, t]);
 
     const emptyState = (
         <Empty
@@ -539,6 +591,7 @@ const Graph = () => {
             render: row => (
                 <GraphNicknameColumn
                     canEdit={canManage}
+                    checking={graphAccessPending}
                     onSave={saveNickname}
                     row={row}
                     t={t}
@@ -873,6 +926,7 @@ const Graph = () => {
                     onCancel={handleCloseGraphEditor}
                     graphspace={graphEditor?.graphspace}
                     refresh={refreshEditedGraphs}
+                    onCreationPartial={reportCreationPartial}
                     graph={graphEditor?.graph}
                     nickname={graphEditor?.nickname}
                     submitDisabled={!canManage}
@@ -890,6 +944,7 @@ const Graph = () => {
                     isSubmissionAllowed={isSubmissionAllowed} />
                 <ClearGraphConfirmModal
                     open={Boolean(visibleClear)}
+                    submitDisabled={!canManage}
                     graphspace={graphspace}
                     graph={visibleClear?.graph || ''}
                     onCancel={handleClearCancel}

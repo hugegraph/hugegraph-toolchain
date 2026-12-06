@@ -36,6 +36,15 @@ jest.mock('../../auth/AuthContext', () => ({
     useAuthContext: () => mockAuthContext,
 }));
 
+jest.mock('antd', () => ({
+    ...jest.requireActual('antd'),
+    Table: ({columns, dataSource, rowKey}) => (
+        <table><tbody>{dataSource.map(row => (
+            <tr key={row[rowKey]}><td>{columns[0].render(row)}</td></tr>
+        ))}</tbody></table>
+    ),
+}));
+
 jest.mock('../../api', () => ({
     auth: {getVermeer: jest.fn(async () => ({status: 200, data: {enable: false}}))},
     manage: {
@@ -103,8 +112,9 @@ const openListMode = async () => {
 };
 
 const renderGraph = async () => {
+    let view;
     await act(async () => {
-        render(<Graph />);
+        view = render(<Graph />);
         await Promise.resolve();
         await Promise.all([
             api.manage.getGraphSpace.mock.results[0]?.value,
@@ -112,9 +122,9 @@ const renderGraph = async () => {
         ].filter(Boolean));
         await Promise.resolve();
     });
+    return view;
 };
 
-// Multi-step real AntD flows need a bounded CI budget; waitFor deadlines stay unchanged.
 test('updates only nickname through the existing PUT contract and uses its server value', async () => {
     api.manage.updateGraph.mockResolvedValue({status: 200});
     api.manage.getGraph.mockResolvedValue({
@@ -214,3 +224,103 @@ test('keeps a rejected PUT draft visible with an inline error', async () => {
         {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)}
     );
 }, 10000);
+
+test('preserves the nickname draft and inline error while rechecking permissions', async () => {
+    api.manage.updateGraph.mockRejectedValueOnce({response: {
+        status: 403, data: {status: 403, message: 'Please retry'},
+    }});
+    const allowed = mockAuthContext;
+    const view = await renderGraph();
+    await openListMode();
+    fireEvent.click(screen.getByRole('button', {name: 'common.action.edit graph.form.nickname'}));
+    const alias = () => screen.getByRole('textbox', {name: 'graph.form.nickname'});
+    const save = () => screen.getByRole('button', {name: 'common.action.save'});
+    fireEvent.change(alias(), {target: {value: 'Unsaved nickname'}});
+    fireEvent.click(save());
+    expect(await screen.findByText('Please retry')).toHaveAttribute('role', 'alert');
+
+    mockAuthContext = {context: null, loading: true};
+    view.rerender(<Graph />);
+    expect(alias()).toHaveValue('Unsaved nickname');
+    expect(screen.getByText('Please retry')).toHaveAttribute('role', 'alert');
+    expect(save()).toBeDisabled();
+    fireEvent.keyDown(alias(), {key: 'Enter'});
+    expect(api.manage.updateGraph).toHaveBeenCalledTimes(1);
+
+    mockAuthContext = allowed;
+    view.rerender(<Graph />);
+    expect(alias()).toHaveValue('Unsaved nickname');
+    expect(save()).toBeEnabled();
+    mockAuthContext = {context: {role: 'USER', mode: 'PD', scopes: {}}};
+    view.rerender(<Graph />);
+    expect(screen.queryByRole('textbox', {name: 'graph.form.nickname'})).not.toBeInTheDocument();
+    expect(screen.queryByText('Please retry')).not.toBeInTheDocument();
+    mockAuthContext = allowed;
+    view.rerender(<Graph />);
+    fireEvent.click(screen.getByRole('button', {name: 'common.action.edit graph.form.nickname'}));
+    expect(alias()).toHaveValue('Movie graph');
+}, 10000);
+
+test('finishes an accepted nickname change through a permission recheck', async () => {
+    const detail = Promise.withResolvers();
+    api.manage.updateGraph.mockResolvedValue({status: 200});
+    api.manage.getGraph.mockReturnValue(detail.promise);
+    const allowed = mockAuthContext;
+    const view = await renderGraph();
+    await openListMode();
+    fireEvent.click(screen.getByRole('button', {name: 'common.action.edit graph.form.nickname'}));
+    const alias = screen.getByRole('textbox', {name: 'graph.form.nickname'});
+    fireEvent.change(alias, {target: {value: 'Saved nickname'}});
+    fireEvent.keyDown(alias, {key: 'Enter'});
+    await waitFor(() => expect(api.manage.getGraph).toHaveBeenCalledTimes(1));
+    const {signal} = api.manage.getGraph.mock.calls[0][2];
+
+    mockAuthContext = {context: null, loading: true};
+    view.rerender(<Graph />);
+    expect(signal.aborted).toBe(false);
+    await act(async () => detail.resolve({
+        status: 200, data: {name: 'movie_graph', nickname: 'Nickname from server'},
+    }));
+    mockAuthContext = allowed;
+    view.rerender(<Graph />);
+    expect(screen.getByText('Nickname from server')).toBeInTheDocument();
+    expect(api.manage.updateGraph).toHaveBeenCalledTimes(1);
+}, 10000);
+
+test.each([false, true])('reloads an accepted nickname only in the same reader scope (identity change %p)',
+    async switched => {
+        const detail = Promise.withResolvers();
+        const nickname = 'Nickname from server';
+        const allowed = {...mockAuthContext, identityEpoch: 1};
+        mockAuthContext = allowed;
+        api.manage.updateGraph.mockResolvedValue({status: 200});
+        api.manage.getGraph.mockReturnValue(detail.promise);
+        const view = await renderGraph();
+        await openListMode();
+        fireEvent.click(screen.getByRole('button', {name: 'common.action.edit graph.form.nickname'}));
+        const alias = screen.getByRole('textbox', {name: 'graph.form.nickname'});
+        fireEvent.change(alias, {target: {value: 'Saved nickname'}});
+        fireEvent.keyDown(alias, {key: 'Enter'});
+        await waitFor(() => expect(api.manage.getGraph).toHaveBeenCalledTimes(1));
+        const {signal} = api.manage.getGraph.mock.calls[0][2];
+        mockAuthContext = {context: null, loading: true, identityEpoch: 1};
+        view.rerender(<Graph />);
+        expect(signal.aborted).toBe(false);
+
+        api.manage.getGraphList.mockResolvedValue({
+            status: 200, data: {records: [{name: 'movie_graph', nickname, graphspace: 'space'}], total: 1},
+        });
+        mockAuthContext = {
+            context: {mode: 'PD', role: 'USER', scopes: {}},
+            identityEpoch: switched ? 2 : 1,
+        };
+        view.rerender(<Graph />);
+        expect(signal.aborted).toBe(true);
+        const reads = api.manage.getGraphList.mock.calls.length;
+        await act(async () => detail.reject(new Error('Request aborted')));
+
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(reads + (switched ? 0 : 1));
+        expect(screen.getByText(nickname)).toBeInTheDocument();
+        expect(screen.queryByRole('button', {name: 'common.action.edit graph.form.nickname'}))
+            .not.toBeInTheDocument();
+    }, 10000);

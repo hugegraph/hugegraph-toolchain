@@ -655,6 +655,7 @@ async function main() {
             const permission = Promise.withResolvers();
             const refreshPermission = Promise.withResolvers();
             const revocation = Promise.withResolvers();
+            const inlinePermission = Promise.withResolvers();
             const saved = Promise.withResolvers();
             const attempts = [];
             let storedAlias = '记忆图';
@@ -770,11 +771,35 @@ async function main() {
                 revocation.resolve();
                 await dialog.waitFor({state: 'hidden'});
                 assert.equal(attempts.length, 3);
+
+                authGate = null;
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await page.getByRole('button', {name: '新建图', exact: true}).waitFor();
+                await page.getByText('列表模式', {exact: true}).click();
+                const row = page.getByRole('row').filter({has: page.getByText('hugegraph', {exact: true})});
+                await row.getByRole('button', {name: '编辑 别名 / 备注名'}).click();
+                const inlineAlias = row.getByRole('textbox', {name: '别名 / 备注名'});
+                const saveInline = row.getByRole('button', {name: '保存', exact: true});
+                await inlineAlias.fill('列表里保留的草稿');
+                authGate = inlinePermission;
+                const inlineRecheck = page.waitForRequest(authUrl);
+                await saveInline.click();
+                await inlineRecheck;
+                await page.waitForFunction(button => button.disabled, await saveInline.elementHandle());
+                await waitForInputValue(page, inlineAlias, '列表里保留的草稿');
+                await inlineAlias.press('Enter');
+                assert.equal(attempts.length, 4);
+                authGate = null;
+                inlinePermission.resolve();
+                await page.waitForFunction(button => !button.disabled, await saveInline.elementHandle());
+                assert.equal(await inlineAlias.inputValue(), '列表里保留的草稿');
+                await row.getByRole('button', {name: '取消', exact: true}).click();
             }
             finally {
                 permission.resolve();
                 refreshPermission.resolve();
                 revocation.resolve();
+                inlinePermission.resolve();
                 saved.resolve();
                 await page.unroute(authUrl, authRoute);
                 await page.unroute(graphUrl, graphRoute);
@@ -789,6 +814,8 @@ async function main() {
             const authUrl = '**/api/v1.3/auth/context';
             const accepted = Promise.withResolvers();
             const writeGranted = Promise.withResolvers();
+            const readerGranted = Promise.withResolvers();
+            const sampleAccepted = Promise.withResolvers();
             const attempts = [];
             let clone;
             let deleteStatus = 409;
@@ -822,13 +849,18 @@ async function main() {
                 actions: {graphspaces: ['read']}, scopes: {all_graphspaces: false, write_graphspaces: writable ? ['DEFAULT'] : []},
             }}});
             const readOnly = route => limited(route, false);
+            const pendingReader = async route => {
+                await readerGranted.promise;
+                return limited(route, false);
+            };
             const writeOnly = async route => {
                 await writeGranted.promise;
                 return limited(route, true);
             };
-            const sampleRoute = route => {
+            const sampleRoute = async route => {
                 if (route.request().method() !== 'POST') return route.fallback();
                 sampleWrites++;
+                if (sampleWrites === 2) await sampleAccepted.promise;
                 return route.fulfill({status: 200, json: {status: 200, data: {vertices: 14, edges: 15}}});
             };
             const menu = async (card, action) => {
@@ -905,12 +937,37 @@ async function main() {
                 await sampleDialog.waitFor({state: 'hidden'});
                 assert.equal(sampleWrites, 1);
                 assert.equal(await create.count(), 0);
+
+                await menu('记忆图', '红楼梦 Demo 图');
+                const secondSample = page.waitForRequest(request => request.method() === 'POST'
+                    && request.url().endsWith('/graphs/hugegraph/sample?dataset=hlm'));
+                await submitSample.click({noWaitAfter: true});
+                await secondSample;
+                await page.route(authUrl, pendingReader);
+                const readerCheck = page.waitForRequest(authUrl);
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await readerCheck;
+                const readsWhilePending = listReads;
+                const sampleResult = page.waitForResponse(response => response.request().method() === 'POST'
+                    && response.url().endsWith('/graphs/hugegraph/sample?dataset=hlm'));
+                sampleAccepted.resolve();
+                assert.equal((await sampleResult).status(), 200);
+                await sampleDialog.waitFor({state: 'hidden'});
+                assert.equal(listReads, readsWhilePending);
+                const readerRefresh = page.waitForResponse(response => isGraphList(response.request()));
+                readerGranted.resolve();
+                await (await readerRefresh).finished();
+                assert.equal(listReads, readsWhilePending + 1);
+                assert.equal(sampleWrites, 2);
             }
             finally {
                 accepted.resolve();
                 writeGranted.resolve();
+                readerGranted.resolve();
+                sampleAccepted.resolve();
                 await page.unroute(authUrl, readOnly);
                 await page.unroute(authUrl, writeOnly);
+                await page.unroute(authUrl, pendingReader);
                 await page.unroute(deleteUrl, deleteRoute);
                 await page.unroute(cloneUrl, cloneRoute);
                 await page.unroute(listUrl, listRoute);

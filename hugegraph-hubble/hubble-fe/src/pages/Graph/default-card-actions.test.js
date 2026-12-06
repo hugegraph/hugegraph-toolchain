@@ -25,6 +25,7 @@ import {clearOlapTasks, recordOlapTask, useOlapTasks} from '../../modules/algori
 let mockAuthContext;
 let mockGraphspace;
 let mockEditorRefresh;
+let mockCreationPartial;
 
 jest.mock('../../auth/AuthContext', () => ({
     useAuthContext: () => mockAuthContext,
@@ -59,9 +60,10 @@ jest.mock('../../api', () => ({
 }));
 
 jest.mock('./EditLayer', () => ({
-    EditLayer: ({visible, graphspace, graph, nickname, refresh, submitDisabled}) => {
+    EditLayer: ({visible, graphspace, graph, nickname, refresh, onCreationPartial, submitDisabled}) => {
         if (!visible) return null;
         mockEditorRefresh = refresh;
+        mockCreationPartial = onCreationPartial;
         return <div data-testid='edit-layer'>
             {[graphspace, graph, nickname].join('/')}
             <button disabled={submitDisabled}>submit graph change</button>
@@ -114,6 +116,7 @@ beforeEach(() => {
     jest.clearAllMocks();
     mockGraphspace = 'space';
     mockEditorRefresh = undefined;
+    mockCreationPartial = undefined;
     clearOlapTasks();
     installMatchMedia();
     sessionStorage.setItem('hubble_config_', JSON.stringify({
@@ -362,6 +365,38 @@ test.each([false, true])('refreshes the same readable scope without manage permi
         .closest('[role="menuitem"]')).toHaveAttribute('aria-disabled', 'true');
 });
 
+test.each(['manager', 'reader', 'new identity'])('reports partial creation only in the verified scope (%s)',
+    async outcome => {
+        mockAuthContext = {...mockAuthContext, identityEpoch: 1};
+        const error = jest.spyOn(message, 'error').mockImplementation(() => {});
+        try {
+            const view = render(<Graph />);
+            await screen.findByTestId('graph-card-menu');
+            fireEvent.click(screen.getByRole('button', {name: 'graph.create'}));
+            const report = mockCreationPartial;
+            mockAuthContext = {context: null, loading: true, identityEpoch: 1};
+            view.rerender(<Graph />);
+            await act(async () => report('graph.form.sample_apply_failed'));
+            expect(error).not.toHaveBeenCalled();
+
+            mockAuthContext = {
+                context: {role: outcome === 'manager' ? 'SUPERADMIN' : 'USER', scopes: {}},
+                identityEpoch: outcome === 'new identity' ? 2 : 1,
+            };
+            view.rerender(<Graph />);
+            if (outcome === 'new identity') {
+                expect(error).not.toHaveBeenCalled();
+            }
+            else {
+                expect(error).toHaveBeenCalledTimes(1);
+                expect(error).toHaveBeenCalledWith('graph.form.sample_apply_failed');
+            }
+        }
+        finally {
+            error.mockRestore();
+        }
+    });
+
 test('ignores an old space list after the current space shows its graphs', async () => {
     const old = Promise.withResolvers();
     api.manage.getGraphList.mockReturnValueOnce(old.promise).mockResolvedValueOnce({
@@ -465,6 +500,48 @@ test.each([200, 409])('does not notify or reload the new space for a previous de
     }
 });
 
+test.each([
+    ['manage', 'Graph has active tasks'],
+    ['read', 'graph.delete_confirm.failed'],
+    ['identity change', null],
+])('reports a pending delete failure only in the verified scope (%s)', async (outcome, expected) => {
+    const deletion = Promise.withResolvers();
+    const manager = {...mockAuthContext, identityEpoch: 1};
+    mockAuthContext = manager;
+    api.manage.delGraph.mockReturnValue(deletion.promise);
+    api.manage.getGraphList.mockResolvedValue({
+        status: 200, data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
+    });
+    const error = jest.spyOn(message, 'error').mockImplementation(() => {});
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
+        const pending = confirm.mock.calls[0][0].onOk();
+        mockAuthContext = {context: null, loading: true, identityEpoch: 1};
+        view.rerender(<Graph />);
+        await act(async () => {
+            deletion.resolve({status: 409, message: 'Graph has active tasks'});
+            await pending;
+        });
+        expect(error).not.toHaveBeenCalled();
+        mockAuthContext = outcome === 'read'
+            ? {context: {mode: 'PD', role: 'USER', scopes: {}}, identityEpoch: 1}
+            : {...manager, identityEpoch: outcome === 'manage' ? 1 : 2};
+        view.rerender(<Graph />);
+        if (expected) {
+            expect(error).toHaveBeenCalledTimes(1);
+            expect(error).toHaveBeenCalledWith(expected);
+        }
+        else {
+            expect(error).not.toHaveBeenCalled();
+        }
+    } finally {
+        confirm.mockRestore();
+        error.mockRestore();
+    }
+});
+
 test('a late default-graph lookup cannot open a confirmation or write in the new space', async () => {
     const lookup = Promise.withResolvers();
     api.manage.getDefaultGraph.mockReturnValue(lookup.promise);
@@ -486,6 +563,22 @@ test('a late default-graph lookup cannot open a confirmation or write in the new
     } finally {
         confirm.mockRestore();
     }
+});
+
+test('does not start an automatic default-graph write during a permission recheck', async () => {
+    const lookup = Promise.withResolvers();
+    api.manage.getDefaultGraph.mockReturnValue(lookup.promise);
+    api.manage.getGraphList.mockResolvedValue({
+        status: 200, data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
+    });
+    const view = render(<Graph />);
+    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('graph.menu.set_default'));
+    const signal = api.manage.getDefaultGraph.mock.calls[0][1].signal;
+    mockAuthContext = {context: null, loading: true};
+    view.rerender(<Graph />);
+    expect(signal.aborted).toBe(false);
+    await act(async () => lookup.resolve({status: 200, data: {default_graph: []}}));
+    expect(api.manage.setDefaultGraph).not.toHaveBeenCalled();
 });
 
 test('dismisses a sample confirmation when write permission is lost', async () => {
@@ -544,14 +637,15 @@ test.each([false, true])('preserves a writable sample through management downgra
     }
 });
 
-test.each([false, true])('waits for verified write permission after a sample succeeds (write %p)', async writable => {
+test.each([false, true])('refreshes a verified reader after a sample succeeds (write %p)', async writable => {
     const finished = Promise.withResolvers();
     api.manage.loadSampleGraph.mockReturnValue(finished.promise);
     const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
     try {
         const view = render(<Graph />);
         fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('graph.menu.load_hlm_sample'));
-        const pending = confirm.mock.calls[0][0].onOk();
+        let pending;
+        await act(async () => {pending = confirm.mock.calls[0][0].onOk();});
         mockAuthContext = {context: null, loading: true};
         view.rerender(<Graph />);
         await act(async () => {
@@ -559,9 +653,10 @@ test.each([false, true])('waits for verified write permission after a sample suc
             await pending;
         });
         expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
-        mockAuthContext = {context: {role: 'USER', scopes: {write_graphspaces: writable ? ['space'] : []}}};
+        mockAuthContext = {context: {role: 'USER', actions: {graphspaces: ['read']},
+            scopes: {write_graphspaces: writable ? ['space'] : []}}};
         await act(async () => view.rerender(<Graph />));
-        expect(api.manage.getGraphList).toHaveBeenCalledTimes(writable ? 2 : 1);
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
     } finally {
         confirm.mockRestore();
     }

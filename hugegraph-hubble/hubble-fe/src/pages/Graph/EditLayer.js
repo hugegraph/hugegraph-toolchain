@@ -17,7 +17,7 @@
  */
 
 import {Alert, Button, Modal, Form, Input, Radio, Select, Spin, message} from 'antd';
-import {useState, useEffect, useCallback, useMemo, useRef} from 'react';
+import {useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef} from 'react';
 import {useTranslation} from 'react-i18next';
 import * as api from '../../api/index';
 import * as rules from '../../utils/rules';
@@ -75,6 +75,7 @@ const EditLayer = ({
     visible,
     onCancel,
     refresh,
+    onCreationPartial,
     graphspace,
     graph,
     nickname,
@@ -89,6 +90,11 @@ const EditLayer = ({
     const [detail, setDetail] = useState(null);
     const detailRequest = useRef(null);
     const editorScope = useMemo(() => ({graphspace, graph, visible}), [graphspace, graph, visible]);
+    const currentEditor = useRef(null);
+    useLayoutEffect(() => {
+        currentEditor.current = editorScope;
+        return () => { currentEditor.current = null; };
+    }, [editorScope]);
     const detailStatus = detail?.scope === editorScope ? detail.status : 'loading';
     const initialAlias = detail?.initialAlias;
     const [form] = Form.useForm();
@@ -222,7 +228,8 @@ const EditLayer = ({
             message.error(t('common.msg.operation_failed'));
             return;
         }
-        if (!values || !isSubmissionAllowed() || (graph && detailRequest.current !== request)) {
+        const canContinue = () => currentEditor.current === editorScope && isSubmissionAllowed();
+        if (!values || !canContinue() || (graph && detailRequest.current !== request)) {
             return;
         }
         setLoading(true);
@@ -265,6 +272,7 @@ const EditLayer = ({
             : Promise.resolve();
 
         ensureTemplate.then(async () => {
+            if (!canContinue()) return null;
             const graphRequest = {...values, auth: false, graphspace};
             delete graphRequest.sample;
             if (!pdMode) {
@@ -273,6 +281,7 @@ const EditLayer = ({
             const result = await api.manage.addGraph(graphspace, graphRequest);
             if (result.status === 200 && sample) {
                 try {
+                    if (!canContinue()) throw new Error(t('graph.form.sample_apply_failed'));
                     const sampleResult = await api.manage.loadSampleGraph(
                         graphspace,
                         values.graph,
@@ -290,6 +299,7 @@ const EditLayer = ({
                         ? error
                         : new Error(errorMessage(error) || t('graph.form.sample_apply_failed'));
                     partialError.graphCreated = true;
+                    partialError.noticeKey = 'graph.form.sample_apply_failed';
                     throw partialError;
                 }
             }
@@ -297,6 +307,7 @@ const EditLayer = ({
                 return result;
             }
             try {
+                if (!canContinue()) throw new Error(t('graph.form.schema_apply_failed'));
                 const schemaResult = await api.manage.addGraphSchema(
                     graphspace,
                     values.graph,
@@ -318,11 +329,15 @@ const EditLayer = ({
                     partialError.message = messageText;
                 }
                 partialError.graphCreated = true;
+                partialError.noticeKey = 'graph.form.schema_apply_failed';
                 throw partialError;
             }
             return result;
         }).then(res => {
+            if (res?.status === 200) refresh();
+            if (currentEditor.current !== editorScope) return;
             setLoading(false);
+            if (!res) return;
             if (res.status === 200) {
                 if (res.sampleResult?.data) {
                     message.success(t('graph.sample.success', {
@@ -334,20 +349,26 @@ const EditLayer = ({
                     message.success(t('graph.form.create_success'));
                 }
                 onCancel();
-                refresh();
                 return;
             }
             message.error(res.message);
         }).catch(error => {
+            if (error.graphCreated) {
+                refresh();
+                onCreationPartial?.(error.noticeKey);
+            }
+            if (currentEditor.current !== editorScope) return;
             setLoading(false);
             if (error.graphCreated) {
                 onCancel();
-                refresh();
             }
-            message.error(error.message || t('common.msg.operation_failed'));
+            if (!error.graphCreated || !onCreationPartial) {
+                message.error(error.message || t('common.msg.operation_failed'));
+            }
         });
     }, [
         detailStatus,
+        editorScope,
         ensureBuiltinTemplate,
         form,
         graph,
@@ -355,6 +376,7 @@ const EditLayer = ({
         initialAlias,
         isSubmissionAllowed,
         onCancel,
+        onCreationPartial,
         pdMode,
         refresh,
         schemaList,

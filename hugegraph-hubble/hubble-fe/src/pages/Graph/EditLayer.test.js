@@ -464,6 +464,84 @@ test('blocks a submission if permission still needs confirmation after validatio
     expect(api.manage.updateGraph).not.toHaveBeenCalled();
 });
 
+test.each(['permissions', 'space', 'identity'])('rechecks %s before creating a graph after its template is saved',
+    async changed => {
+        const template = deferred();
+        api.manage.getSchemaList.mockResolvedValue({status: 200, data: {records: []}});
+        api.manage.addSchema.mockReturnValue(template.promise);
+        api.manage.addGraph.mockResolvedValue({status: 200});
+        const onCancel = jest.fn();
+        const refresh = jest.fn();
+        const allowed = jest.fn(() => true);
+        const validateForm = jest.fn().mockResolvedValue({graph: 'people', schema: 'people_network'});
+        const editor = (space, visible, submitDisabled) => (
+            <EditLayer visible={visible} graphspace={space} onCancel={onCancel} refresh={refresh}
+                validateForm={validateForm} isSubmissionAllowed={allowed} submitDisabled={submitDisabled} />
+        );
+        const view = render(editor('DEFAULT', true, false));
+        const confirm = () => screen.getByRole('button', {name: 'OK'});
+        fireEvent.click(confirm());
+        await waitFor(() => expect(api.manage.addSchema).toHaveBeenCalledWith(
+            'DEFAULT', expect.objectContaining({name: 'people_network'}), expect.any(Object)
+        ));
+
+        if (changed === 'space') view.rerender(editor('other', true, false));
+        else {
+            allowed.mockReturnValue(false);
+            view.rerender(editor('DEFAULT', changed === 'permissions', true));
+        }
+        await act(async () => template.resolve({status: 200}));
+        expect(api.manage.addGraph).not.toHaveBeenCalled();
+        expect(onCancel).not.toHaveBeenCalled();
+        expect(refresh).not.toHaveBeenCalled();
+        if (changed === 'permissions') {
+            expect(confirm()).toBeDisabled();
+            allowed.mockReturnValue(true);
+            view.rerender(editor('DEFAULT', true, false));
+            expect(confirm()).toBeEnabled();
+            expect(confirm()).not.toHaveClass('ant-btn-loading');
+        }
+    });
+
+test('keeps an accepted graph visible without starting its sample import after permissions change', async () => {
+    const graph = deferred();
+    api.manage.getSchemaList.mockResolvedValue({status: 200, data: {records: []}});
+    api.manage.addGraph.mockReturnValue(graph.promise);
+    const allowed = jest.fn(() => true);
+    const refresh = jest.fn();
+    const onCancel = jest.fn();
+    const report = jest.fn();
+    const validateForm = jest.fn().mockResolvedValue({graph: 'people', sample: 'hlm'});
+    const editor = visible => <EditLayer visible={visible} graphspace='DEFAULT' onCancel={onCancel}
+        refresh={refresh} onCreationPartial={report} validateForm={validateForm} isSubmissionAllowed={allowed} />;
+    const view = render(editor(true));
+    fireEvent.click(screen.getByRole('button', {name: 'OK'}));
+    await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledTimes(1));
+    allowed.mockReturnValue(false);
+    view.rerender(editor(false));
+    await act(async () => graph.resolve({status: 200}));
+    expect(api.manage.loadSampleGraph).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(message.error).not.toHaveBeenCalled();
+    expect(report).toHaveBeenCalledWith('graph.form.sample_apply_failed');
+});
+
+test('reports that the graph exists when the example API returns a detailed error', async () => {
+    api.manage.getSchemaList.mockResolvedValue({status: 200, data: {records: []}});
+    api.manage.addGraph.mockResolvedValue({status: 200});
+    api.manage.loadSampleGraph.mockResolvedValue({status: 409, message: 'Example schema differs'});
+    const report = jest.fn();
+    const refresh = jest.fn();
+    const validateForm = jest.fn().mockResolvedValue({graph: 'people', sample: 'hlm'});
+    render(<EditLayer visible graphspace='DEFAULT' onCancel={jest.fn()} refresh={refresh}
+        onCreationPartial={report} validateForm={validateForm} />);
+    fireEvent.click(screen.getByRole('button', {name: 'OK'}));
+    await waitFor(() => expect(report).toHaveBeenCalledWith('graph.form.sample_apply_failed'));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(message.error).not.toHaveBeenCalled();
+});
+
 test('keeps the stored profile alias when graph detail substitutes the graph name', async () => {
     api.manage.getGraph.mockResolvedValue({status: 200, data: {name: 'graph_a', nickname: 'graph_a'}});
     render(<EditLayer visible onCancel={jest.fn()} refresh={jest.fn()} graphspace='DEFAULT'

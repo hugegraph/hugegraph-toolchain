@@ -59,7 +59,7 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
     }, [value]);
 
     const save = useCallback(async () => {
-        if (savingRef.current) {
+        if (!canEdit || savingRef.current) {
             return;
         }
         savingRef.current = true;
@@ -80,7 +80,7 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
             savingRef.current = false;
             setSaving(false);
         }
-    }, [draft, name, onSave, t]);
+    }, [canEdit, draft, name, onSave, t]);
 
     const handleKeyDown = useCallback(event => {
         if (event.key === 'Enter') {
@@ -113,7 +113,7 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
                         />
                         <Button
                             aria-label={t('common.action.save')}
-                            disabled={saving}
+                            disabled={!canEdit || saving}
                             icon={<CheckOutlined />}
                             loading={saving}
                             onClick={save}
