@@ -29,6 +29,8 @@ const scopeVersions = new Map();
 let identityVersion = 0;
 const listenersByScope = new Map();
 const scopeKey = (graphSpace, graph) => JSON.stringify([graphSpace, graph]);
+const deferredTaskCleanups = new Map();
+const hasInFlightDeletion = pending => [...(pending || [])].some(entry => entry.inFlight);
 
 const notify = key => {
     listenersByScope.get(key)?.forEach(listener => listener());
@@ -53,6 +55,7 @@ export const clearOlapTasks = () => {
     latestByAlgorithm.clear();
     pendingByScope.clear();
     failuresByScope.clear();
+    deferredTaskCleanups.clear();
     listenersByScope.forEach((listeners, key) => {
         listeners.forEach(listener => listener());
         if (listeners.size === 0) listenersByScope.delete(key);
@@ -66,14 +69,60 @@ export const clearOlapTasksForGraph = (graphSpace, graph) => {
     latestByAlgorithm.delete(key);
     pendingByScope.delete(key);
     failuresByScope.delete(key);
+    deferredTaskCleanups.delete(key);
     notify(key);
+};
+
+export const captureOlapTaskCleanup = (graphSpace, graph) => {
+    const key = scopeKey(graphSpace, graph);
+    const identity = identityVersion;
+    const version = scopeVersions.get(key);
+    const isCurrent = () => identity === identityVersion && version === scopeVersions.get(key);
+    const confirm = () => {
+        if (!isCurrent()) return false;
+        clearOlapTasksForGraph(graphSpace, graph);
+        return true;
+    };
+    const confirmAbsent = () => {
+        const pending = deferredTaskCleanups.get(key);
+        return pending?.has(entry) === true && !hasInFlightDeletion(pending) && confirm();
+    };
+    const entry = {graphSpace, graph, confirm: confirmAbsent, inFlight: false};
+    const mark = inFlight => {
+        if (!isCurrent()) return false;
+        const pending = deferredTaskCleanups.get(key) || new Set();
+        if (inFlight && hasInFlightDeletion(pending)) return false;
+        entry.inFlight = inFlight;
+        pending.add(entry);
+        deferredTaskCleanups.set(key, pending);
+        return true;
+    };
+    const discard = () => {
+        const pending = deferredTaskCleanups.get(key);
+        if (!pending?.delete(entry)) return;
+        if (!pending.size) deferredTaskCleanups.delete(key);
+    };
+    return {confirm, start: () => mark(true), defer: () => mark(false), discard};
+};
+
+export const getDeferredOlapTaskCleanups = graphSpace => [...deferredTaskCleanups.values()]
+    .filter(pending => !hasInFlightDeletion(pending))
+    .map(pending => pending.values().next().value)
+    .filter(cleanup => cleanup.graphSpace === graphSpace)
+    .map(({graph, confirm}) => ({graph, confirm}));
+
+export const getDeferredOlapTaskCleanup = (graphSpace, graph) => {
+    const pending = deferredTaskCleanups.get(scopeKey(graphSpace, graph));
+    const first = pending?.values().next().value;
+    return first ? {...first, inFlight: hasInFlightDeletion(pending)} : undefined;
 };
 
 // A deleted GraphSpace invalidates every graph in it, including requests that
 // are still in flight. Keep other spaces and their pending submissions intact.
 export const clearOlapTasksForGraphSpace = graphSpace => {
     const keys = new Set([...tasksByScope.keys(), ...latestByAlgorithm.keys(), ...pendingByScope.keys(),
-        ...failuresByScope.keys(), ...scopeVersions.keys(), ...listenersByScope.keys()]);
+        ...failuresByScope.keys(), ...scopeVersions.keys(), ...listenersByScope.keys(),
+        ...deferredTaskCleanups.keys()]);
     for (const key of keys) {
         const [space, graph] = JSON.parse(key);
         if (space === graphSpace) clearOlapTasksForGraph(space, graph);

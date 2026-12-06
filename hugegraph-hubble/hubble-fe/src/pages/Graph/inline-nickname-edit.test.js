@@ -145,12 +145,14 @@ test('updates only nickname through the existing PUT contract and uses its serve
         'space',
         'movie_graph',
         {nickname: 'Movies'},
-        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)}
+        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+            shouldHandleResponseEffects: expect.any(Function)}
     ));
     await waitFor(() => expect(api.manage.getGraph).toHaveBeenCalledWith(
         'space',
         'movie_graph',
-        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)}
+        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+            shouldHandleResponseEffects: expect.any(Function)}
     ));
     expect(await screen.findByText('Movies from server')).toBeInTheDocument();
     expect(screen.getByText('movie_graph')).toBeInTheDocument();
@@ -221,7 +223,8 @@ test('keeps a rejected PUT draft visible with an inline error', async () => {
         'space',
         'movie_graph',
         {nickname: 'Keep draft'},
-        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)}
+        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+            shouldHandleResponseEffects: expect.any(Function)}
     );
     fireEvent.click(screen.getByRole('button', {name: 'common.action.cancel'}));
     expect(screen.getByText('Movie graph')).toBeInTheDocument();

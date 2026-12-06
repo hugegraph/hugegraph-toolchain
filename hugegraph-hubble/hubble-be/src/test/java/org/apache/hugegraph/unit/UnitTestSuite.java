@@ -91,6 +91,7 @@ import org.junit.runners.Suite;
     GraphSpaceUserServiceTest.class,
     StandaloneAccountPermissionServiceTest.class,
     GraphsControllerCanonicalTest.class,
+    GraphsLifecycleStatusTest.class,
     GraphsVermeerDeletionTest.class,
     GraphSpaceVermeerDeletionTest.class,
     GremlinUtilTest.class,

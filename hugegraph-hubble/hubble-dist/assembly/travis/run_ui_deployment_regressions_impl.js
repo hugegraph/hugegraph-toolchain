@@ -347,9 +347,8 @@ async function waitForInputValue(page, input, expected) {
     await page.waitForFunction(([element, value]) => element.value === value,
         [await input.elementHandle(), expected]);
 }
-async function captureErrorNotices(page, action) {
-    const stop = await page.evaluateHandle(() => {
-        const selector = '.ant-message-error';
+async function captureNotices(page, selector, action) {
+    const stop = await page.evaluateHandle(selector => {
         const existing = new Set(document.querySelectorAll(selector));
         const notices = new Map();
         const record = element => {
@@ -374,7 +373,7 @@ async function captureErrorNotices(page, action) {
             observer.disconnect();
             return [...notices.values()];
         };
-    });
+    }, selector);
     let notices;
     try {
         await action();
@@ -1060,7 +1059,7 @@ async function main() {
                 await page.goto(base + '/graphspace/DEFAULT');
                 const confirm = page.getByRole('dialog').filter({hasText: '确定删除图吗?'});
                 await menu('默认空间专属图', '删除');
-                const notices = await captureErrorNotices(page, async () => {
+                const notices = await captureNotices(page, '.ant-message-error', async () => {
                     const expectedError = page.locator('.ant-message-error')
                         .getByText('图上还有运行中的任务', {exact: true});
                     await confirm.getByRole('button', {name: /确\s*定/}).click();
@@ -1161,6 +1160,212 @@ async function main() {
                 await page.unroute(cloneUrl, cloneRoute);
                 await page.unroute(listUrl, listRoute);
                 await page.unroute(sampleUrl, sampleRoute);
+            }
+        });
+        await check('confirmed graph writes settle after scope changes and default lookup requires retry', async () => {
+            const authUrl = '**/api/v1.3/auth/context';
+            const graphUrl = /\/api\/v1\.3\/graphspaces\/(?:DEFAULT|soc_graph)\/graphs(?:[/?]|$)/;
+            const records = {DEFAULT: [...graphsBySpace.DEFAULT], soc_graph: [...graphsBySpace.soc_graph]};
+            const listReads = {DEFAULT: 0, soc_graph: 0};
+            const list = space => request => isGraphManagementList(request, space);
+            const response = (route, data) => route.fulfill({status: 200, json: {status: 200, data}});
+            const pending = {
+                deleteDefault: Promise.withResolvers(), deleteSoc: Promise.withResolvers(),
+                sample: Promise.withResolvers(), lookup: Promise.withResolvers(),
+                manager: Promise.withResolvers(), setDefault: Promise.withResolvers(),
+                clear: Promise.withResolvers(),
+            };
+            const graphPath = (space, resource) => `/api/v1.3/graphspaces/${space}/graphs/${resource}`;
+            const defaultDelete = graphPath('DEFAULT', 'default_only');
+            const socDelete = graphPath('soc_graph', 'second');
+            const samplePath = graphPath('DEFAULT', 'hugegraph/sample');
+            const clearPath = graphPath('DEFAULT', 'hugegraph/clear');
+            const lookupPath = graphPath('DEFAULT', 'default');
+            const defaultPath = graphPath('DEFAULT', 'hugegraph/default');
+            let auth = {reader: false};
+            let preflights = 0;
+            let defaultWrites = 0;
+            const remove = (space, name) => {
+                records[space] = records[space].filter(item => item.name !== name);
+            };
+            const updateMemoryGraph = change => {
+                records.DEFAULT = records.DEFAULT.map(item => item.name === 'hugegraph' ? {...item, ...change} : item);
+            };
+            const writes = new Map([
+                ['DELETE ' + defaultDelete, {gate: pending.deleteDefault, apply: () => remove('DEFAULT', 'default_only')}],
+                ['DELETE ' + socDelete, {gate: pending.deleteSoc, apply: () => remove('soc_graph', 'second')}],
+                ['POST ' + samplePath, {gate: pending.sample,
+                    apply: () => updateMemoryGraph({statistic: {vertex: 14, edge: 15}}),
+                    data: {vertices: 14, edges: 15}}],
+                ['POST ' + clearPath, {gate: pending.clear,
+                    apply: () => updateMemoryGraph({statistic: {vertex: 0, edge: 0}})}],
+                ['POST ' + defaultPath, {gate: pending.setDefault, apply: () => {
+                    defaultWrites++;
+                    updateMemoryGraph({default: true});
+                }}],
+            ]);
+            for (const write of writes.values()) write.accepted = Promise.withResolvers();
+            const graphRoute = async route => {
+                const request = route.request();
+                const url = new URL(request.url());
+                for (const space of Object.keys(records)) {
+                    if (list(space)(request)) {
+                        listReads[space]++;
+                        return response(route, pageResult(records[space]));
+                    }
+                }
+                if (request.method() === 'GET' && url.pathname === lookupPath) {
+                    if (++preflights === 1) await pending.lookup.promise;
+                    return response(route, {default_graph: []});
+                }
+                const write = writes.get(`${request.method()} ${url.pathname}`);
+                if (!write || (url.pathname === samplePath && url.searchParams.get('dataset') !== 'hlm')) {
+                    return route.fallback();
+                }
+                // Change the isolated server fixture on receipt, then hold the client's acknowledgment.
+                write.apply();
+                write.accepted.resolve();
+                await write.gate.promise;
+                return response(route, write.data ?? {});
+            };
+            const authRoute = async route => {
+                const {reader, gate} = auth;
+                if (gate) await gate.promise;
+                if (!reader) return route.fallback();
+                return response(route, {mode: 'AUTH', role: 'USER', username: 'smoke_admin',
+                    capabilities: ['graphspaces_read'], actions: {graphspaces: ['read']},
+                    scopes: {all_graphspaces: false, write_graphspaces: []}});
+            };
+            const painted = () => page.evaluate(() =>
+                new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            const confirmedResponse = async request => {
+                const reply = await request.response();
+                assert.ok(reply, `The client canceled ${request.method()} ${new URL(request.url()).pathname}`);
+                assert.equal(reply.status(), 200);
+                await reply.finished();
+            };
+            const startAuthRecheck = async (reader, gate) => {
+                auth = {reader, gate};
+                const requested = page.waitForRequest(authUrl);
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                return requested;
+            };
+            const create = page.getByRole('button', {name: '新建图', exact: true});
+            const changeAuth = async reader => {
+                await confirmedResponse(await startAuthRecheck(reader));
+                await painted();
+                await create.waitFor({state: reader ? 'hidden' : 'visible'});
+            };
+            const actions = name => page.getByRole('button', {name: new RegExp(name + '.*更多操作')});
+            const menu = async (name, action) => {
+                await actions(name).click();
+                await page.getByRole('menuitem', {name: action, exact: true}).click();
+            };
+            const requestDuring = async (method, pathname, action) => {
+                const requested = page.waitForRequest(request =>
+                    request.method() === method && new URL(request.url()).pathname === pathname);
+                await action();
+                const request = await requested;
+                await writes.get(`${method} ${pathname}`)?.accepted.promise;
+                return request;
+            };
+            const openDelete = async (name, pathname) => {
+                await menu(name, '删除');
+                const dialog = page.getByRole('dialog').filter({hasText: '确定删除图吗?'});
+                return requestDuring('DELETE', pathname, () => dialog.getByRole('button', {name: /确\s*定/}).click());
+            };
+            const settleWithoutSuccess = async (request, gate, observe) => {
+                const notices = await captureNotices(page, '.ant-message-success', async () => {
+                    gate.resolve();
+                    await confirmedResponse(request);
+                    await observe?.();
+                    await painted();
+                });
+                assert.deepEqual(notices, [], 'A retired write scope must not show a success notice');
+            };
+            const refreshForReader = async (request, gate, rendered) => {
+                const before = listReads.DEFAULT;
+                await changeAuth(true);
+                assert.equal(listReads.DEFAULT, before);
+                const refreshed = page.waitForResponse(reply => list('DEFAULT')(reply.request()));
+                refreshed.catch(() => {});
+                await settleWithoutSuccess(request, gate, async () => {
+                    await (await refreshed).finished();
+                    await rendered();
+                });
+                assert.equal(listReads.DEFAULT, before + 1, 'Refresh the original readable list exactly once');
+            };
+            const switchSpace = async (space, visibleGraph) => {
+                const opened = page.waitForResponse(reply => list(space)(reply.request()));
+                await page.evaluate(name => {
+                    history.pushState(history.state, '', '/graphspace/' + name);
+                    dispatchEvent(new PopStateEvent('popstate', {state: history.state}));
+                }, space);
+                await (await opened).finished();
+                await actions(visibleGraph).waitFor();
+            };
+
+            await page.route(graphUrl, graphRoute);
+            await page.route(authUrl, authRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                await create.waitFor();
+                const deleting = await openDelete('默认空间专属图', defaultDelete);
+                await refreshForReader(deleting, pending.deleteDefault,
+                    () => actions('默认空间专属图').waitFor({state: 'hidden'}));
+
+                await changeAuth(false);
+                await menu('记忆图', '红楼梦 Demo 图');
+                const sampleDialog = page.getByRole('dialog').filter({hasText: '构建红楼梦 Demo 图？'});
+                const sample = await requestDuring('POST', samplePath,
+                    () => sampleDialog.getByRole('button', {name: '导入示例'}).click());
+                const memoryCard = page.locator('.ant-card').filter({has: actions('记忆图')});
+                await refreshForReader(sample, pending.sample,
+                    () => memoryCard.getByTitle('点：14 / 边：15', {exact: true}).waitFor());
+
+                await changeAuth(false);
+                await menu('记忆图', '清空 Schema 与数据');
+                const clearDialog = page.getByRole('dialog', {name: '确认清空图'});
+                await clearDialog.getByPlaceholder('图名', {exact: true}).fill('hugegraph');
+                const clear = await requestDuring('POST', clearPath,
+                    () => clearDialog.getByRole('button', {name: '清空图', exact: true}).click());
+                await refreshForReader(clear, pending.clear,
+                    () => memoryCard.getByTitle('点：0 / 边：0', {exact: true}).waitFor());
+                await clearDialog.waitFor({state: 'hidden'});
+
+                await changeAuth(false);
+                const lookup = await requestDuring('GET', lookupPath, () => menu('记忆图', '设为默认'));
+                const manager = await startAuthRecheck(false, pending.manager);
+                await create.waitFor({state: 'hidden'});
+                pending.lookup.resolve();
+                await confirmedResponse(lookup);
+                await painted();
+                assert.equal(defaultWrites, 0, 'A pending authorization check must prevent automatic default writes');
+                pending.manager.resolve();
+                await confirmedResponse(manager);
+                await create.waitFor();
+                await page.getByText('权限确认完成，请重新设置默认图', {exact: true}).waitFor();
+                assert.equal(defaultWrites, 0, 'Restoring authorization must not silently redo the write');
+                const setting = await requestDuring('POST', defaultPath, () => menu('记忆图', '设为默认'));
+                await refreshForReader(setting, pending.setDefault,
+                    () => memoryCard.getByText('默认', {exact: true}).waitFor());
+                assert.equal(preflights, 2);
+                assert.equal(defaultWrites, 1);
+
+                await changeAuth(false);
+                await switchSpace('soc_graph', '测试图');
+                const switchingDelete = await openDelete('测试图', socDelete);
+                await switchSpace('DEFAULT', '记忆图');
+                await painted();
+                const before = {...listReads};
+                await settleWithoutSuccess(switchingDelete, pending.deleteSoc);
+                assert.deepEqual(listReads, before, 'A confirmed old-space DELETE must not reload the current space');
+                assert(await actions('记忆图').isVisible());
+            }
+            finally {
+                for (const gate of Object.values(pending)) gate.resolve();
+                await page.unroute(authUrl, authRoute);
+                await page.unroute(graphUrl, graphRoute);
             }
         });
         await check('partial import failure shows acknowledged writes and recovery guidance', async () => {
@@ -1591,4 +1796,4 @@ if (require.main === module) {
     main().catch(error => { console.error(error.stack); process.exitCode = 1; });
 }
 module.exports = {sessionFixture, queryFixture, graphViewFixture, graphsBySpace, isGraphManagementList,
-    captureErrorNotices};
+    captureNotices};

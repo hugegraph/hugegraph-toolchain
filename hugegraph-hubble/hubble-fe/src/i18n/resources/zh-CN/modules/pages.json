@@ -197,14 +197,17 @@
     "set_default_confirm": "确认更改图的默认设置?",
     "set_default": {
       "setting": "设置中...",
-      "success": "设置成功"
+      "success": "设置成功",
+      "retry_after_recheck": "权限确认完成，请重新设置默认图"
     },
     "delete_confirm": {
       "title": "确定删除图吗?",
       "irreversible": "删除后无法恢复",
       "deleting": "删除中",
+      "in_progress": "该图的删除正在处理。",
       "success": "删除成功",
-      "failed": "删除失败"
+      "failed": "删除失败",
+      "unconfirmed": "删除结果未确认，请核对图列表后再试。"
     },
     "clear_confirm": {
       "title": "确认清空图",
@@ -261,6 +264,7 @@
     },
     "form": {
       "title_create": "新建图",
+      "wait_for_previous_deletion": "此前的删除结果未确认，请核实后再使用同名图。",
       "title_edit": "编辑图",
       "name": "图名称",
       "name_placeholder": "例如：movie_graph",

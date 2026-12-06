@@ -21,6 +21,8 @@ package org.apache.hugegraph.controller.graphs;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
@@ -39,6 +41,7 @@ import org.apache.hugegraph.structure.constant.GraphReadMode;
 import com.google.common.collect.ImmutableMap;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -64,6 +67,8 @@ import lombok.extern.log4j.Log4j2;
 @RestController
 @RequestMapping(Constant.API_VERSION + "graphspaces/{graphspace}/graphs")
 public class GraphsController extends BaseController {
+
+    private final Set<GraphLifecycleKey> activeGraphLifecycles = ConcurrentHashMap.newKeySet();
 
     @Autowired
     GraphsService graphsService;
@@ -255,8 +260,13 @@ public class GraphsController extends BaseController {
         if (StringUtils.isEmpty(nickname)) {
             nickname = graph;
         }
-        return this.graphsService.create(this.authClient(graphspace, null),
-                                         nickname, graph, schema);
+        HugeClient client = this.authClient(graphspace, null);
+        GraphLifecycleKey key = this.reserveGraphLifecycle(graphspace, graph);
+        try {
+            return this.graphsService.create(client, nickname, graph, schema);
+        } finally {
+            this.activeGraphLifecycles.remove(key);
+        }
     }
 
     @PutMapping("{graph}")
@@ -278,6 +288,16 @@ public class GraphsController extends BaseController {
         E.checkArgument("I'm sure to drop the graph".equals(message),
                         "Invalid graph drop confirmation");
         HugeClient client = this.authClient(graphspace, graph);
+        GraphLifecycleKey key = this.reserveGraphLifecycle(graphspace, graph);
+        try {
+            this.deleteGraphAndMetadata(client, graphspace, graph, message);
+        } finally {
+            this.activeGraphLifecycles.remove(key);
+        }
+    }
+
+    private void deleteGraphAndMetadata(HugeClient client, String graphspace,
+                                        String graph, String message) {
         if (this.vermeerService.directConfigured()) {
             // Missing caller permission or failure reported by the native HTTP
             // API must stop source deletion; success does not verify Worker files.
@@ -297,10 +317,16 @@ public class GraphsController extends BaseController {
 
         this.graphsService.delete(client, graph, message);
 
-        // Clean Local DB Data
-        executeHistoryService.deleteByGraph(graphspace, graph);
-        gremlinCollectionService.deleteByGraph(graphspace, graph);
-        jobManagerService.removeByGraph(graphspace, graph);
+        try {
+            executeHistoryService.deleteByGraph(graphspace, graph);
+            gremlinCollectionService.deleteByGraph(graphspace, graph);
+            jobManagerService.removeByGraph(graphspace, graph);
+        } catch (RuntimeException e) {
+            log.warn("hubble.graph_post_delete_cleanup_failed ({})",
+                     e.getClass().getSimpleName());
+            throw new ExternalException(Constant.STATUS_INTERNAL_ERROR,
+                                        "Graph was dropped. Local metadata cleanup failed.", e);
+        }
     }
 
     @PostMapping("{graph}/clear")
@@ -371,8 +397,26 @@ public class GraphsController extends BaseController {
         }
         HugeClient client = this.authClient(graphspace, graph);
         this.requireGraphSpaceWrite(client, graphspace);
-        return this.graphsService.cloneSchema(client, graphCloneEntity.getName(), graph,
-                                              graphCloneEntity.getNickname());
+        String target = graphCloneEntity.getName();
+        GraphLifecycleKey key = this.reserveGraphLifecycle(targetGraphSpace, target);
+        try {
+            return this.graphsService.cloneSchema(client, target, graph,
+                                                  graphCloneEntity.getNickname());
+        } finally {
+            this.activeGraphLifecycles.remove(key);
+        }
+    }
+
+    private GraphLifecycleKey reserveGraphLifecycle(String graphspace, String graph) {
+        GraphLifecycleKey key = new GraphLifecycleKey(graphspace, graph);
+        if (!this.activeGraphLifecycles.add(key)) {
+            throw new ExternalException(HttpStatus.CONFLICT.value(),
+                                        "A lifecycle operation is already in progress for this graph");
+        }
+        return key;
+    }
+
+    private record GraphLifecycleKey(String graphspace, String graph) {
     }
     //
     //@Data

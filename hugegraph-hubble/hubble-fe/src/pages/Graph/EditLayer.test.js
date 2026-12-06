@@ -24,6 +24,8 @@ import {message} from 'antd';
 import {EditLayer, validateGraphFields, ViewLayer} from './EditLayer';
 import * as api from '../../api';
 import {BUILTIN_SCHEMA_TEMPLATES} from '../Schema/builtinSchemaTemplates';
+import {captureOlapTaskCleanup, clearOlapTasks, getLatestOlapTask, recordOlapTask}
+    from '../../modules/algorithm/olapTaskRegistry';
 
 jest.mock('react-i18next', () => ({
     initReactI18next: {type: '3rdParty', init: jest.fn()},
@@ -47,6 +49,7 @@ jest.mock('../../api', () => ({
 
 beforeEach(() => {
     jest.clearAllMocks();
+    clearOlapTasks();
     Object.values(api.manage).forEach(mock => mock.mockReset());
     jest.spyOn(message, 'success');
     jest.spyOn(message, 'error');
@@ -273,10 +276,7 @@ test('submits a valid create after field validation passes', async () => {
     const current = within(dialog);
 
     await waitFor(() => expect(current.getByRole('combobox')).toBeEnabled());
-    await userEvent.type(
-        current.getByPlaceholderText('graph.form.name_placeholder'),
-        'valid_graph'
-    );
+    fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'valid_graph'}});
     await userEvent.click(current.getByRole('button', {name: 'OK'}));
 
     await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledWith(
@@ -288,6 +288,44 @@ test('submits a valid create after field validation passes', async () => {
         })
     ));
     await expectCreateComplete(dialog, onCancel, refresh);
+});
+
+test('verifies the old graph is absent before reusing its name and retains new tasks during create', async () => {
+    const previous = captureOlapTaskCleanup('DEFAULT', 'reused_graph');
+    previous.start();
+    recordOlapTask({graphSpace: 'DEFAULT', graph: 'reused_graph', id: -1, algorithm: 'PageRank'});
+    api.manage.getSchemaList.mockResolvedValue({status: 200, data: {records: []}});
+    api.manage.getGraph.mockResolvedValueOnce({status: 200}).mockResolvedValueOnce({status: 404});
+    const create = deferred();
+    api.manage.addGraph.mockReturnValue(create.promise);
+    const onCancel = jest.fn();
+    const refresh = jest.fn();
+    render(<EditLayer visible onCancel={onCancel} refresh={refresh} graphspace='DEFAULT' />);
+    const dialog = await screen.findByRole('dialog');
+    const current = within(dialog);
+    await waitFor(() => expect(current.getByRole('combobox')).toBeEnabled());
+    fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'reused_graph'}});
+
+    await userEvent.click(current.getByRole('button', {name: 'OK'}));
+    await waitFor(() => expect(message.error)
+        .toHaveBeenCalledWith('graph.form.wait_for_previous_deletion'));
+    expect(api.manage.addGraph).not.toHaveBeenCalled();
+    expect(api.manage.getGraph).not.toHaveBeenCalled();
+    expect(getLatestOlapTask('DEFAULT', 'reused_graph', 'PageRank')?.id).toBe(-1);
+
+    previous.defer();
+    await userEvent.click(current.getByRole('button', {name: 'OK'}));
+    await waitFor(() => expect(message.error).toHaveBeenCalledTimes(2));
+    expect(api.manage.addGraph).not.toHaveBeenCalled();
+
+    await userEvent.click(current.getByRole('button', {name: 'OK'}));
+    await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledTimes(1));
+    expect(getLatestOlapTask('DEFAULT', 'reused_graph', 'PageRank')).toBeUndefined();
+    recordOlapTask({graphSpace: 'DEFAULT', graph: 'reused_graph', id: -2, algorithm: 'PageRank'});
+    expect(previous.confirm()).toBe(false);
+    await act(async () => create.resolve({status: 200}));
+    await expectCreateComplete(dialog, onCancel, refresh);
+    expect(getLatestOlapTask('DEFAULT', 'reused_graph', 'PageRank')?.id).toBe(-2);
 });
 
 test('submits a valid alias update after field validation passes', async () => {
@@ -632,8 +670,8 @@ test('persists a selected built-in template before creating the graph', async ()
     const confirm = current.getByRole('button', {name: 'OK'});
 
     await waitFor(() => expect(schema).toBeEnabled());
-    await userEvent.type(current.getByPlaceholderText('graph.form.name_placeholder'), 'people');
-    await userEvent.type(current.getByPlaceholderText('graph.form.nickname_placeholder'), 'People');
+    fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'people'}});
+    fireEvent.change(current.getByPlaceholderText('graph.form.nickname_placeholder'), {target: {value: 'People'}});
     await userEvent.click(schema);
     await clickCurrentOption(schema, 'schema_template.builtin.people_network');
     fireEvent.click(confirm);
@@ -673,8 +711,8 @@ test('creates a standalone graph before applying its built-in schema', async () 
 
     await waitFor(() => expect(schema).toBeEnabled());
     expect(api.manage.getSchemaList).not.toHaveBeenCalled();
-    await userEvent.type(
-        current.getByPlaceholderText('graph.form.name_placeholder'), 'standalone_people'
+    fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'),
+        {target: {value: 'standalone_people'}}
     );
     await userEvent.click(schema);
     await clickCurrentOption(schema, 'schema_template.builtin.people_network');
@@ -714,10 +752,7 @@ test('refreshes a created standalone graph when its schema application fails', a
     );
 
     await waitFor(() => expect(screen.getByRole('combobox')).toBeEnabled());
-    await userEvent.type(
-        screen.getByPlaceholderText('graph.form.name_placeholder'),
-        'partial_graph'
-    );
+    fireEvent.change(screen.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'partial_graph'}});
     await userEvent.click(screen.getByRole('combobox'));
     await userEvent.click(screen.getByText('schema_template.builtin.people_network'));
     fireEvent.click(document.querySelector('.ant-modal-footer .ant-btn-primary'));
@@ -738,7 +773,7 @@ test('creates without an alias and never copies the graph name into nickname', a
     const dialog = await screen.findByRole('dialog');
     const current = within(dialog);
     await waitFor(() => expect(current.getByRole('combobox')).toBeEnabled());
-    await userEvent.type(current.getByPlaceholderText('graph.form.name_placeholder'), 'movies');
+    fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'movies'}});
     fireEvent.click(current.getByRole('button', {name: 'OK'}));
 
     await waitFor(() => {
@@ -829,8 +864,8 @@ test('retries graph creation after the built-in template was already persisted',
 
     await waitFor(() => expect(schema).toBeEnabled());
     const graphInput = current.getByPlaceholderText('graph.form.name_placeholder');
-    await userEvent.type(graphInput, 'people');
-    await userEvent.type(current.getByPlaceholderText('graph.form.nickname_placeholder'), 'People');
+    fireEvent.change(graphInput, {target: {value: 'people'}});
+    fireEvent.change(current.getByPlaceholderText('graph.form.nickname_placeholder'), {target: {value: 'People'}});
     await userEvent.click(schema);
     await clickCurrentOption(schema, 'schema_template.builtin.people_network');
     fireEvent.click(confirm);
@@ -842,8 +877,7 @@ test('retries graph creation after the built-in template was already persisted',
         expect(confirm).not.toHaveClass('ant-btn-loading');
     });
 
-    await userEvent.clear(graphInput);
-    await userEvent.type(graphInput, 'people_retry');
+    fireEvent.change(graphInput, {target: {value: 'people_retry'}});
     fireEvent.click(confirm);
 
     await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledTimes(2));
@@ -876,7 +910,9 @@ test.each(['hlm', 'covid19'])('reuses the Server historical %s template without 
     const current = within(dialog);
     const schema = current.getByRole('combobox', {name: 'graph.form.schema'});
     await waitFor(() => expect(schema).toBeEnabled());
-    await userEvent.type(current.getByPlaceholderText('graph.form.name_placeholder'), 'historical_graph');
+    fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'),
+        {target: {value: 'historical_graph'}}
+    );
     await userEvent.click(schema);
     await clickCurrentOption(schema, `schema_template.builtin.${name}`);
     await userEvent.click(current.getByRole('button', {name: 'OK'}));
@@ -909,8 +945,8 @@ test('does not reuse a concurrently created built-in template with different con
     const confirm = current.getByRole('button', {name: 'OK'});
 
     await waitFor(() => expect(schema).toBeEnabled());
-    await userEvent.type(current.getByPlaceholderText('graph.form.name_placeholder'), 'people');
-    await userEvent.type(current.getByPlaceholderText('graph.form.nickname_placeholder'), 'People');
+    fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'people'}});
+    fireEvent.change(current.getByPlaceholderText('graph.form.nickname_placeholder'), {target: {value: 'People'}});
     await userEvent.click(schema);
     await clickCurrentOption(schema, 'schema_template.builtin.people_network');
     fireEvent.click(confirm);
@@ -930,7 +966,9 @@ test.each(['hlm', 'covid19', 'people_network'])(
         const current = within(dialog);
         const schema = current.getByRole('combobox', {name: 'graph.form.schema'});
         await waitFor(() => expect(schema).toBeEnabled());
-        await userEvent.type(current.getByPlaceholderText('graph.form.name_placeholder'), 'custom_graph');
+        fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'),
+            {target: {value: 'custom_graph'}}
+        );
         await userEvent.click(schema);
         expect(screen.queryByText(`schema_template.builtin.${name}`)).not.toBeInTheDocument();
         await clickCurrentOption(schema, name);
@@ -991,9 +1029,7 @@ test('creates the graph before importing a selected example dataset', async () =
         const current = within(dialog);
         const schema = current.getByRole('combobox', {name: 'graph.form.schema'});
         const confirm = current.getByRole('button', {name: 'OK'});
-        await userEvent.type(
-            current.getByPlaceholderText('graph.form.name_placeholder'), 'demo_hlm'
-        );
+        fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'demo_hlm'}});
         await waitFor(() => expect(schema).toBeEnabled());
         await userEvent.click(schema);
         await clickCurrentOption(schema, 'schema_template.builtin.people_network');
@@ -1059,10 +1095,7 @@ test('lets users clear the optional example dataset choice', async () => {
     const dialog = await screen.findByRole('dialog');
     const current = within(dialog);
 
-    await userEvent.type(
-        current.getByPlaceholderText('graph.form.name_placeholder'),
-        'empty_graph'
-    );
+    fireEvent.change(current.getByPlaceholderText('graph.form.name_placeholder'), {target: {value: 'empty_graph'}});
     await userEvent.click(current.getByRole('radio', {
         name: 'graph.form.sample_hlm',
     }).closest('label'));

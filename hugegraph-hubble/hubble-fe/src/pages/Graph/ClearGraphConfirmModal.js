@@ -74,6 +74,7 @@ const ClearGraphConfirmModal = ({
             if (!isCurrentRequest()) {
                 return;
             }
+            if (response?.status === 429) return;
             if (response == null || response.status === 200) {
                 onSuccess(response);
                 return;

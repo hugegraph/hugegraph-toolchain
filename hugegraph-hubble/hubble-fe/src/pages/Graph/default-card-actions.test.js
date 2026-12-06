@@ -21,6 +21,7 @@ import {message, Modal} from 'antd';
 import Graph from './index';
 import * as api from '../../api';
 import {clearOlapTasks, recordOlapTask, useOlapTasks} from '../../modules/algorithm/olapTaskRegistry';
+import {USER_CHANGE_EVENT} from '../../utils/user';
 
 let mockAuthContext;
 let mockGraphspace;
@@ -51,6 +52,7 @@ jest.mock('../../api', () => ({
     manage: {
         getGraphSpace: jest.fn(),
         getGraphList: jest.fn(),
+        getGraph: jest.fn(),
         clearGraph: jest.fn(),
         delGraph: jest.fn(),
         getDefaultGraph: jest.fn(),
@@ -118,6 +120,7 @@ beforeEach(() => {
     mockEditorRefresh = undefined;
     mockCreationPartial = undefined;
     clearOlapTasks();
+    api.manage.getGraph.mockReset().mockResolvedValue({status: 200});
     installMatchMedia();
     sessionStorage.setItem('hubble_config_', JSON.stringify({
         pd_enabled: true,
@@ -131,7 +134,7 @@ beforeEach(() => {
         status: 200,
         data: {name: 'space', nickname: 'Space'},
     });
-    api.manage.getGraphList.mockResolvedValue({
+    api.manage.getGraphList.mockReset().mockResolvedValue({
         status: 200,
         data: {
             records: [{
@@ -165,14 +168,15 @@ test.each([200, 500])('clears only the deleted graph task history after status %
         await Promise.resolve();
     });
     expect(api.manage.delGraph).toHaveBeenCalledWith('space', 'graph-a', {
-        suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+        suppressBusinessErrorToast: true, shouldHandleResponseEffects: expect.any(Function),
+        preserveThrottleStatus: true,
     });
     await waitFor(() => expect(deleted.current).toHaveLength(status === 200 ? 0 : 1));
     expect(other.current).toEqual([{id: -2, algorithm: 'WCC'}]);
     confirm.mockRestore();
 });
 
-test('dismisses the pending graph delete message when the request rejects', async () => {
+test('refreshes a readable graph list after an unconfirmed delete and keeps the tasks', async () => {
     api.manage.getGraphList.mockResolvedValue({
         status: 200,
         data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
@@ -199,7 +203,9 @@ test('dismisses the pending graph delete message when the request rejects', asyn
         });
         expect(hide).toHaveBeenCalledTimes(1);
         expect(error).toHaveBeenCalledTimes(1);
-        expect(error).toHaveBeenCalledWith('graph.delete_confirm.failed');
+        expect(error).toHaveBeenCalledWith('graph.delete_confirm.unconfirmed');
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+        expect(api.manage.delGraph).toHaveBeenCalledTimes(1);
         expect(history.current).toEqual([{id: -1, algorithm: 'PageRank'}]);
     } finally {
         confirm.mockRestore();
@@ -209,10 +215,10 @@ test('dismisses the pending graph delete message when the request rejects', asyn
 });
 
 test.each([
-    [{status: 409, message: 'Graph has active tasks'}, 'Graph has active tasks'],
-    [{status: 503, message: 'internal failure'}, 'graph.delete_confirm.failed'],
-    [{status: 429, message: 'request throttled'}, null],
-])('shows at most one applicable page message for delete status %j', async (response, expected) => {
+    [{status: 409, message: 'Graph has active tasks'}, 'Graph has active tasks', 1],
+    [{status: 503, message: 'internal failure'}, 'graph.delete_confirm.unconfirmed', 2],
+    [{status: 429, message: 'request throttled'}, null, 1],
+])('shows at most one applicable page message for delete status %j', async (response, expected, reads) => {
     api.manage.delGraph.mockResolvedValue(response);
     const dismissLoading = jest.fn();
     const loading = jest.spyOn(message, 'loading').mockReturnValue(dismissLoading);
@@ -224,7 +230,7 @@ test.each([
         await act(async () => confirm.mock.calls[0][0].onOk());
         expect(dismissLoading).toHaveBeenCalledTimes(1);
         expect(error.mock.calls).toEqual(expected ? [[expected]] : []);
-        expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(reads);
     } finally {
         confirm.mockRestore();
         loading.mockRestore();
@@ -279,7 +285,8 @@ test('offers one conservative graph clear action and calls its canonical API', a
 
     await waitFor(() => expect(api.manage.clearGraph)
         .toHaveBeenCalledWith('space', 'graph-a', {
-            suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+            suppressBusinessErrorToast: true, preserveThrottleStatus: true,
+            shouldHandleResponseEffects: expect.any(Function),
         }));
 });
 
@@ -463,6 +470,121 @@ test.each(['space', 'identity', 'permissions'])('invalidates an unsubmitted dele
     }
 });
 
+test.each([
+    ['delGraph', 'common.action.delete'],
+    ['loadSampleGraph', 'graph.menu.load_hlm_sample'],
+    ['setDefaultGraph', 'graph.menu.set_default'],
+    ['clearGraph', 'graph.menu.clear_graph'],
+])('refreshes for a reader after an already sent %s succeeds', async (method, menuLabel) => {
+    const finished = Promise.withResolvers();
+    api.manage[method].mockReturnValue(finished.promise);
+    api.manage.getDefaultGraph.mockResolvedValue({status: 200, data: {default_graph: []}});
+    api.manage.getGraphList.mockResolvedValueOnce({
+        status: 200, data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
+    }).mockResolvedValueOnce({status: 200, data: {
+        records: method === 'delGraph' ? [] : [{name: 'graph-a', nickname: 'Reader graph', graphspace: 'space'}],
+        total: method === 'delGraph' ? 0 : 1,
+    }});
+    recordOlapTask({graphSpace: 'space', graph: 'graph-a', id: -1, algorithm: 'PageRank'});
+    const {result: history} = renderHook(() => useOlapTasks('space', 'graph-a'));
+    const destroy = jest.fn();
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy});
+    const success = jest.spyOn(message, 'success').mockImplementation(() => {});
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(jest.fn());
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText(menuLabel));
+        let pending;
+        if (method === 'clearGraph') {
+            fireEvent.click(await screen.findByTestId('clear-confirm-modal'));
+        }
+        else if (method !== 'setDefaultGraph') {
+            await act(async () => {pending = confirm.mock.calls[0][0].onOk();});
+        }
+        await waitFor(() => expect(api.manage[method]).toHaveBeenCalledTimes(1));
+        mockAuthContext = {context: {mode: 'PD', role: 'USER', scopes: {}}};
+        view.rerender(<Graph />);
+        if (method === 'clearGraph') expect(screen.queryByTestId('clear-confirm-modal')).not.toBeInTheDocument();
+        else if (method !== 'setDefaultGraph') expect(destroy).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            finished.resolve({status: 200, data: {vertices: 1, edges: 0}});
+            await pending;
+        });
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+        expect(screen.queryByText('Graph A')).not.toBeInTheDocument();
+        expect(history.current).toHaveLength(method === 'delGraph' ? 0 : 1);
+        expect(success).not.toHaveBeenCalled();
+    } finally {
+        confirm.mockRestore();
+        success.mockRestore();
+        loading.mockRestore();
+    }
+});
+
+test.each([200, 403])('refreshes on settled delete only if the post-denial list permits reading (%i)', async status => {
+    const finished = Promise.withResolvers();
+    const postDenial = Promise.withResolvers();
+    const original = {status: 200, data: {
+        records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1,
+    }};
+    api.manage.delGraph.mockReturnValue(finished.promise);
+    api.manage.getGraphList.mockResolvedValueOnce(original).mockReturnValueOnce(postDenial.promise)
+        .mockResolvedValueOnce({status: 200, data: {records: [], total: 0}});
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+    const success = jest.spyOn(message, 'success').mockImplementation(() => {});
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(jest.fn());
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
+        let pending;
+        await act(async () => {pending = confirm.mock.calls[0][0].onOk();});
+        mockAuthContext = {context: null, loading: false, error: {status: 403}};
+        view.rerender(<Graph />);
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+
+        await act(async () => {
+            finished.resolve({status: 200});
+            await pending;
+        });
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+        await act(async () => postDenial.resolve(status === 200 ? original : {status}));
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(status === 200 ? 3 : 2);
+        expect(screen.queryByText('Graph A')).not.toBeInTheDocument();
+        expect(success).not.toHaveBeenCalled();
+    } finally {
+        confirm.mockRestore();
+        success.mockRestore();
+        loading.mockRestore();
+    }
+});
+
+test('blocks a second confirmed delete until the first request settles', async () => {
+    const deletion = Promise.withResolvers();
+    api.manage.delGraph.mockReturnValue(deletion.promise);
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(jest.fn());
+    const error = jest.spyOn(message, 'error').mockImplementation(() => {});
+    try {
+        render(<Graph />);
+        const button = within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete');
+        fireEvent.click(button);
+        fireEvent.click(button);
+        const pending = confirm.mock.calls[0][0].onOk();
+        await act(async () => confirm.mock.calls[1][0].onOk());
+        expect(api.manage.delGraph).toHaveBeenCalledTimes(1);
+        expect(error).toHaveBeenCalledWith('graph.delete_confirm.in_progress');
+        await act(async () => {
+            deletion.resolve({status: 200});
+            await pending;
+        });
+    } finally {
+        confirm.mockRestore();
+        loading.mockRestore();
+        error.mockRestore();
+    }
+});
+
 test.each([200, 409])('does not notify or reload the new space for a previous delete result %i', async status => {
     const deletion = Promise.withResolvers();
     api.manage.delGraph.mockReturnValue(deletion.promise);
@@ -472,16 +594,21 @@ test.each([200, 409])('does not notify or reload the new space for a previous de
     const success = jest.spyOn(message, 'success').mockImplementation(() => {});
     const error = jest.spyOn(message, 'error').mockImplementation(() => {});
     const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy});
+    recordOlapTask({graphSpace: 'space', graph: 'default-graph', id: -1, algorithm: 'PageRank'});
+    recordOlapTask({graphSpace: 'other', graph: 'default-graph', id: -2, algorithm: 'PageRank'});
+    const {result: previousHistory} = renderHook(() => useOlapTasks('space', 'default-graph'));
+    const {result: currentHistory} = renderHook(() => useOlapTasks('other', 'default-graph'));
     try {
         const view = render(<Graph />);
         fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
         const pending = confirm.mock.calls[0][0].onOk();
-        const signal = api.manage.delGraph.mock.calls[0][2].signal;
-        expect(signal.aborted).toBe(false);
+        const config = api.manage.delGraph.mock.calls[0][2];
+        expect(config.signal).toBeUndefined();
+        expect(config.shouldHandleResponseEffects()).toBe(true);
         mockGraphspace = 'other';
         view.rerender(<Graph />);
         await waitFor(() => expect(api.manage.getGraphList).toHaveBeenCalledTimes(2));
-        expect(signal.aborted).toBe(true);
+        expect(config.shouldHandleResponseEffects()).toBe(false);
         expect(dismissLoading).toHaveBeenCalledTimes(1);
         await act(async () => {
             deletion.resolve({status});
@@ -492,11 +619,82 @@ test.each([200, 409])('does not notify or reload the new space for a previous de
         expect(success).not.toHaveBeenCalled();
         expect(error).not.toHaveBeenCalled();
         expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+        expect(previousHistory.current).toHaveLength(status === 200 ? 0 : 1);
+        expect(currentHistory.current).toEqual([{id: -2, algorithm: 'PageRank'}]);
     } finally {
         confirm.mockRestore();
         loading.mockRestore();
         success.mockRestore();
         error.mockRestore();
+    }
+});
+
+test.each([500, 'network'])('reconciles an uncertain delete when reopening its space (%s)', async failure => {
+    const deletion = Promise.withResolvers();
+    api.manage.delGraph.mockReturnValue(deletion.promise);
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(jest.fn());
+    recordOlapTask({graphSpace: 'space', graph: 'default-graph', id: -1, algorithm: 'PageRank'});
+    recordOlapTask({graphSpace: 'other', graph: 'default-graph', id: -2, algorithm: 'WCC'});
+    const {result: oldHistory} = renderHook(() => useOlapTasks('space', 'default-graph'));
+    const {result: otherHistory} = renderHook(() => useOlapTasks('other', 'default-graph'));
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
+        const pending = confirm.mock.calls[0][0].onOk();
+        mockGraphspace = 'other';
+        view.rerender(<Graph />);
+        await act(async () => {
+            if (failure === 'network') deletion.reject(new Error('connection lost'));
+            else deletion.resolve({status: failure});
+            await pending;
+        });
+        expect(api.manage.getGraph).not.toHaveBeenCalled();
+        expect(oldHistory.current).toHaveLength(1);
+
+        api.manage.getGraph.mockResolvedValueOnce({status: 403}).mockResolvedValueOnce({status: 404});
+        mockGraphspace = 'space';
+        await act(async () => view.rerender(<Graph />));
+        expect(api.manage.getGraph).toHaveBeenLastCalledWith('space', 'default-graph', expect.any(Object));
+        expect(oldHistory.current).toHaveLength(1);
+
+        mockGraphspace = 'other';
+        view.rerender(<Graph />);
+        mockGraphspace = 'space';
+        await act(async () => view.rerender(<Graph />));
+        expect(api.manage.getGraph).toHaveBeenCalledTimes(2);
+        expect(oldHistory.current).toHaveLength(0);
+        expect(otherHistory.current).toEqual([{id: -2, algorithm: 'WCC'}]);
+    } finally {
+        confirm.mockRestore();
+        loading.mockRestore();
+    }
+});
+
+test('invalidates the sent delete response guard before the identity change renders', async () => {
+    const deletion = Promise.withResolvers();
+    api.manage.delGraph.mockReturnValue(deletion.promise);
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(jest.fn());
+    const success = jest.spyOn(message, 'success').mockImplementation(() => {});
+    try {
+        render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
+        const pending = confirm.mock.calls[0][0].onOk();
+        const config = api.manage.delGraph.mock.calls[0][2];
+        expect(config.shouldHandleResponseEffects()).toBe(true);
+        window.dispatchEvent(new Event(USER_CHANGE_EVENT));
+        expect(config.shouldHandleResponseEffects()).toBe(false);
+        await act(async () => {
+            deletion.resolve({status: 200});
+            await pending;
+        });
+        expect(success).not.toHaveBeenCalled();
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
+    } finally {
+        confirm.mockRestore();
+        loading.mockRestore();
+        success.mockRestore();
     }
 });
 
@@ -552,7 +750,8 @@ test.each([
     });
     api.manage.getDefaultGraph.mockResolvedValue(lookup);
     api.manage.setDefaultGraph.mockResolvedValue({status: 503, message: 'private write error'});
-    const config = {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)};
+    const config = {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal), preserveThrottleStatus: true,
+        shouldHandleResponseEffects: expect.any(Function)};
     const dismissLoading = jest.fn();
     const loading = jest.spyOn(message, 'loading').mockReturnValue(dismissLoading);
     const error = jest.spyOn(message, 'error').mockImplementation(() => {});
@@ -574,7 +773,10 @@ test.each([
         }
         if (lookup.status === 200) {
             expect(api.manage.setDefaultGraph).toHaveBeenCalledTimes(1);
-            expect(api.manage.setDefaultGraph).toHaveBeenCalledWith('space', 'graph-a', config);
+            expect(api.manage.setDefaultGraph).toHaveBeenCalledWith('space', 'graph-a', {
+                suppressBusinessErrorToast: true, shouldHandleResponseEffects: expect.any(Function),
+                preserveThrottleStatus: true,
+            });
             expect(dismissLoading).toHaveBeenCalledTimes(1);
         }
         else {
@@ -586,6 +788,35 @@ test.each([
         confirm.mockRestore();
         error.mockRestore();
         loading.mockRestore();
+    }
+});
+
+test.each([
+    ['loadSampleGraph', 'graph.menu.load_hlm_sample'],
+    ['setDefaultGraph', 'graph.menu.set_default'],
+    ['getDefaultGraph', 'graph.menu.set_default'],
+])('lets the global throttle warning own the %s response', async (method, menuLabel) => {
+    api.manage.getDefaultGraph.mockResolvedValue({status: 200, data: {default_graph: []}});
+    api.manage[method].mockResolvedValue({status: 429});
+    api.manage.getGraphList.mockResolvedValue({
+        status: 200, data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
+    });
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(jest.fn());
+    const error = jest.spyOn(message, 'error').mockImplementation(() => {});
+    try {
+        render(<Graph />);
+        const menu = await screen.findByTestId('graph-card-menu');
+        await act(async () => fireEvent.click(within(menu).getByText(menuLabel)));
+        if (method === 'loadSampleGraph') await act(async () => confirm.mock.calls[0][0].onOk());
+        expect(api.manage[method]).toHaveBeenCalledTimes(1);
+        if (method === 'getDefaultGraph') expect(api.manage.setDefaultGraph).not.toHaveBeenCalled();
+        expect(error).not.toHaveBeenCalled();
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(1);
+    } finally {
+        confirm.mockRestore();
+        loading.mockRestore();
+        error.mockRestore();
     }
 });
 
@@ -612,20 +843,36 @@ test('a late default-graph lookup cannot open a confirmation or write in the new
     }
 });
 
-test('does not start an automatic default-graph write during a permission recheck', async () => {
+test.each(['manager', 'reader', 'another identity', 'another space'])(
+    'asks the original manager to retry a default lookup completed during revalidation (%s)', async outcome => {
     const lookup = Promise.withResolvers();
     api.manage.getDefaultGraph.mockReturnValue(lookup.promise);
     api.manage.getGraphList.mockResolvedValue({
         status: 200, data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
     });
-    const view = render(<Graph />);
-    fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('graph.menu.set_default'));
-    const signal = api.manage.getDefaultGraph.mock.calls[0][1].signal;
-    mockAuthContext = {context: null, loading: true};
-    view.rerender(<Graph />);
-    expect(signal.aborted).toBe(false);
-    await act(async () => lookup.resolve({status: 200, data: {default_graph: []}}));
-    expect(api.manage.setDefaultGraph).not.toHaveBeenCalled();
+    const manager = {...mockAuthContext, identityEpoch: 1};
+    mockAuthContext = manager;
+    const notice = jest.spyOn(message, 'error').mockImplementation(() => {});
+    try {
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('graph.menu.set_default'));
+        const signal = api.manage.getDefaultGraph.mock.calls[0][1].signal;
+        mockAuthContext = {context: null, loading: true, identityEpoch: 1};
+        view.rerender(<Graph />);
+        expect(signal.aborted).toBe(false);
+        await act(async () => lookup.resolve({status: 200, data: {default_graph: []}}));
+        expect(notice).not.toHaveBeenCalled();
+
+        if (outcome === 'another space') mockGraphspace = 'other';
+        mockAuthContext = outcome === 'reader'
+            ? {context: {mode: 'PD', role: 'USER', scopes: {}}, identityEpoch: 1}
+            : {...manager, identityEpoch: outcome === 'another identity' ? 2 : 1};
+        view.rerender(<Graph />);
+        expect(notice.mock.calls).toEqual(outcome === 'manager' ? [['graph.set_default.retry_after_recheck']] : []);
+        expect(api.manage.setDefaultGraph).not.toHaveBeenCalled();
+    } finally {
+        notice.mockRestore();
+    }
 });
 
 test('dismisses a sample confirmation when write permission is lost', async () => {
@@ -671,7 +918,7 @@ test.each([false, true])('preserves a writable sample through management downgra
         expect(update).toHaveBeenLastCalledWith({okButtonProps: {disabled: false}});
         if (!sent) pending = yes();
         expect(api.manage.loadSampleGraph).toHaveBeenCalledTimes(1);
-        expect(api.manage.loadSampleGraph.mock.calls[0][3].signal.aborted).toBe(false);
+        expect(api.manage.loadSampleGraph.mock.calls[0][3].shouldHandleResponseEffects()).toBe(true);
         await act(async () => {
             finished.resolve({status: 200, data: {vertices: 1, edges: 0}});
             await pending;
@@ -1051,7 +1298,8 @@ test('retries a failed graph list without losing the current graphspace', async 
     expect(api.manage.getGraphList).toHaveBeenLastCalledWith(
         'space',
         expect.objectContaining({page_no: 1}),
-        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)}
+        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+            shouldHandleResponseEffects: expect.any(Function)}
     );
 });
 

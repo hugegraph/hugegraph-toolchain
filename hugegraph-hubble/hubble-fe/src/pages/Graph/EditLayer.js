@@ -25,8 +25,28 @@ import {BUILTIN_SCHEMA_TEMPLATES} from '../Schema/builtinSchemaTemplates';
 import {toGraphSchemaGroovy} from '../Schema/schemaGroovy';
 import {getResourceAlias} from '../../utils/displayName';
 import {isPdEnabled} from '../../utils/config';
+import {getDeferredOlapTaskCleanup} from '../../modules/algorithm/olapTaskRegistry';
 
 const PAGE_ERROR_CONFIG = {suppressBusinessErrorToast: true};
+
+const canReuseGraphName = async (graphspace, graph, stillAllowed) => {
+    const cleanup = getDeferredOlapTaskCleanup(graphspace, graph);
+    if (!cleanup) return true;
+    if (cleanup.inFlight) return false;
+
+    // Resolve the old generation before sending a same-name creation, not after its reply.
+    try {
+        const response = await api.manage.getGraph(graphspace, graph, {
+            ...PAGE_ERROR_CONFIG, shouldHandleResponseEffects: stillAllowed,
+        });
+        if (response?.status !== 404 || !stillAllowed()) return false;
+        cleanup.confirm();
+        return !getDeferredOlapTaskCleanup(graphspace, graph);
+    }
+    catch {
+        return false;
+    }
+};
 const GRAPH_ALIAS_LIMIT = 48;
 const DUPLICATE_SCHEMA_TEMPLATE
     = 'Cannot create schema template since it has been created';
@@ -278,6 +298,9 @@ const EditLayer = ({
             if (!pdMode) {
                 delete graphRequest.schema;
             }
+            const reusable = await canReuseGraphName(graphspace, values.graph, canContinue);
+            if (!canContinue()) return null;
+            if (!reusable) throw new Error(t('graph.form.wait_for_previous_deletion'));
             const result = await api.manage.addGraph(graphspace, graphRequest);
             if (result.status === 200 && sample) {
                 try {
@@ -667,6 +690,10 @@ const CloneLayer = ({
         if (requestGeneration !== generation.current || !isSubmissionAllowed()) return;
         setLoading(true);
         try {
+            const isCurrent = () => requestGeneration === generation.current && isSubmissionAllowed();
+            const reusable = await canReuseGraphName(graphspace, values.name, isCurrent);
+            if (!isCurrent()) return;
+            if (!reusable) throw new Error(t('graph.form.wait_for_previous_deletion'));
             const res = await api.manage.cloneGraph(graphspace, graph, {
                 graphspace, name: values.name, nickname: values.nickname, load_data: 0,
             }, {suppressBusinessErrorToast: true});

@@ -35,6 +35,7 @@ const REQUIRED_CHECKS = Object.freeze([
     'graph alias save survives permission revalidation and refreshes after closure',
     'graph list discards stale records and schema after authorization denial',
     'graph clone refreshes for readers and deletion has a single failure notice',
+    'confirmed graph writes settle after scope changes and default lookup requires retry',
     'partial import failure shows acknowledged writes and recovery guidance',
     'unloaded Vermeer statistics gives a scoped graph compute entry',
     'core query actions are usable at desktop and compact widths',

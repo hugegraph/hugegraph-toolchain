@@ -197,14 +197,17 @@
     "set_default_confirm": "Confirm changing the default graph?",
     "set_default": {
       "setting": "Setting default graph...",
-      "success": "Default graph updated"
+      "success": "Default graph updated",
+      "retry_after_recheck": "Permissions confirmed. Select Set Default again."
     },
     "delete_confirm": {
       "title": "Delete this graph?",
       "irreversible": "This operation cannot be undone.",
       "deleting": "Deleting graph...",
+      "in_progress": "A deletion for this graph is already in progress.",
       "success": "Graph deleted",
-      "failed": "Failed to delete graph"
+      "failed": "Failed to delete graph",
+      "unconfirmed": "Deletion was not confirmed. Check the graph list before trying again."
     },
     "clear_confirm": {
       "title": "Confirm graph clear",
@@ -261,6 +264,7 @@
     },
     "form": {
       "title_create": "New Graph",
+      "wait_for_previous_deletion": "The previous graph deletion is unconfirmed. Check its status before reusing the name.",
       "title_edit": "Edit Graph",
       "name": "Graph Name",
       "name_placeholder": "For example: movie_graph",

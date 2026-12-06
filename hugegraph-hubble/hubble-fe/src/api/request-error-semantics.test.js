@@ -255,6 +255,30 @@ describe.each(['./request'])('%s error semantics', modulePath => {
         }
     });
 
+    it.each([401, 403, 429])('settles an out-of-scope HTTP or business %i without global effects', async status => {
+        const {resolve, reject, clearLogin, modalWarning, messageError} = loadResponseHandlers(modulePath);
+        const revalidate = jest.fn();
+        window.addEventListener('hubble:auth-revalidate', revalidate);
+        const config = {url: '/graphspaces/DEFAULT/graphs/source', shouldHandleResponseEffects: () => false};
+        const data = {status, message: 'Old write'};
+        try {
+            const response = {config, status: 200, data};
+            if (status === 401) await expect(resolve(response)).rejects.toBe(response);
+            else expect(resolve(response)).toBe(response);
+
+            const error = {config, response: {status, data}};
+            if (status === 429) expect(reject(error)).toBe(error.response);
+            else await expect(reject(error)).rejects.toBe(error);
+
+            expect(clearLogin).not.toHaveBeenCalled();
+            expect(revalidate).not.toHaveBeenCalled();
+            expect(modalWarning).not.toHaveBeenCalled();
+            expect(messageError).not.toHaveBeenCalled();
+        } finally {
+            window.removeEventListener('hubble:auth-revalidate', revalidate);
+        }
+    });
+
     it('rejects HTTP 401 and redirects to login', async () => {
         const {reject, clearLogin, instance} = loadResponseHandlers(modulePath);
         const error = {
@@ -530,6 +554,19 @@ describe.each(['./request'])('%s error semantics', modulePath => {
         await expect(request.delete(url, undefined, options)).resolves.toEqual(businessFailure);
         await expect(request.delete(url, undefined, options)).rejects.toBe(offline);
         expect(messageError).not.toHaveBeenCalled();
+    });
+
+    it.each(['http', 'business'])('keeps opted-in graph %s throttles recognizable and warns once', async mode => {
+        const {instance, resolve, reject, request, modalWarning} = loadResponseHandlers(modulePath);
+        const options = {suppressBusinessErrorToast: true, preserveThrottleStatus: true};
+        instance.post.mockImplementation((url, _data, config) => {
+            const merged = {...config, url};
+            return mode === 'http'
+                ? reject({config: merged, response: {status: 429, data: ''}})
+                : resolve({config: merged, status: 200, data: {status: 429}});
+        });
+        await expect(request.post('/graphs/g/default', undefined, options)).resolves.toMatchObject({status: 429});
+        expect(modalWarning).toHaveBeenCalledTimes(1);
     });
 
     it.each(['business', 'http'])('keeps silent configuration %s throttling feedback inline', mode => {
