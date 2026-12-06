@@ -741,6 +741,73 @@ test('ignores an older refresh failure after the same graph list has recovered',
     expect(screen.getByText('Saved alias')).toBeInTheDocument();
 });
 
+test.each([{status: 403}, {response: {status: 200, data: {status: 401}}}])(
+    'invalidates stale graph records and uses the current list authorization after %j', async error => {
+        const allowed = {...mockAuthContext, identityEpoch: 1};
+        mockAuthContext = allowed;
+        const view = render(<Graph />);
+        fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.edit'));
+        const obsolete = Promise.withResolvers();
+        api.manage.getGraphList.mockReturnValueOnce(obsolete.promise);
+        await act(async () => {mockEditorRefresh();});
+        const oldSignal = api.manage.getGraphList.mock.calls.at(-1)[2].signal;
+
+        mockAuthContext = {context: null, loading: true, identityEpoch: 1};
+        view.rerender(<Graph />);
+        expect(screen.getByText('Default graph')).toBeInTheDocument();
+
+        const deniedList = Promise.withResolvers();
+        api.manage.getGraphList.mockReturnValueOnce(deniedList.promise);
+        mockAuthContext = {...mockAuthContext, error, loading: false};
+        view.rerender(<Graph />);
+        expect(screen.queryByText('Default graph')).not.toBeInTheDocument();
+        expect(oldSignal.aborted).toBe(true);
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(3);
+        expect(api.manage.getGraphList.mock.calls[2][2]).toMatchObject({suppressAuthRevalidation: true});
+        await act(async () => {
+            obsolete.resolve({
+                status: 200, data: {records: [{name: 'obsolete', nickname: 'Late graph'}], total: 1},
+            });
+        });
+        expect(screen.queryByText('Late graph')).not.toBeInTheDocument();
+        await act(async () => deniedList.resolve({status: 403}));
+        expect(screen.getByText('graph.unavailable')).toBeInTheDocument();
+
+        api.manage.getGraphList.mockResolvedValueOnce({
+            status: 200, data: {records: [{name: 'reader', nickname: 'Authorized reader graph'}], total: 1},
+        });
+        await act(async () => fireEvent.click(screen.getByRole('button', {name: 'common.action.retry'})));
+        expect(screen.getByText('Authorized reader graph')).toBeInTheDocument();
+        expect(within(screen.getByTestId('graph-card-menu')).getByText('common.action.edit')
+            .closest('[role="menuitem"]')).toHaveAttribute('aria-disabled', 'true');
+
+        mockAuthContext = {context: null, loading: true, identityEpoch: 1};
+        view.rerender(<Graph />);
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(4);
+        expect(screen.getByText('Authorized reader graph')).toBeInTheDocument();
+
+        const anotherDeniedList = Promise.withResolvers();
+        api.manage.getGraphList.mockReturnValueOnce(anotherDeniedList.promise);
+        mockAuthContext = {...mockAuthContext, error: {...error}, loading: false};
+        view.rerender(<Graph />);
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(5);
+        expect(screen.queryByText('Authorized reader graph')).not.toBeInTheDocument();
+
+        const recovered = Promise.withResolvers();
+        api.manage.getGraphList.mockReturnValueOnce(recovered.promise);
+        mockAuthContext = allowed;
+        view.rerender(<Graph />);
+        expect(api.manage.getGraphList).toHaveBeenCalledTimes(6);
+        expect(screen.queryByText('Default graph')).not.toBeInTheDocument();
+        expect(api.manage.getGraphList.mock.calls[4][2].signal.aborted).toBe(true);
+        await act(async () => recovered.resolve({
+            status: 200, data: {records: [{name: 'recovered', nickname: 'Fresh graph'}], total: 1},
+        }));
+        expect(screen.getByText('Fresh graph')).toBeInTheDocument();
+        expect(screen.queryByText('graph.unavailable')).not.toBeInTheDocument();
+    }
+);
+
 test.each([
     {status: 403},
     {data: {status: 401}},
@@ -801,7 +868,7 @@ test.each(['denial', 'identity'])('discards an old queued list refresh after %s'
         mockAuthContext = {...allowed, identityEpoch: 2};
     }
     await act(async () => view.rerender(<Graph />));
-    expect(api.manage.getGraphList).toHaveBeenCalledTimes(reason === 'identity' ? 2 : 1);
+    expect(api.manage.getGraphList).toHaveBeenCalledTimes(reason === 'denial' ? 3 : 2);
 });
 
 test('keeps clone disabled when graph creation exists but schema cloning is unsupported', async () => {

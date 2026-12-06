@@ -21,7 +21,8 @@ const os = require('node:os');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
 const {REQUIRED_CHECKS, validateReport, main} = require('./run_ui_deployment_regressions');
-const {sessionFixture, queryFixture, graphViewFixture, graphsBySpace} = require('./run_ui_deployment_regressions_impl');
+const {sessionFixture, queryFixture, graphViewFixture, graphsBySpace,
+    isGraphManagementList} = require('./run_ui_deployment_regressions_impl');
 
 function passing() {
     return {status: 'passed', checks: REQUIRED_CHECKS.map(name => ({name, status: 'passed'})),
@@ -200,4 +201,21 @@ test('graph card fixtures accept only existing graphs in their own GraphSpace', 
         assert.equal(graphViewFixture('GET', `${path}/schema/graphview`).status, 404);
         assert.equal(queryFixture('GET', `${path}/gremlin-query`).status, 404);
     }
+});
+
+test('graph management waits do not count brief selector or unrelated requests', () => {
+    const root = 'http://localhost:3000/api/v1.3/graphspaces/';
+    const matches = (path, method = 'GET') => isGraphManagementList({
+        url: () => root + path,
+        method: () => method,
+    }, 'soc_graph');
+
+    assert.equal(matches('soc_graph/graphs?page_no=1&page_size=11'), true);
+    assert.equal(matches('soc_graph/graphs?page_no=2&brief=false&query=hugegraph'), true);
+    assert.equal(matches('soc_graph/graphs?brief=true&page_no=1&page_size=100'), false);
+    assert.equal(matches('soc_graph/graphs?brief=false&brief=true&page_no=1'), false);
+    assert.equal(matches('soc_graph/graphs'), false);
+    assert.equal(matches('DEFAULT/graphs?page_no=1'), false);
+    assert.equal(matches('soc_graph/graphs/hugegraph?page_no=1'), false);
+    assert.equal(matches('soc_graph/graphs?page_no=1', 'POST'), false);
 });

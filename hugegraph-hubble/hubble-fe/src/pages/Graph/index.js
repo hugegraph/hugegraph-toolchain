@@ -162,6 +162,7 @@ const GraphNicknameColumn = ({canEdit, checking, onSave, row, t}) => {
 const Graph = () => {
     const {t} = useTranslation();
     const [list, setList] = useState(null);
+    const [lastAuthDenial, setLastAuthDenial] = useState(null);
     const [dateData, setDateData] = useState('');
     const [graphname, setGraphname] = useState('');
     const [searchText, setSearchText] = useState('');
@@ -183,14 +184,19 @@ const Graph = () => {
     const graphDefaultMutationEnabled = isGraphDefaultMutationEnabled(pdMode);
     const {canManage, canWrite} = useGraphspaceAccess(graphspace);
     const {context: authContext, error: authError, loading: authLoading, identityEpoch} = useAuthContext();
-    const listScope = useMemo(() => ({graphspace, identityEpoch}), [graphspace, identityEpoch]);
+    const graphAccessRejected = !authContext && !authLoading && isAuthRejected(authError);
+    // Invalidate old reads on each denial. The graph list endpoint makes its own access decision.
+    const authDenial = graphAccessRejected ? authError
+        : (!authContext && lastAuthDenial && lastAuthDenial.identityEpoch === identityEpoch
+            ? lastAuthDenial.error : null);
+    const listScope = useMemo(() => ({graphspace, identityEpoch, authDenial}), [graphspace, identityEpoch, authDenial]);
     const visibleList = list?.scope === listScope ? list : null;
     const data = visibleList?.records ?? [];
     const totalGraphs = visibleList?.total ?? 0;
     const loading = visibleList?.loading ?? true;
     const listUnavailable = visibleList?.unavailable ?? false;
     const visibleView = viewSelection?.scope === listScope ? viewSelection : null;
-    const graphAccessPending = !authContext && (authLoading || !isAuthRejected(authError));
+    const graphAccessPending = !authContext && !graphAccessRejected;
     const operationRef = useGraphOperation(listScope, canManage, graphAccessPending);
     const sampleOperationRef = useGraphOperation(listScope, canWrite, graphAccessPending);
     const visibleClear = (graphAccessPending || canManage) && clearSelection?.scope === listScope
@@ -231,6 +237,16 @@ const Graph = () => {
     const handleRefresh = useCallback(() => {
         setListRevision(value => value + 1);
     }, []);
+
+    useLayoutEffect(() => {
+        if (graphAccessRejected) {
+            setLastAuthDenial({identityEpoch, error: authError});
+            setViewSelection(null);
+        }
+        else if (canRefreshGraphs) {
+            setLastAuthDenial(null);
+        }
+    }, [authError, canRefreshGraphs, graphAccessRejected, identityEpoch]);
 
     useLayoutEffect(() => {
         currentGraphAccess.current = {
@@ -769,12 +785,15 @@ const Graph = () => {
         const fail = failure => settle(isAuthRejected(failure)
             ? {unavailable: true, records: [], total: 0} : {unavailable: true});
 
+        const requestConfig = {signal, suppressBusinessErrorToast: true};
+        // This read already follows a denial. A second forbidden response must not restart that cycle.
+        if (listScope.authDenial) requestConfig.suppressAuthRevalidation = true;
         api.manage.getGraphList(graphspace, {
             create_time: dateData,
             query: graphname,
             page_no: page,
             page_size: pageSize,
-        }, {signal, suppressBusinessErrorToast: true}).then(res => {
+        }, requestConfig).then(res => {
             if (signal.aborted) return;
             if (res.status === 200) {
                 const records = res.data.records.filter(item => !item.graphspace || item.graphspace === graphspace)
@@ -932,12 +951,14 @@ const Graph = () => {
                     submitDisabled={!canManage}
                     isSubmissionAllowed={isSubmissionAllowed}
                 />
-                <ViewLayer
-                    visible={Boolean(visibleView)}
-                    onCancel={handleHideViewLayer}
-                    graph={visibleView?.graph}
-                    graphspace={graphspace}
-                />
+                {(!authDenial || visibleView) && (
+                    <ViewLayer
+                        visible={Boolean(visibleView)}
+                        onCancel={handleHideViewLayer}
+                        graph={visibleView?.graph}
+                        graphspace={graphspace}
+                    />
+                )}
                 <CloneLayer open={activeEditor?.kind === 'clone'} onCancel={handleCloseGraphEditor}
                     refresh={refreshEditedGraphs} graphspace={graphEditor?.graphspace} graph={graphEditor?.graph}
                     nickname={graphEditor?.nickname} submitDisabled={!canManage}

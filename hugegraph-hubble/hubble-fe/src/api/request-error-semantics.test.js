@@ -238,6 +238,23 @@ describe.each(['./request'])('%s error semantics', modulePath => {
         window.removeEventListener('hubble:auth-revalidate', revalidate);
     });
 
+    it('can avoid revalidation for a follow-up read while keeping the forbidden result', async () => {
+        const {resolve, reject} = loadResponseHandlers(modulePath);
+        const revalidate = jest.fn();
+        window.addEventListener('hubble:auth-revalidate', revalidate);
+        const config = {url: '/graphspaces/space/graphs', suppressAuthRevalidation: true};
+        const data = {status: 403, message: 'Forbidden'};
+        try {
+            const error = {config, response: {status: 403, data}};
+            await expect(reject(error)).rejects.toBe(error);
+            const response = {config, status: 200, data};
+            expect(resolve(response)).toBe(response);
+            expect(revalidate).not.toHaveBeenCalled();
+        } finally {
+            window.removeEventListener('hubble:auth-revalidate', revalidate);
+        }
+    });
+
     it('rejects HTTP 401 and redirects to login', async () => {
         const {reject, clearLogin, instance} = loadResponseHandlers(modulePath);
         const error = {
