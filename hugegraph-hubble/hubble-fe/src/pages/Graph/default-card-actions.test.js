@@ -542,6 +542,53 @@ test.each([
     }
 });
 
+test.each([
+    ['a failed lookup', {status: 503, message: 'private lookup error'}, false],
+    ['an array with another default', {status: 200, data: {default_graph: ['graph-a', 'other']}}, true],
+    ['an array with only this default', {status: 200, data: {default_graph: ['graph-a']}}, false],
+])('shows one safe error for default-graph change after %s', async (_name, lookup, needsConfirmation) => {
+    api.manage.getGraphList.mockResolvedValue({
+        status: 200, data: {records: [{name: 'graph-a', nickname: 'Graph A', graphspace: 'space'}], total: 1},
+    });
+    api.manage.getDefaultGraph.mockResolvedValue(lookup);
+    api.manage.setDefaultGraph.mockResolvedValue({status: 503, message: 'private write error'});
+    const config = {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal)};
+    const dismissLoading = jest.fn();
+    const loading = jest.spyOn(message, 'loading').mockReturnValue(dismissLoading);
+    const error = jest.spyOn(message, 'error').mockImplementation(() => {});
+    const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+
+    try {
+        render(<Graph />);
+        const menu = await screen.findByTestId('graph-card-menu');
+        await act(async () => fireEvent.click(within(menu).getByText('graph.menu.set_default')));
+        expect(api.manage.getDefaultGraph).toHaveBeenCalledWith('space', config);
+        if (needsConfirmation) {
+            expect(confirm).toHaveBeenCalledTimes(1);
+            expect(api.manage.setDefaultGraph).not.toHaveBeenCalled();
+            expect(error).not.toHaveBeenCalled();
+            await act(async () => confirm.mock.calls[0][0].onOk());
+        }
+        else {
+            expect(confirm).not.toHaveBeenCalled();
+        }
+        if (lookup.status === 200) {
+            expect(api.manage.setDefaultGraph).toHaveBeenCalledTimes(1);
+            expect(api.manage.setDefaultGraph).toHaveBeenCalledWith('space', 'graph-a', config);
+            expect(dismissLoading).toHaveBeenCalledTimes(1);
+        }
+        else {
+            expect(api.manage.setDefaultGraph).not.toHaveBeenCalled();
+            expect(loading).not.toHaveBeenCalled();
+        }
+        expect(error.mock.calls).toEqual([['common.msg.operation_failed']]);
+    } finally {
+        confirm.mockRestore();
+        error.mockRestore();
+        loading.mockRestore();
+    }
+});
+
 test('a late default-graph lookup cannot open a confirmation or write in the new space', async () => {
     const lookup = Promise.withResolvers();
     api.manage.getDefaultGraph.mockReturnValue(lookup.promise);
