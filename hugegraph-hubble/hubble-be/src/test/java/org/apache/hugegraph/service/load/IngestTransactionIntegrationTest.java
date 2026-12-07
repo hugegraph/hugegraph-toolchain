@@ -3004,7 +3004,11 @@ public class IngestTransactionIntegrationTest {
         public static void main(String[] args) throws Exception {
             boolean producer = "admit".equals(args[0]);
             Path storage = Path.of(args[1]).toRealPath();
-            String url = "jdbc:h2:file:" + storage.resolve("fixture") + ";WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE";
+            String configuredUrl = Files.readAllLines(Path.of("src/main/resources/application.properties")).stream()
+                                        .filter(line -> line.startsWith("spring.datasource.url="))
+                                        .findFirst().orElseThrow();
+            String url = "jdbc:h2:file:" + storage.resolve("fixture") +
+                         configuredUrl.substring(configuredUrl.indexOf(';')) + ";WRITE_DELAY=60000";
             if ("probe".equals(args[0])) {
                 SQLException locked = (SQLException) Assert.assertThrows(SQLException.class, () -> {
                     try (Connection ignored = DriverManager.getConnection(url + ";IFEXISTS=TRUE", "sa", "")) {
@@ -3028,6 +3032,7 @@ public class IngestTransactionIntegrationTest {
                     .run("--spring.datasource.url=" + url, "--spring.sql.init.mode=" +
                          (producer ? "always" : "never"), "--spring.main.banner-mode=off",
                          "--spring.sql.init.schema-locations=classpath:database/ingest-transaction-schema.sql",
+                         "--spring.datasource.hikari.connection-init-sql=SET WRITE_DELAY 60000",
                          "--spring.datasource.hikari.minimum-idle=0",
                          "--spring.datasource.hikari.maximum-pool-size=2")) {
                 HugeConfig config = context.getBean(HugeConfig.class);
@@ -3066,7 +3071,7 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertThrows(ExternalException.class, () -> tasks.stop(id));
                 Assert.assertThrows(ExternalException.class, () -> tasks.pause(id));
                 Assert.assertEquals(LoadStatus.RUNNING, tasks.get(id).getStatus());
-                for (String name : List.of("retry", "resume", "revoked")) {
+                for (String name : List.of("retry", "resume", "revoked", "old_proof")) {
                     jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT crash_reject_" + name);
                 }
                 LoadTask retry = storedTask(jdbc, tasks, "retry.csv");
@@ -3105,6 +3110,11 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertEquals(Boolean.FALSE, revoked.getDispatchCleanupUnconfirmed());
                 tasks.remove(revoked.getId());
                 Assert.assertNull(tasks.get(revoked.getId()));
+                LoadTask oldProof = storedTask(jdbc, tasks, "old_proof.csv");
+                Assert.assertEquals(LoadStatus.FAILED, oldProof.getStatus());
+                Assert.assertEquals(Boolean.FALSE, oldProof.getDispatchRetryable());
+                Assert.assertEquals(Boolean.TRUE, oldProof.getDispatchCleanupUnconfirmed());
+                Assert.assertThrows(ExternalException.class, () -> tasks.retry(oldProof.getId(), "fixture-token"));
                 Assert.assertEquals(0, executor.executions());
 
                 IngestTransactionIntegrationTest fixture = new IngestTransactionIntegrationTest();
@@ -3210,6 +3220,11 @@ public class IngestTransactionIntegrationTest {
                 admitCleanRejectedAttempt(fixture, jdbc, storage, "retry");
                 admitCleanRejectedAttempt(fixture, jdbc, storage, "resume");
                 admitCleanRejectedAttempt(fixture, jdbc, storage, "revoked");
+                admitCleanRejectedAttempt(fixture, jdbc, storage, "old_proof");
+                LoadTask oldProof = storedTask(jdbc, tasks, "old_proof.csv");
+                jdbc.update("UPDATE load_task SET queued_dispatch_owner = ? WHERE id = ?",
+                            UUID.randomUUID() + ":" + UUID.randomUUID() + ":closed", oldProof.getId());
+                jdbc.execute("CHECKPOINT SYNC");
                 verifyCleanupProofErrorDoesNotSkipSibling(context, fixture, storage);
             }
         }

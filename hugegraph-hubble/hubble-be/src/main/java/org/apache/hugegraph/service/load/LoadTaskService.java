@@ -21,6 +21,7 @@ package org.apache.hugegraph.service.load;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Statement;
 
 import javax.sql.DataSource;
 
@@ -142,7 +143,10 @@ public class LoadTaskService {
     private PlatformTransactionManager transactionManager;
 
 
-    private static final String DISPATCH_OWNER_PREFIX = UUID.randomUUID().toString() + ":";
+    private static final String SYNC_DISPATCH_PREFIX = "h2-";
+    private static final String DISPATCH_OWNER_PREFIX =
+            SYNC_DISPATCH_PREFIX + UUID.randomUUID().toString().replace("-", "") + ":";
+    private static final int H2_ADMIN_RIGHTS_REQUIRED = 90040;
     private static final String CLEANUP_CONFIRMED_SUFFIX = ":closed";
     private static final String PAUSED_AFTER_CLEANUP_SUFFIX = ":paused";
 
@@ -151,6 +155,7 @@ public class LoadTaskService {
     private volatile boolean previousDispatchesReconciled;
     private Connection dispatchMetadataConnection;
     private boolean dispatchMetadataClosed;
+    private boolean dispatchCheckpointUnavailable;
 
     private Map<Integer, LoadTask> runningTaskContainer;
     private final Object admissionLock = new Object();
@@ -720,7 +725,7 @@ public class LoadTaskService {
     }
 
     private synchronized boolean retainExclusiveFileMetadata() {
-        if (this.dispatchMetadataClosed) {
+        if (this.dispatchMetadataClosed || this.dispatchCheckpointUnavailable) {
             return false;
         }
         if (this.dispatchMetadataConnection != null) {
@@ -739,12 +744,62 @@ public class LoadTaskService {
         try {
             // A pool configured with minimumIdle=0 can release the database lock while this JVM is alive.
             // Hold a native connection outside the pool until task shutdown has finished.
-            this.dispatchMetadataConnection = DriverManager.getConnection(url, pool.getUsername(), pool.getPassword());
-            return true;
+            Connection connection = DriverManager.getConnection(url, pool.getUsername(), pool.getPassword());
+            try {
+                checkpointDispatchMetadata(connection);
+                this.dispatchMetadataConnection = connection;
+                return true;
+            } catch (SQLException failure) {
+                try {
+                    connection.close();
+                } catch (SQLException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                    throw failure;
+                }
+                if (failure.getErrorCode() == H2_ADMIN_RIGHTS_REQUIRED) {
+                    this.dispatchCheckpointUnavailable = true;
+                    log.warn("H2 administrator rights are required for automatic import recovery");
+                    return false;
+                }
+                throw failure;
+            }
         } catch (SQLException e) {
             throw new InternalException("Could not retain the embedded metadata connection (H2 error %s)",
                                         e.getErrorCode());
         }
+    }
+
+    private boolean requiresFileDispatchCheckpoint() {
+        if (!(this.dataSource instanceof HikariDataSource pool)) {
+            return false;
+        }
+        String url = pool.getJdbcUrl();
+        if (url == null || !url.startsWith("jdbc:h2:") || url.startsWith("jdbc:h2:mem:")) {
+            return false;
+        }
+        Ex.check(this.retainExclusiveFileMetadata(),
+                 "H2 import recovery cannot checkpoint retry eligibility; check the metadata configuration");
+        return true;
+    }
+
+    private static void checkpointDispatchMetadata(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CHECKPOINT SYNC");
+        }
+    }
+
+    private synchronized void syncDispatchMetadata() {
+        Connection connection = this.dispatchMetadataConnection;
+        Ex.check(connection != null, "H2 dispatch metadata checkpoint is unavailable");
+        // H2's internal writer can consume an interrupt without reporting failure.
+        // Run the checkpoint separately and wait for its outcome without interrupting it.
+        CompletableFuture.runAsync(() -> {
+            try {
+                checkpointDispatchMetadata(connection);
+            } catch (SQLException e) {
+                throw new InternalException("Could not checkpoint import metadata (H2 error %s)", e.getErrorCode());
+            }
+        }).join();
     }
 
     @PreDestroy
@@ -775,6 +830,7 @@ public class LoadTaskService {
                                      .eq("load_status", LoadStatus.RUNNING.getValue())
                                      .set("queued_dispatch_owner", null));
             Ex.check(claimed == 1, "Could not claim queued load task %s", task.getId());
+            this.syncDispatchMetadata();
             task.setQueuedDispatchOwner(null);
         });
     }
@@ -813,8 +869,9 @@ public class LoadTaskService {
         return Boolean.TRUE.equals(transaction.execute(status -> {
             JobManager job = this.jobManagerMapper.selectById(task.getJobId());
             String attempt = task.getQueuedDispatchOwner();
-            boolean paused = attempt.endsWith(PAUSED_AFTER_CLEANUP_SUFFIX);
-            boolean closed = paused || attempt.endsWith(CLEANUP_CONFIRMED_SUFFIX);
+            boolean synchronous = attempt.startsWith(SYNC_DISPATCH_PREFIX);
+            boolean paused = synchronous && attempt.endsWith(PAUSED_AFTER_CLEANUP_SUFFIX);
+            boolean closed = paused || (synchronous && attempt.endsWith(CLEANUP_CONFIRMED_SUFFIX));
             boolean permitted = Boolean.TRUE.equals(task.getDispatchRetryable());
             boolean retry = closed && permitted && job != null && job.getJobStatus() == JobStatus.LOADING;
             LoadStatus recovered = retry && paused ? LoadStatus.PAUSED : LoadStatus.FAILED;
@@ -1221,6 +1278,7 @@ public class LoadTaskService {
                 Ex.check(updated == 1, "Could not record cleanup for load task %s", task.getId());
             });
             task.setQueuedDispatchOwner(closed);
+            this.syncDispatchMetadata();
         } catch (RuntimeException | Error e) {
             // Still publish the outcome if the metadata store recovers on the next write.
             if (dispatchFailure != e) {
@@ -1542,10 +1600,11 @@ public class LoadTaskService {
                             .eq("dispatch_cleanup_unconfirmed", true)
                             .set("dispatch_cleanup_unconfirmed", false));
         }
-        this.mapper.update(null, Wrappers.<LoadTask>update()
-                        .eq("job_id", jobId)
-                        .eq("dispatch_retryable", true)
-                        .set("dispatch_retryable", false));
+        int revoked = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                      .eq("job_id", jobId)
+                                      .eq("dispatch_retryable", true)
+                                      .set("dispatch_retryable", false));
+        boolean checkpoint = revoked > 0 && this.requiresFileDispatchCheckpoint();
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
@@ -1557,6 +1616,9 @@ public class LoadTaskService {
                     }
                 }
                 LoadTaskService.this.pendingRetryRestorations.values().removeIf(pending -> pending.jobId() == jobId);
+                if (checkpoint) {
+                    LoadTaskService.this.syncDispatchMetadata();
+                }
             }
         });
     }
@@ -1637,6 +1699,7 @@ public class LoadTaskService {
         // Reading the mapping does not allocate native resources. Preserve eligibility if it fails.
         LoadMapping mapping = LoadMapping.of(task.getOptions().file);
         // Invalidate the prior cleanup proof before constructing a new native Loader.
+        boolean checkpoint = this.requiresFileDispatchCheckpoint();
         int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
                                  .eq("id", task.getId())
                                  .eq("load_status", LoadStatus.FAILED.getValue())
@@ -1647,6 +1710,9 @@ public class LoadTaskService {
         Ex.check(updated == 1, denied);
         task.setDispatchRetryable(false);
         task.setDispatchCleanupUnconfirmed(true);
+        if (checkpoint) {
+            this.syncDispatchMetadata();
+        }
         AtomicBoolean cleanupConfirmed = new AtomicBoolean();
         try {
             task.reconnect(token, mapping, failure -> {

@@ -30,5 +30,7 @@ A task whose worker had already claimed it may have modified the graph. Its stat
 
 This recovery uses H2's native exclusive file lock and an extra connection held until Hubble shuts down. It applies
 to local H2 files with default locking, including absolute and relative paths and the optional `CIPHER`,
-`DB_CLOSE_ON_EXIT`, and `WRITE_DELAY` settings. Existing tasks created before this tracking, memory databases,
-and files using other connection settings are not automatically reconciled.
+`DB_CLOSE_ON_EXIT`, and `WRITE_DELAY` settings. The configured H2 account needs administrator rights to checkpoint
+metadata before starting a tracked worker or acknowledging retry eligibility changes. Cleanup markers from before
+checkpointing require investigation. Tasks created before tracking, memory databases, and files using other connection
+settings are not automatically reconciled.
