@@ -237,10 +237,13 @@ public class OltpAlgoServiceTest {
         Mockito.verify(gremlin).gremlin("g.V('marko','vadas').limit(1000)");
         Mockito.verify(gremlin).execute(Mockito.argThat(request ->
                 request.gremlin.equals("g.V('marko','vadas').bothE()" +
-                                       ".where(outV().hasId(P.within(oltp_vertex_ids)))" +
-                                       ".where(inV().hasId(P.within(oltp_vertex_ids)))" +
-                                       ".range(0,1000)") &&
-                List.of("marko", "vadas").equals(request.bindings.get("oltp_vertex_ids"))));
+                        ".or(where(outV().hasId(P.within(oltp_text_ids)))," +
+                        "where(outV().hasId(P.within(oltp_numeric_ids))))" +
+                        ".or(where(inV().hasId(P.within(oltp_text_ids)))," +
+                        "where(inV().hasId(P.within(oltp_numeric_ids))))" +
+                        ".range(0,1000)") &&
+                List.of("marko", "vadas").equals(request.bindings.get("oltp_text_ids")) &&
+                List.of().equals(request.bindings.get("oltp_numeric_ids"))));
     }
 
     @Test
@@ -401,6 +404,24 @@ public class OltpAlgoServiceTest {
     }
 
     @Test
+    public void testSupplementalEdgesSkipPagesAndBatchesAfterAllVerticesSaturate()
+            throws Exception {
+        OltpAlgoService service = this.serviceWithConfig(2, 3, 1);
+        Vertex a = vertex("a");
+        Vertex b = vertex("b");
+        Vertex c = vertex("c");
+        Vertex d = vertex("d");
+        Edge ac = edge("ac", a, c);
+        Edge bd = edge("bd", b, d);
+        HugeClient client = this.clientWithResults(this.resultSet(ac, bd, ac), this.resultSet());
+
+        Map<String, Edge> edges = this.supplementalEdges(service, client, a, b, c, d);
+
+        Assert.assertEquals(Set.of("ac", "bd"), edges.keySet());
+        Mockito.verify(client.gremlin()).execute(Mockito.any());
+    }
+
+    @Test
     public void testSameNeighborsBatchEnrichesOverlappingGroupsOnce() throws Exception {
         OltpAlgoService service = this.serviceWithConfig(10, 1, 5);
         this.setField(service, "historyService", Mockito.mock(ExecuteHistoryService.class));
@@ -462,7 +483,7 @@ public class OltpAlgoServiceTest {
     public void testPathListInfersEdgesOnlyBetweenVerticesInIdPaths() throws Exception {
         OltpAlgoService service = this.serviceWithConfig(10, 5, 5);
         Vertex a = vertex("a");
-        Vertex b = vertex("b");
+        Vertex b = vertex(2L);
         Vertex c = vertex("c");
         Vertex d = vertex("d");
         Edge ab = edge("ab", a, b);
@@ -474,13 +495,14 @@ public class OltpAlgoServiceTest {
             if (!request.gremlin.contains("bothE")) {
                 return this.resultSet(b);
             }
-            if (request.gremlin.startsWith("g.V('a','b')") &&
-                List.of("a", "b").equals(request.bindings.get("oltp_vertex_ids"))) {
+            if (request.gremlin.startsWith("g.V('a',2)") &&
+                List.of("a").equals(request.bindings.get("oltp_text_ids")) &&
+                List.of(2L).equals(request.bindings.get("oltp_numeric_ids"))) {
                 return this.resultSet(ab);
             }
             return this.resultSet(ab, edge("bc", b, c));
         });
-        List<Path> paths = List.of(new Path(List.of(a, c, cd, d)), new Path(List.of("a", "b")));
+        List<Path> paths = List.of(new Path(List.of(a, c, cd, d)), new Path(List.of("a", 2L)));
         Method method = OltpAlgoService.class.getDeclaredMethod("buildPathGraphView",
                                                                HugeClient.class, List.class);
         method.setAccessible(true);
@@ -489,7 +511,7 @@ public class OltpAlgoServiceTest {
 
         Assert.assertEquals(4, graph.getVertices().size());
         Assert.assertEquals(Set.of(ab, cd), Set.copyOf(graph.getEdges()));
-        Mockito.verify(gremlin).gremlin("g.V('b').limit(1000)");
+        Mockito.verify(gremlin).gremlin("g.V(2).limit(1000)");
     }
 
     @SuppressWarnings("unchecked")
@@ -520,7 +542,7 @@ public class OltpAlgoServiceTest {
         return client;
     }
 
-    private static Vertex vertex(String id) {
+    private static Vertex vertex(Object id) {
         Vertex vertex = new Vertex("person");
         vertex.id(id);
         return vertex;

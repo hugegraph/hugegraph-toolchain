@@ -1325,7 +1325,15 @@ public class OltpAlgoService {
         }
         int batchSize = this.config.get(HubbleOptions.GREMLIN_BATCH_QUERY_IDS);
         int degreeLimit = this.config.get(HubbleOptions.GREMLIN_VERTEX_DEGREE_LIMIT);
-        List<Object> endpointIds = List.copyOf(vertexIds);
+        List<Object> textIds = new ArrayList<>();
+        List<Object> numericIds = new ArrayList<>();
+        for (Object id : vertexIds) {
+            if (id instanceof Number) {
+                numericIds.add(id);
+            } else {
+                textIds.add(id);
+            }
+        }
         Map<Object, Integer> degrees = new HashMap<>();
         for (Edge edge : edges.values()) {
             degrees.merge(edge.sourceId(), 1, Integer::sum);
@@ -1336,16 +1344,22 @@ public class OltpAlgoService {
                     .map(GremlinUtil::escapeId)
                     .collect(Collectors.toList());
             String ids = StringUtils.join(escapedIds, ",");
+            // HugeGraph's hasId compares text and numeric ID lists differently.
             String traversal = String.format("g.V(%s).bothE()" +
-                                             ".where(outV().hasId(P.within(oltp_vertex_ids)))" +
-                                             ".where(inV().hasId(P.within(oltp_vertex_ids)))", ids);
-            // Rejected candidates do not consume the output budget. Read the next page
-            // when a full page did not provide enough eligible edges.
-            for (long offset = 0; ; offset += edgeLimit) {
+                    ".or(where(outV().hasId(P.within(oltp_text_ids)))," +
+                    "where(outV().hasId(P.within(oltp_numeric_ids))))" +
+                    ".or(where(inV().hasId(P.within(oltp_text_ids)))," +
+                    "where(inV().hasId(P.within(oltp_numeric_ids))))", ids);
+            long offset = 0;
+            // A full page may contain rejected candidates. Advance while an endpoint
+            // from this batch can still accept an edge.
+            while (batch.stream().anyMatch(id -> degrees.getOrDefault(id, 0) < degreeLimit)) {
                 String gremlin = traversal + String.format(".range(%d,%d)", offset,
                                                            offset + edgeLimit);
                 ResultSet resultSet = client.gremlin().gremlin(gremlin)
-                                            .binding("oltp_vertex_ids", endpointIds).execute();
+                                            .binding("oltp_text_ids", textIds)
+                                            .binding("oltp_numeric_ids", numericIds)
+                                            .execute();
                 for (Iterator<Result> iter = resultSet.iterator(); iter.hasNext();) {
                     Edge edge = iter.next().getEdge();
                     Object source = edge.sourceId();
@@ -1370,6 +1384,7 @@ public class OltpAlgoService {
                 if (resultSet.size() < edgeLimit) {
                     break;
                 }
+                offset += edgeLimit;
             }
         }
     }
