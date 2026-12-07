@@ -155,12 +155,12 @@ public class KafkaReader extends AbstractReader {
         this.dataConsumer.pause(assigned);
         try {
             CompletableFuture<?> completion = CompletableFuture.allOf(writes.toArray(new CompletableFuture<?>[0]));
-            long deadline = System.nanoTime() + Duration.ofMinutes(2).toNanos();
-            while (!completion.isDone() && System.nanoTime() < deadline) {
+            // The write tasks own their request timeout and retry policy.
+            while (!completion.isDone()) {
                 this.dataConsumer.poll(Duration.ofMillis(100));
                 checkWindow(window, stopped);
             }
-            if (!completion.isDone() || completion.isCompletedExceptionally() ||
+            if (completion.isCompletedExceptionally() ||
                 writes.stream().anyMatch(write -> !Boolean.TRUE.equals(write.join()))) {
                 throw new LoadException("Kafka window did not receive successful write acknowledgements");
             }

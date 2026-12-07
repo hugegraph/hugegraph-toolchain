@@ -119,6 +119,11 @@ Loader commits Kafka offsets after all graph writes for the fetched records succ
 per-record fallback writes. Restarting may replay records when writes succeeded but Kafka did not
 receive the offset commit. Choose stable graph IDs if repeated writes must target the same records.
 
+A Kafka record rejected during parsing or insertion stops the import and leaves the current
+window uncommitted. Error limits such as `--max-parse-errors` and `--max-insert-errors` do not
+skip rejected Kafka records. Fix the record or mapping before restarting. If you choose to skip
+data, verify the impact before changing the consumer group's offsets.
+
 For a partition with no committed offset, Loader saves its first position before reading. The
 `from_beginning` setting selects the earliest retained record or the end of the partition. If
 Kafka retention removes an existing committed position, Loader stops and reports the failed read.
