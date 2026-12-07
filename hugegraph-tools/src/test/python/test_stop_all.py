@@ -240,6 +240,13 @@ fi' DEBUG
         self.assertIn("A JDK with jps is required", result.stderr)
         self.assertFalse((self.root / "server-started").exists())
 
+    def test_start_rejects_platform_without_scoped_stop_before_launch(self):
+        self.env["TOOL_STOP_PLATFORM"] = "CYGWIN_NT-10.0"
+        result = self.run_start_with_server_probe("0.10")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("start-all requires Linux or macOS", result.stderr)
+        self.assertFalse((self.root / "server-started").exists())
+
     def test_start_requires_lsof_on_darwin_before_launching_server(self):
         result = self.run_start_with_server_probe("0.10", missing_tool="lsof")
         self.assertNotEqual(0, result.returncode)
@@ -347,7 +354,7 @@ name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 
 if name == "uname":
-    print("Darwin")
+    print(os.environ.get("TOOL_STOP_PLATFORM", "Darwin"))
 elif name == "curl":
     (root / "readiness").touch()
     print("000")

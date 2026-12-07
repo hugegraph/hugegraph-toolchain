@@ -69,10 +69,20 @@ if [[ -z "${JAVA_HOME:-}" || ! -x "$JAVA_HOME/bin/jps" ]] && ! command -v jps >/
     echo "A JDK with jps is required. Set JAVA_HOME or add the JDK bin directory to PATH." >&2
     exit 1
 fi
-if [[ "$(uname -s)" == Darwin ]] && ! command -v lsof >/dev/null; then
-    echo "Install lsof to verify the JVM working directories before shutdown." >&2
-    exit 1
-fi
+platform="$(uname -s)" || exit 1
+case "$platform" in
+    Linux) ;;
+    Darwin)
+        if ! command -v lsof >/dev/null; then
+            echo "Install lsof to verify the JVM working directories before shutdown." >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "start-all requires Linux or macOS. Found '$platform'." >&2
+        exit 1
+        ;;
+esac
 
 # Parse module version from 'version-map.yaml'
 SERVER_VERSION=$(parse_yaml version-map.yaml "version-${VERSION}" "server")
