@@ -503,6 +503,28 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testAllSkippedKafkaInputsDoNotSwitchGraphMode() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            VertexMapping skipped = new VertexMapping("id", false);
+            skipped.skip(true);
+            InputStruct kafka = new InputStruct(List.of(skipped), null);
+            kafka.id("skip-kafka");
+            kafka.input(new KafkaSource());
+            LoadOptions options = finiteCsvOptions(server, this.folder.newFile("skipped.json").toPath());
+            options.dryRun = true;
+            HugeGraphLoader loader = new HugeGraphLoader(options, new LoadMapping(List.of(kafka)));
+            try {
+                Assert.assertTrue(loader.load());
+            } finally {
+                loader.shutdown();
+            }
+
+            Assert.assertEquals(0, server.modeWrites);
+            Assert.assertEquals(GraphMode.LOADING, server.mode);
+        }
+    }
+
+    @Test
     public void testFailedLoadingModeSetDoesNotClearAnotherLoadingMode() throws Exception {
         try (ModeServer server = new ModeServer(); HugeClient client = server.client()) {
             LoadContext context = this.context(client, client);

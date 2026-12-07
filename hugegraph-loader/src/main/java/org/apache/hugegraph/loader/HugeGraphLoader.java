@@ -211,9 +211,9 @@ public final class HugeGraphLoader {
             throw new LoadException("All inputs must be of Graph Type");
         }
 
-        if (allMatch || this.options.restore) {
+        if (anyMatch || this.options.restore) {
             this.context().setRestoreMode();
-        } else {
+        } else if (!allMatch) {
             this.context().setLoadingMode();
         }
     }
