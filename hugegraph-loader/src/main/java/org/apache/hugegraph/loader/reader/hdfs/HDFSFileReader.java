@@ -19,14 +19,15 @@ package org.apache.hugegraph.loader.reader.hdfs;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Paths;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileChecksum;
 import org.apache.hadoop.fs.FileStatus;
@@ -36,9 +37,13 @@ import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.security.UserGroupInformation;
 
 import org.apache.hugegraph.loader.constant.Constants;
+import org.apache.hugegraph.loader.exception.InitException;
 import org.apache.hugegraph.loader.exception.LoadException;
+import org.apache.hugegraph.loader.executor.LoadContext;
+import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.InputItemProgress;
+import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.source.file.Compression;
 import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.file.DirFilter;
@@ -61,6 +66,7 @@ public class HDFSFileReader extends FileReader {
 
     private final FileSystem hdfs;
     private final Configuration conf;
+    private LegacyCheckpointGuard checkpointGuard = new LegacyCheckpointGuard(null);
 
     /**
      * Only supports single cluster
@@ -143,8 +149,21 @@ public class HDFSFileReader extends FileReader {
     @Override
     public FileReader newFileReader(InputSource source, Readable readable) {
         HDFSFileReader reader = new HDFSFileReader((HDFSSource) source);
+        reader.checkpointGuard = this.checkpointGuard;
         reader.readables(ImmutableSet.of(readable).iterator());
         return reader;
+    }
+
+    @Override
+    public void init(LoadContext context, InputStruct struct) throws InitException {
+        this.validateProgress(context, struct);
+        super.init(context, struct);
+    }
+
+    @Override
+    public void validateProgress(LoadContext context, InputStruct struct) throws InitException {
+        InputProgress progress = context.oldProgress().get(struct.id());
+        this.checkpointGuard.validate(progress, struct.id(), context.options().trustLegacyHdfsFile);
     }
 
     public void close() {
@@ -178,28 +197,68 @@ public class HDFSFileReader extends FileReader {
                           "Please check path name and extensions, ensure " +
                           "that at least one path is available for reading");
             }
-            paths.add(new HDFSFile(this.hdfs, path));
+            paths.add(new HDFSFile(this.hdfs, status.getPath(), null));
         } else {
             assert status.isDirectory();
+            URI root = qualifiedUri(this.hdfs, status.getPath());
             FileStatus[] statuses = this.hdfs.listStatus(path);
             Path[] subPaths = FileUtil.stat2Paths(statuses);
             for (Path subPath : subPaths) {
                 FileStatus subStatus = this.hdfs.getFileStatus(subPath);
                 if (subStatus.isFile() && this.isReservedFile(subPath)) {
-                    paths.add(new HDFSFile(this.hdfs, subPath,
-                                           this.source().path()));
+                    paths.add(new HDFSFile(this.hdfs, subPath, root));
                 }
                 if (subStatus.isDirectory()) {
                     for (Path dirSubPath : this.listDirWithFilter(subPath)) {
                         if (this.isReservedFile(dirSubPath)) {
-                            paths.add(new HDFSFile(this.hdfs, dirSubPath,
-                                                   this.source().path()));
+                            paths.add(new HDFSFile(this.hdfs, dirSubPath, root));
                         }
                     }
                 }
             }
         }
+        this.checkpointGuard = new LegacyCheckpointGuard(status.isFile() ? path.getName() : null);
         return paths;
+    }
+
+    private static final class LegacyCheckpointGuard {
+
+        private final String singleFileKey;
+        private InputProgress validated;
+        private boolean validatedTrustLegacyFile;
+
+        private LegacyCheckpointGuard(String singleFileKey) {
+            this.singleFileKey = singleFileKey;
+        }
+
+        private synchronized void validate(InputProgress progress, String inputId, boolean trustLegacyFile) {
+            if (progress == null ||
+                (this.validated == progress && this.validatedTrustLegacyFile == trustLegacyFile)) {
+                return;
+            }
+            // Validate once across all splits, before the first sibling starts reading.
+            this.validate(progress.loadedItems(), inputId, trustLegacyFile);
+            this.validate(progress.loadingItems(), inputId, trustLegacyFile);
+            this.validated = progress;
+            this.validatedTrustLegacyFile = trustLegacyFile;
+        }
+
+        private void validate(Map<String, InputItemProgress> items, String inputId, boolean trustLegacyFile) {
+            for (Map.Entry<String, InputItemProgress> entry : items.entrySet()) {
+                String key = entry.getKey();
+                if (entry.getValue() instanceof FileItemProgress file &&
+                    (file.hdfsFileUri() != null ||
+                     (trustLegacyFile && key.equals(this.singleFileKey) && key.equals(file.name())))) {
+                    continue;
+                }
+                // A directory's current listing cannot prove which files shared this basename in an old run.
+                String singleFileHelp = key.equals(this.singleFileKey) ?
+                                        " For a verified unchanged file, use --trust-legacy-hdfs-file true." : "";
+                throw new LoadException("Legacy HDFS checkpoint for '%s' has no verified file identity. " +
+                                        "Preserve it and resume from verified path-qualified progress " +
+                                        "or recover into a fresh target.%s", inputId, singleFileHelp);
+            }
+        }
     }
 
     private boolean isReservedFile(Path path) throws IOException {
@@ -275,20 +334,25 @@ public class HDFSFileReader extends FileReader {
         }
     }
 
+    private static URI qualifiedUri(FileSystem hdfs, Path path) {
+        URI uri = hdfs.makeQualified(path).toUri().normalize();
+        String authority = uri.getRawAuthority();
+        String host = authority == null ? "" : "//" + authority.substring(authority.lastIndexOf('@') + 1);
+        return URI.create(uri.getScheme() + ":" + host + uri.getRawPath());
+    }
+
     private static class HDFSFile implements Readable {
 
         private final FileSystem hdfs;
         private final Path path;
-        private final String inputPath;
+        private final String name;
+        private final URI fileUri;
 
-        private HDFSFile(FileSystem hdfs, Path path) {
-            this(hdfs, path, null);
-        }
-
-        private HDFSFile(FileSystem hdfs, Path path, String inputpath) {
+        private HDFSFile(FileSystem hdfs, Path path, URI root) {
             this.hdfs = hdfs;
             this.path = path;
-            this.inputPath = inputpath;
+            this.fileUri = qualifiedUri(hdfs, path);
+            this.name = root == null ? path.getName() : relativeName(root, this.fileUri);
         }
 
         public FileSystem hdfs() {
@@ -297,18 +361,18 @@ public class HDFSFileReader extends FileReader {
 
         @Override
         public String name() {
-            return this.relativeName();
+            return this.name;
         }
 
-        private String relativeName() {
-            if (!StringUtils.isEmpty(inputPath) &&
-                Paths.get(inputPath).isAbsolute()) {
-                String strPath = this.path.toUri().getPath();
-                return Paths.get(inputPath)
-                            .relativize(Paths.get(strPath)).toString();
+        private static String relativeName(URI root, URI file) {
+            String prefix = root.getPath().endsWith("/") ? root.getPath() : root.getPath() + "/";
+            String filePath = file.getPath();
+            if (!Objects.equals(root.getScheme(), file.getScheme()) ||
+                !Objects.equals(root.getAuthority(), file.getAuthority()) ||
+                !filePath.startsWith(prefix) || filePath.length() == prefix.length()) {
+                throw new LoadException("HDFS file is outside the configured input directory");
             }
-
-            return this.path.getName();
+            return filePath.substring(prefix.length());
         }
 
         @Override
@@ -323,7 +387,6 @@ public class HDFSFileReader extends FileReader {
 
         @Override
         public InputItemProgress inputItemProgress() {
-            String name = this.path.getName();
             long timestamp;
             try {
                 timestamp = this.hdfs.getFileStatus(this.path)
@@ -345,7 +408,7 @@ public class HDFSFileReader extends FileReader {
                                         "for HDFS path '%s'", e, this.path);
             }
             String checkSum = new String(bytes, Constants.CHARSET);
-            return new FileItemProgress(name, timestamp, checkSum, 0L);
+            return new FileItemProgress(this.name, timestamp, checkSum, 0L, this.fileUri.toString());
         }
 
         @Override

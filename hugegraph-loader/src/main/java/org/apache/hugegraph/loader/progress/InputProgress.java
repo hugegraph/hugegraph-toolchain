@@ -74,6 +74,9 @@ public final class InputProgress {
 
     public synchronized InputItemProgress matchLoadedItem(InputItemProgress
                                                                   inputItem) {
+        if (inputItem instanceof FileItemProgress file && file.hdfsFileUri() != null) {
+            return this.matchHdfsItem(this.loadedItems, file);
+        }
         for (InputItemProgress item : this.loadedItems.values()) {
             if (item.equals(inputItem)) {
                 return item;
@@ -84,12 +87,28 @@ public final class InputProgress {
 
     public synchronized InputItemProgress matchLoadingItem(InputItemProgress
                                                                    inputItem) {
+        if (inputItem instanceof FileItemProgress file && file.hdfsFileUri() != null) {
+            return this.matchHdfsItem(this.loadingItems, file);
+        }
         for (InputItemProgress item : this.loadingItems.values()) {
             if (item.equals(inputItem)) {
                 return item;
             }
         }
         return null;
+    }
+
+    private InputItemProgress matchHdfsItem(Map<String, InputItemProgress> items, FileItemProgress file) {
+        if (this.type != SourceType.HDFS ||
+            !(items.get(file.name()) instanceof FileItemProgress previous) ||
+            !file.equals(previous)) {
+            return null;
+        }
+        // HDFS reader preflight accepts a missing URI only for an explicitly trusted legacy file.
+        if (previous.hdfsFileUri() != null && !file.hdfsFileUri().equals(previous.hdfsFileUri())) {
+            return null;
+        }
+        return file.withOffset(previous.offset());
     }
 
     public synchronized void addLoadedItem(

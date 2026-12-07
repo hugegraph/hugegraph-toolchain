@@ -153,6 +153,10 @@ public final class LoadOptions implements Cloneable {
                description = "Load data from the breakpoint of last time")
     public boolean incrementalMode = false;
 
+    @Parameter(names = {"--trust-legacy-hdfs-file"}, arity = 1,
+               description = "Resume an old HDFS checkpoint only for a verified unchanged single-file input")
+    public boolean trustLegacyHdfsFile = false;
+
     @Parameter(names = {"--failure-mode"}, arity = 1,
                description = "Load data from the failure records, in this " +
                              "mode, only full load is supported, any read " +

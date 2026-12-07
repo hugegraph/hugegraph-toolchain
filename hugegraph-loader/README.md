@@ -137,6 +137,16 @@ Paths in the argument file resolve from the working directory. Protect files con
 the credentials can then stay out of the process arguments. The mapping directory must be writable for progress output,
 so copy a mapping mounted from a read-only Kubernetes ConfigMap to a writable volume before running Loader.
 
+#### Resume an HDFS import
+
+Loader records both the relative path and the qualified file URI for each HDFS checkpoint. If the input
+changes to a different directory, cluster or file, the old file's checkpoint does not apply.
+
+Older HDFS checkpoints lack the qualified URI. Loader stops before loading when such a checkpoint is found.
+If the original mapping named one file explicitly and you have verified the file is unchanged, resume with
+`--incremental-mode true --trust-legacy-hdfs-file true`. Loader records the URI when saving resumed progress.
+For an old directory checkpoint, keep the original and restore verified progress or rebuild in a fresh graph.
+
 #### Graph mode during startup and cleanup
 
 For protocol-1 Servers, see [Concurrent imports and graph mode](#concurrent-imports-and-graph-mode).

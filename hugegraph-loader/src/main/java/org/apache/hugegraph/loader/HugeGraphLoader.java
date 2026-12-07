@@ -707,6 +707,7 @@ public final class HugeGraphLoader {
                 return;
             }
 
+            this.validateInputProgress(taskItems);
             for (InputTaskItem item : taskItems) {
                 // Init reader
                 item.reader.init(this.context, item.struct);
@@ -736,6 +737,25 @@ public final class HugeGraphLoader {
                 loadService.shutdownNow();
             }
             LOG.info("Load end");
+        }
+    }
+
+    private void validateInputProgress(List<InputTaskItem> tasks) {
+        try {
+            for (InputTaskItem item : tasks) {
+                item.reader.validateProgress(this.context, item.struct);
+            }
+        } catch (RuntimeException | Error failure) {
+            for (InputTaskItem item : tasks) {
+                try {
+                    item.reader.close();
+                } catch (RuntimeException | Error closeFailure) {
+                    if (closeFailure != failure) {
+                        failure.addSuppressed(closeFailure);
+                    }
+                }
+            }
+            throw failure;
         }
     }
 

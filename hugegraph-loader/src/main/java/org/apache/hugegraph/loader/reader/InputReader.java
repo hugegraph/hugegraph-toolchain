@@ -44,6 +44,9 @@ import org.apache.hugegraph.loader.source.jdbc.JDBCSource;
  */
 public interface InputReader extends AutoCloseableIterator<Line> {
 
+    default void validateProgress(LoadContext context, InputStruct struct) throws InitException {
+    }
+
     void init(LoadContext context, InputStruct struct) throws InitException;
 
     void confirmOffset();
