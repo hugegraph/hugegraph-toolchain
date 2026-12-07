@@ -93,15 +93,21 @@ import org.apache.hugegraph.entity.load.JobManager;
 import org.apache.hugegraph.entity.load.ListFormat;
 import org.apache.hugegraph.entity.load.LoadParameter;
 import org.apache.hugegraph.entity.load.LoadTask;
+import org.apache.hugegraph.entity.load.NullValues;
+import org.apache.hugegraph.entity.load.VertexMapping;
+import org.apache.hugegraph.entity.schema.VertexLabelEntity;
 import org.apache.hugegraph.handler.LoadTaskExecutor;
 import org.apache.hugegraph.loader.executor.LoadOptions;
+import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.HugeGraphLoader;
+import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.util.LoadUtil;
 import org.apache.hugegraph.options.HubbleOptions;
 import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.service.schema.EdgeLabelService;
 import org.apache.hugegraph.service.schema.VertexLabelService;
+import org.apache.hugegraph.structure.constant.IdStrategy;
 import org.apache.hugegraph.testutil.Assert;
 import org.apache.hugegraph.testutil.NativeCleanupTestSupport;
 
@@ -520,6 +526,52 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test
+    public void testFailedBatchRetryKeepsEligibilityWhenMappingIsUnavailable() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping mapping = this.persistedNativeMapping(job.getId(), "retry.csv",
+                writeOrphanCleanupSource(uploadRoot, "retry"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+        try (MockedConstruction<HugeGraphLoader> ignored = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
+               .andExpect(status().isOk());
+        }
+
+        LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
+        Assert.assertEquals(Boolean.TRUE, child.getDispatchRetryable());
+        Path mappingPath = Path.of(child.getOptions().file);
+        Path temporarilyUnavailable = mappingPath.resolveSibling("mapping-available-later.json");
+        Files.move(mappingPath, temporarilyUnavailable);
+        try {
+            Throwable failure = Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", child.getId().toString())));
+            Assert.assertTrue(failure.getCause() instanceof LoadException);
+            Assert.assertEquals(1, this.executor.executions());
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(child.getId()).getStatus());
+            Assert.assertEquals(Boolean.TRUE, this.taskService.get(child.getId()).getDispatchRetryable());
+        } finally {
+            Files.move(temporarilyUnavailable, mappingPath);
+        }
+
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, construction) -> {
+                    Assert.assertEquals(3, construction.arguments().size());
+                    Assert.assertTrue(construction.arguments().get(1) instanceof LoadMapping);
+                    Assert.assertEquals(Boolean.FALSE, construction.arguments().get(2));
+                })) {
+            mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                       .param("task_id", child.getId().toString())).andExpect(status().isOk());
+            Assert.assertEquals(2, this.executor.executions());
+            Assert.assertEquals(1, loaders.constructed().size());
+            Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+        }
+    }
+
     private void assertLegacyRetryAfterAllDispatchesRejected(boolean disable) throws Exception {
         JobManager job = this.saveLegacyJob();
         Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
@@ -878,11 +930,11 @@ public class IngestTransactionIntegrationTest {
         JobManager job = this.saveLegacyJob();
         Path artifactRoot = this.temporaryMappingArtifactRoot();
         Path directory = this.nativeFolder.newFolder().toPath();
-        Path source = Files.writeString(directory.resolve("people.csv"), "name\nexample\n");
+        Path source = Files.writeString(directory.resolve("people.csv"), "name,header\nexample,marker\n");
         FileMapping first = this.persistedNativeMapping(job.getId(), "first.csv", source);
         FileMapping second = this.persistedNativeMapping(job.getId(), "second.csv", source);
-        first.getFileSetting().setColumnNames(List.of("first-header"));
-        second.getFileSetting().setColumnNames(List.of("second-header"));
+        first.getFileSetting().setColumnNames(List.of("name", "first-header"));
+        second.getFileSetting().setColumnNames(List.of("name", "second-header"));
         this.mappingService.update(first);
         this.mappingService.update(second);
         String endpoint = this.legacyTaskPath(job.getId());
@@ -939,7 +991,7 @@ public class IngestTransactionIntegrationTest {
             mvc.perform(delete(endpoint + "/" + firstTask.getId())).andExpect(status().isOk());
             Assert.assertFalse(Files.exists(firstSnapshot.getParent()));
             Assert.assertTrue(Files.exists(secondSnapshot));
-            Assert.assertEquals("name\nexample\n", Files.readString(source));
+            Assert.assertEquals("name,header\nexample,marker\n", Files.readString(source));
         }
     }
 
@@ -2030,6 +2082,13 @@ public class IngestTransactionIntegrationTest {
         mapping.setJobId(jobId);
         mapping.setName(name);
         mapping.setPath(source.toString());
+        VertexMapping vertex = new VertexMapping(Collections.singletonList("name"));
+        vertex.setId("fixture-person");
+        vertex.setLabel("person");
+        vertex.setNullValues(new NullValues(Collections.emptySet(), Collections.emptySet()));
+        mapping.setVertexMappings(Collections.singleton(vertex));
+        Mockito.when(this.vertexLabelService.get(Mockito.eq("person"), Mockito.any(HugeClient.class)))
+               .thenReturn(VertexLabelEntity.builder().name("person").idStrategy(IdStrategy.CUSTOMIZE_STRING).build());
         this.mappingService.save(mapping);
         return mapping;
     }

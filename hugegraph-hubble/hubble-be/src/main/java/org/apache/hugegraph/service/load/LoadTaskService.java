@@ -1008,11 +1008,10 @@ public class LoadTaskService {
                          "Can only resume the PAUSED or FAILED task");
                 task.lock();
                 try {
-                    boolean retryUndispatched = this.consumeDispatchRetry(task, token,
-                                                                          "load.task.resume.no-permission");
                     // Resume loading from the last breakpoint.
                     task.getOptions().incrementalMode = true;
-                    task.reconnect(token);
+                    boolean retryUndispatched = this.reconnectForRetry(task, token, false,
+                                                                         "load.task.resume.no-permission");
                     task.setStatus(LoadStatus.RUNNING);
                     this.updateAndExecute(task, retryUndispatched, false);
                 } finally {
@@ -1249,11 +1248,10 @@ public class LoadTaskService {
                          "Can only retry the FAILED or STOPPED task");
                 task.lock();
                 try {
-                    boolean retryUndispatched = this.consumeDispatchRetry(task, token, "load.task.retry.no-permission");
-                    Ex.check(!restartFailedBatch || retryUndispatched, "load.task.retry.no-permission");
                     // Set work mode in normal mode, load from begin
                     task.getOptions().incrementalMode = false;
-                    task.reconnect(token);
+                    boolean retryUndispatched = this.reconnectForRetry(task, token, restartFailedBatch,
+                                                                         "load.task.retry.no-permission");
                     task.setStatus(LoadStatus.RUNNING);
                     task.setLastDuration(0L);
                     task.setCurrDuration(0L);
@@ -1266,12 +1264,16 @@ public class LoadTaskService {
         }
     }
 
-    private boolean consumeDispatchRetry(LoadTask task, String token, String denied) {
+    private boolean reconnectForRetry(LoadTask task, String token, boolean requireRetryEligibility, String denied) {
         if (!Boolean.TRUE.equals(task.getDispatchRetryable())) {
+            Ex.check(!requireRetryEligibility, denied);
+            task.reconnect(token);
             return false;
         }
         Ex.check(token != null && !token.isEmpty(),
                  "A current authentication token is required to resume loading");
+        // Reading the mapping does not allocate native resources. Preserve eligibility if it fails.
+        LoadMapping mapping = LoadMapping.of(task.getOptions().file);
         // Invalidate the prior cleanup proof before constructing a new native Loader.
         int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
                                  .eq("id", task.getId())
@@ -1280,6 +1282,7 @@ public class LoadTaskService {
                                  .set("dispatch_retryable", false));
         Ex.check(updated == 1, denied);
         task.setDispatchRetryable(false);
+        task.reconnect(token, mapping);
         return true;
     }
 

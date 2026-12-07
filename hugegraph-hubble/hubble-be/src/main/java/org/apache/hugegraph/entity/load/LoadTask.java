@@ -32,6 +32,8 @@ import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
+import org.apache.hugegraph.loader.mapping.LoadMapping;
+import org.apache.hugegraph.loader.task.GlobalExecutorManager;
 import org.apache.hugegraph.util.Ex;
 import org.apache.hugegraph.util.HubbleUtil;
 import org.apache.hugegraph.util.SerializeUtil;
@@ -330,6 +332,10 @@ public class LoadTask implements Runnable {
     }
 
     public void reconnect(String token) {
+        this.reconnect(token, null);
+    }
+
+    public void reconnect(String token, LoadMapping mapping) {
         Ex.check(token != null && !token.isEmpty(),
                  "A current authentication token is required to resume loading");
         Ex.check(this.options != null, "Load options shouldn't be null");
@@ -339,7 +345,15 @@ public class LoadTask implements Runnable {
             runtimeOptions.token = token;
             runtimeOptions.pdToken = null;
             runtimeOptions.trustStoreToken = null;
-            this.loader = new HugeGraphLoader(runtimeOptions, false);
+            if (mapping == null) {
+                this.loader = new HugeGraphLoader(runtimeOptions, false);
+            } else {
+                HugeGraphLoader prepared = new HugeGraphLoader(runtimeOptions, mapping, false);
+                // Match the Loader overload that reads its own mapping.
+                GlobalExecutorManager.setBatchThreadCount(runtimeOptions.batchInsertThreads);
+                GlobalExecutorManager.setSingleThreadCount(runtimeOptions.singleInsertThreads);
+                this.loader = prepared;
+            }
             // Resume and retry each start a new Loader summary. Keeping the
             // previous snapshot would incorrectly present it as this attempt.
             this.confirmedVertexWrites = 0L;
