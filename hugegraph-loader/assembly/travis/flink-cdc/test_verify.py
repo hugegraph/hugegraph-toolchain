@@ -26,7 +26,7 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-from verify import Acceptance, GRAPHS, SKIPPED_CHILD_LABEL, SKIPPED_DATABASE, SKIPPED_EDGE_LABEL, SKIPPED_TABLE, \
+from verify import Acceptance, FLINK_URL, GRAPHS, SKIPPED_CHILD_LABEL, SKIPPED_DATABASE, SKIPPED_EDGE_LABEL, SKIPPED_TABLE, \
     SKIPPED_USER, SKIPPED_VERTEX_LABEL, cdc_mapping, normalize, redact, request, set_property, \
     validate_candidate_sdk, validate_jdbc_driver
 
@@ -171,6 +171,56 @@ class SkippedInputEvidenceTest(unittest.TestCase):
         self.assertEqual(skipped["input"]["username"], SKIPPED_USER)
         self.assertEqual(skipped["vertices"][0]["label"], SKIPPED_VERTEX_LABEL)
         self.assertEqual(skipped["edges"][0]["label"], SKIPPED_EDGE_LABEL)
+        self.assertEqual(cdc_mapping(only_skipped=True)["structs"], [skipped])
+
+    def test_all_skipped_cli_reuses_packaged_launcher_and_accepts_empty_output(self):
+        self.acceptance.jm = "fixture-jobmanager"
+        graph = GRAPHS[0]
+        prior_job = "a" * 32
+        inventory = {"jobs": [{"jid": prior_job, "state": "FINISHED"}]}
+        observed = {"mysql": self.baseline, "graph_rows": {SKIPPED_VERTEX_LABEL: [], SKIPPED_EDGE_LABEL: [],
+                                                           SKIPPED_CHILD_LABEL: []}}
+        with patch("verify.request", side_effect=[inventory, inventory]) as request, \
+                patch.object(self.acceptance, "run", return_value="") as run, \
+                patch.object(self.acceptance, "assert_skipped_input", return_value=observed) as skipped, \
+                patch.object(self.acceptance, "graph_rows", return_value={}) as graph_rows:
+            self.acceptance.verify_all_skipped(graph)
+        command = run.call_args.args[0]
+        self.assertEqual(command[:5], ["docker", "exec", "fixture-jobmanager", "bash",
+                                     "/job/bin/hugegraph-flinkcdc-loader.sh"])
+        self.assertEqual(command[command.index("--file") + 1], "/job/all-skipped.json")
+        self.assertEqual(command[command.index("--graph") + 1], graph)
+        self.assertIn("-d", command)
+        self.assertEqual([call.args[0] for call in request.call_args_list], [FLINK_URL + "/jobs/overview"] * 2)
+        skipped.assert_called_once_with(graph)
+        graph_rows.assert_called_once_with(graph)
+        result = self.acceptance.report["phases"]["all_skipped_cli"]
+        self.assertEqual((result["exit_code"], result["job_ids_before"], result["job_ids_after"]),
+                         (0, [prior_job], [prior_job]))
+        self.assertEqual(result["skipped_input"]["graph_rows"]["cdc_person"], {})
+
+    def test_all_skipped_cli_rejects_nonzero_exit(self):
+        with patch("verify.request", return_value={"jobs": []}) as request, \
+                patch.object(self.acceptance, "run_loader", side_effect=RuntimeError("docker exited 1")), \
+                patch.object(self.acceptance, "assert_skipped_input") as skipped, \
+                self.assertRaisesRegex(RuntimeError, "docker exited 1"):
+            self.acceptance.verify_all_skipped(GRAPHS[0])
+        request.assert_called_once_with(FLINK_URL + "/jobs/overview")
+        skipped.assert_not_called()
+        self.assertNotIn("all_skipped_cli", self.acceptance.report["phases"])
+
+    def test_all_skipped_cli_rejects_new_jobs_or_enabled_rows(self):
+        for jobs, rows, message in (([{"jid": "b" * 32, "state": "FINISHED"}], {}, "changed Flink job inventory"),
+                                    ([], {"1": {"name": "one"}}, "wrote to the enabled vertex label")):
+            with self.subTest(jobs=jobs, rows=rows), \
+                    patch("verify.request", side_effect=[{"jobs": []}, {"jobs": jobs}]), \
+                    patch.object(self.acceptance, "run_loader", return_value=""), \
+                    patch.object(self.acceptance, "assert_skipped_input",
+                                 return_value={"mysql": self.baseline, "graph_rows": {}}), \
+                    patch.object(self.acceptance, "graph_rows", return_value=rows), \
+                    self.assertRaisesRegex(AssertionError, message):
+                self.acceptance.verify_all_skipped(GRAPHS[0])
+        self.assertNotIn("all_skipped_cli", self.acceptance.report["phases"])
 
     def test_audit_counts_distinct_signals_without_referring_to_skipped_table_itself(self):
         with patch.object(self.acceptance, "mysql", return_value="3\t5\n") as mysql:

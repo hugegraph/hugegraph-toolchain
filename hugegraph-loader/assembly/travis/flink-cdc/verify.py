@@ -115,10 +115,10 @@ def set_property(path, key, value):
     path.write_text(pattern.sub(entry, text) if pattern.search(text) else text + "\n" + entry + "\n")
 
 
-def cdc_mapping():
+def cdc_mapping(*, only_skipped=False):
     jdbc = {"type": "jdbc", "vendor": "mysql", "url": "jdbc:mysql://127.0.0.1:13306", "password": ""}
     header = ["id", "name", "age", "city"]
-    return {"version": "2.0", "structs": [
+    structs = [
         {"id": "mysql", "input": {**jdbc, "database": "flink_fixture", "table": "person",
                                   "username": "root", "header": header},
          "vertices": [
@@ -132,7 +132,8 @@ def cdc_mapping():
          "vertices": [{"label": SKIPPED_VERTEX_LABEL, "id": "id", "selected": header}],
          "edges": [{"label": SKIPPED_EDGE_LABEL, "source": ["source_id"], "target": ["target_id"],
                     "selected": ["source_id", "target_id"]}]}
-    ]}
+    ]
+    return {"version": "2.0", "structs": [struct for struct in structs if not only_skipped or struct.get("skip")]}
 
 
 class Acceptance:
@@ -340,6 +341,7 @@ class Acceptance:
             shutil.copyfile(Path(__file__).parents[2] / "static/bin" / script,
                             job / "bin" / script)
         (job / "mapping.json").write_text(json.dumps(cdc_mapping()))
+        (job / "all-skipped.json").write_text(json.dumps(cdc_mapping(only_skipped=True)))
         checkpoints = self.work / "checkpoints"
         checkpoints.mkdir(mode=0o777)
         checkpoints.chmod(0o777)
@@ -366,13 +368,30 @@ class Acceptance:
                 raise AssertionError("Flink JVM is not Java 17")
             self.phase(name.rsplit("-", 1)[-1] + "_java", result.strip())
 
-    def submit(self, graph, savepoint=None):
+    def run_loader(self, graph, *, mapping="/job/mapping.json", savepoint=None):
         options = ["-d", "-p", "1"]
         if savepoint:
             options += ["-s", savepoint]
-        output = self.run(["docker", "exec", self.jm, "bash", "/job/bin/hugegraph-flinkcdc-loader.sh"] +
-            options + ["--", "--file", "/job/mapping.json", "--graph", graph, "--host", "127.0.0.1",
-                       "--port", "38080", "--cdc-sink-parallelism", "1", "--cdc-flush-interval", "0"])
+        return self.run(["docker", "exec", self.jm, "bash", "/job/bin/hugegraph-flinkcdc-loader.sh"] +
+                        options + ["--", "--file", mapping, "--graph", graph, "--host", "127.0.0.1",
+                                   "--port", "38080", "--cdc-sink-parallelism", "1", "--cdc-flush-interval", "0"])
+
+    def verify_all_skipped(self, graph):
+        url = FLINK_URL + "/jobs/overview"
+        before = sorted(job["jid"] for job in request(url)["jobs"])
+        self.run_loader(graph, mapping="/job/all-skipped.json")
+        observed = self.assert_skipped_input(graph)
+        observed["graph_rows"]["cdc_person"] = self.graph_rows(graph)
+        after = sorted(job["jid"] for job in request(url)["jobs"])
+        if before != after:
+            raise AssertionError(f"All-skipped submission changed Flink job inventory: {before} -> {after}")
+        if observed["graph_rows"]["cdc_person"]:
+            raise AssertionError("All-skipped submission wrote to the enabled vertex label")
+        self.phase("all_skipped_cli", {"exit_code": 0, "job_ids_before": before, "job_ids_after": after,
+                                       "skipped_input": observed})
+
+    def submit(self, graph, savepoint=None):
+        output = self.run_loader(graph, savepoint=savepoint)
         match = re.search(r"JobID\s+([0-9a-f]{32})", output)
         if not match:
             raise AssertionError("Flink did not return a submitted JobID: " + redact(output))
@@ -440,6 +459,7 @@ class Acceptance:
         self.start_server()
         self.verify_identity_api()
         self.start_flink_mysql()
+        self.verify_all_skipped(GRAPHS[0])
         job = self.submit(GRAPHS[0])
         self.compare("snapshot", GRAPHS[0], job)
         checkpoint = self.checkpoint(job)
@@ -525,7 +545,8 @@ def main():
     args = parser.parse_args()
     if not args.run:
         print(json.dumps({"mode": "plan", "images": [FLINK_IMAGE, MYSQL_IMAGE], "graphs": GRAPHS,
-                          "phases": ["identity_api_probe", "skipped_input_control", "snapshot", "changes_and_null",
+                          "phases": ["identity_api_probe", "skipped_input_control", "all_skipped_cli",
+                                     "snapshot", "changes_and_null",
                                      "taskmanager_restart", "primary_key_change",
                                      "savepoint_replay", "fresh_target_rebuild", "skipped_inputs_after_jobs"]},
                          indent=2))
