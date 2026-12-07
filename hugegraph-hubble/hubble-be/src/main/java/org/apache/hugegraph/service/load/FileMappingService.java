@@ -387,7 +387,12 @@ public class FileMappingService {
 
     public void deleteDiskFile(FileMapping mapping) {
         File file = this.requirePathUnderUploadRoot(mapping.getPath());
-        Path relative = this.uploadRootPath().relativize(file.toPath());
+        Path root = this.uploadRootPath();
+        if (root.equals(file.toPath().getParent()) && !file.isDirectory()) {
+            // A root-level file is a source, and its parent is shared by all uploads.
+            return;
+        }
+        Path relative = root.relativize(file.toPath());
         if (relative.getNameCount() >= 2 && relative.getName(0).toString().startsWith(CONN_PREIFX) &&
             NATIVE_UPLOAD_JOB.matcher(relative.getName(1).toString()).matches()) {
             Path target = this.nativeUploadCleanupTarget(file.toPath(), relative, mapping);

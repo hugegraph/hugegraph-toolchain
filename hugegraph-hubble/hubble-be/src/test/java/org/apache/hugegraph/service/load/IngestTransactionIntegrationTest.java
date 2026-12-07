@@ -199,8 +199,10 @@ public class IngestTransactionIntegrationTest {
             Assert.assertFalse(Files.exists(root.resolve(Constant.MAPPING_FILE_NAME)));
             Assert.assertThrows(InternalException.class, () ->
                     this.mappingService.requirePathUnderUploadRoot(firstMapping.toString()));
-            var forged = LoadTask.builder().jobId(second.getJobId()).options(first.getOptions()).build();
-            Assert.assertThrows(ExternalException.class, () -> this.taskService.save(forged));
+            var foreignMapping = LoadTask.builder().jobId(second.getJobId()).graphSpace(second.getGraphSpace())
+                                         .graph(second.getGraph()).options(first.getOptions()).build();
+            var rejected = Assert.assertThrows(ExternalException.class, () -> this.taskService.save(foreignMapping));
+            Assert.assertEquals("Load task mapping location is reserved", rejected.getMessage());
 
             this.recordFailure(first, "alpha-only");
             this.recordFailure(second, "beta-only");
@@ -217,6 +219,8 @@ public class IngestTransactionIntegrationTest {
             Assert.assertTrue(Files.readString(Path.of(retry.getOptions().file)).contains("alpha"));
             this.finishFixture(retry, LoadStatus.SUCCEED);
             this.taskService.remove(retry.getId());
+            this.jobService.deleteJob(retry.getJobId());
+            this.assertTableCounts(1, 1, 1);
             Assert.assertFalse(Files.exists(firstMapping.getParent()));
             Assert.assertTrue(Files.isRegularFile(secondMapping));
             Assert.assertEquals("name\nmarko\n", Files.readString(source));
