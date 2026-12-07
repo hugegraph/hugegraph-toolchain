@@ -56,6 +56,7 @@ import org.apache.hugegraph.loader.util.Printer;
 import org.apache.hugegraph.mapper.load.JobManagerMapper;
 import org.apache.hugegraph.mapper.load.FileMappingMapper;
 import org.apache.hugegraph.mapper.load.LoadTaskMapper;
+import org.apache.hugegraph.options.HubbleOptions;
 import org.apache.hugegraph.service.schema.EdgeLabelService;
 import org.apache.hugegraph.service.schema.VertexLabelService;
 import org.apache.hugegraph.util.Ex;
@@ -75,13 +76,16 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
-import java.nio.file.Paths;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Collections;
 import java.util.Objects;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -127,6 +131,9 @@ public class LoadTaskService {
     private Map<Integer, LoadTask> runningTaskContainer;
     private final Object admissionLock = new Object();
     private final Set<AcceptedRun> acceptedRuns = new HashSet<>();
+    // A process-local view while a legacy dispatch failure is awaiting publication.
+    private final Map<Integer, AcceptedRun> pendingDispatchFailures =
+            Collections.synchronizedMap(new LinkedHashMap<>());
     private boolean closing;
     private final Striped<Lock> taskControls = Striped.lock(Runtime.getRuntime().availableProcessors() << 2);
 
@@ -322,6 +329,13 @@ public class LoadTaskService {
         return this.mapper.selectOne(query);
     }
 
+    public void presentDispatchStatus(LoadTask task) {
+        // Only presentation callers use the overlay, after reading an authorized row.
+        if (task.getStatus().inRunning() && this.pendingDispatchFailures.containsKey(task.getId())) {
+            task.setStatus(LoadStatus.FAILED);
+        }
+    }
+
     public List<LoadTask> listAll() {
         return this.mapper.selectList(null);
     }
@@ -368,6 +382,14 @@ public class LoadTaskService {
     public void save(LoadTask entity) {
         Integer jobId = entity.getJobId();
         Ex.check(jobId != null, "Load task has no job id");
+        if (entity.getOptions() != null && entity.getOptions().file != null) {
+            try {
+                Ex.check(!LoadTaskArtifacts.isReservedMapping(this.uploadLocation(), entity.getOptions().file),
+                         "Load task mapping location is reserved");
+            } catch (IOException failure) {
+                throw new InternalException("Failed to validate load task mapping location", failure);
+            }
+        }
         try (TaskReservation reservation = this.reserveJob(jobId)) {
             this.ensureParentExists(jobId, entity.getGraphSpace(), entity.getGraph());
             this.insertTask(entity);
@@ -439,6 +461,7 @@ public class LoadTaskService {
                 if (this.mapper.deleteById(id) != 1) {
                     throw new InternalException("entity.delete.failed", id);
                 }
+                this.deleteTaskArtifactsAfterCommit(task);
                 this.forgetRuntimeAfterCommit(id, retained);
             });
         }
@@ -480,13 +503,17 @@ public class LoadTaskService {
                      "File mapping does not belong to the load task job");
             synchronized (this.admissionLock) {
                 this.checkAcceptingLoads();
-                LoadTask task = this.buildLoadTask(connection, current, client);
+                boolean ownMapping = committedDispatches != null;
+                LoadTask task = this.buildLoadTask(connection, current, client, ownMapping);
                 try {
                     this.insertTask(task);
                     this.executeAfterCommit(task, committedDispatches);
                     return task;
                 } catch (RuntimeException | Error failure) {
                     this.closeUnscheduled(task, failure);
+                    if (ownMapping && !task.isCleanupFailed()) {
+                        this.deleteTaskArtifacts(task, failure);
+                    }
                     throw failure;
                 }
             }
@@ -521,7 +548,7 @@ public class LoadTaskService {
                             @Override
                             public void afterCompletion(int status) {
                                 if (status != STATUS_COMMITTED) {
-                                    discardRolledBack(run);
+                                    discardRolledBack(run, committedDispatches != null && status == STATUS_ROLLED_BACK);
                                 }
                             }
                         });
@@ -542,7 +569,7 @@ public class LoadTaskService {
         }
     }
 
-    private boolean markDispatchFailed(LoadTask task, Throwable cause) {
+    private void markDispatchFailed(LoadTask task, Throwable cause) {
         log.error("Failed to dispatch load task {}", task.getId(), cause);
         try {
             this.cleanupUnstarted(task);
@@ -559,51 +586,41 @@ public class LoadTaskService {
         } else {
             this.forgetRuntime(task.getId(), task);
         }
+    }
 
-        try {
-            TransactionTemplate transaction =
-                    new TransactionTemplate(this.transactionManager);
-            transaction.setPropagationBehavior(
-                    TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-            transaction.execute(status -> {
-                int updated = this.mapper.update(
-                        null, Wrappers.<LoadTask>update()
-                                      .eq("id", task.getId())
-                                      .set("load_status",
-                                           LoadStatus.FAILED.getValue()));
-                if (updated != 1) {
-                    throw new InternalException("entity.update.failed", task);
+    private void persistDispatchFailure(LoadTask task, boolean onlyRunning) {
+        TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+        transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        transaction.executeWithoutResult(status -> {
+            int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                     .eq("id", task.getId())
+                                     .eq(onlyRunning, "load_status", LoadStatus.RUNNING.getValue())
+                                     .set("load_status", LoadStatus.FAILED.getValue()));
+            if (updated != 1) {
+                if (onlyRunning) {
+                    LoadTask current = this.mapper.selectById(task.getId());
+                    if (current == null || !current.getStatus().inRunning()) {
+                        return;
+                    }
                 }
-                if (task.getJobId() == null) {
-                    return null;
-                }
-                JobManager job = this.jobManagerMapper.selectById(
-                        task.getJobId());
-                if (job == null) {
-                    return null;
-                }
-                JobStatus jobStatus = JobManagerService.statusFromChildren(this.taskListByJob(job.getId()));
-                if (job.getJobStatus() != jobStatus &&
-                    this.jobManagerMapper.update(null, Wrappers.<JobManager>update()
-                                         .eq("id", job.getId())
-                                         .set("job_status", jobStatus.getValue())
-                                         .set("update_time", HubbleUtil.nowDate())) != 1) {
-                    throw new InternalException("entity.update.failed", job);
-                }
-                return null;
-            });
-            // TransactionTemplate returns only after REQUIRES_NEW actually commits.
-            return !task.isCleanupFailed();
-        } catch (RuntimeException | Error e) {
-            // The ingest transaction is already committed. Never turn a
-            // dispatch failure into a retryable request failure.
-            if (cause != e) {
-                cause.addSuppressed(e);
+                throw new InternalException("entity.update.failed", task);
             }
-            log.error("Failed to persist dispatch failure for load task {}",
-                      task.getId(), e);
-            return false;
-        }
+            if (task.getJobId() == null) {
+                return;
+            }
+            JobManager job = this.jobManagerMapper.selectById(task.getJobId());
+            if (job == null || (onlyRunning && job.getJobStatus() != JobStatus.LOADING)) {
+                return;
+            }
+            JobStatus jobStatus = JobManagerService.statusFromChildren(this.taskListByJob(job.getId()));
+            if (job.getJobStatus() != jobStatus &&
+                this.jobManagerMapper.update(null, Wrappers.<JobManager>update()
+                                     .eq("id", job.getId())
+                                     .set("job_status", jobStatus.getValue())
+                                     .set("update_time", HubbleUtil.nowDate())) != 1) {
+                throw new InternalException("entity.update.failed", job);
+            }
+        });
     }
 
     private void execute(LoadTask task) {
@@ -613,7 +630,7 @@ public class LoadTaskService {
             try {
                 this.taskExecutor.execute(task, () -> this.complete(run));
             } catch (RuntimeException | Error failure) {
-                this.failDispatch(run, failure);
+                this.failDispatch(run, failure, false);
                 throw failure;
             }
         }
@@ -699,9 +716,12 @@ public class LoadTaskService {
         }
     }
 
-    private void discardRolledBack(AcceptedRun run) {
+    private void discardRolledBack(AcceptedRun run, boolean deleteArtifacts) {
         try {
             this.cleanupUnstarted(run.task);
+            if (deleteArtifacts) {
+                this.deleteTaskArtifacts(run.task, null);
+            }
             run.task.setFinished(true);
             run.completed.complete(null);
         } catch (RuntimeException | Error failure) {
@@ -721,7 +741,7 @@ public class LoadTaskService {
             this.runningTaskContainer.put(run.task.getId(), run.task);
             this.taskExecutor.execute(run.task, () -> this.complete(run));
         } catch (RuntimeException | Error failure) {
-            this.failDispatch(run, failure);
+            this.failDispatch(run, failure, returnAcceptedTask);
             // A legacy batch is committed. One failure must not skip the later
             // dispatch callbacks or hide the accepted task IDs from the caller.
             if (!returnAcceptedTask && failure instanceof Error) {
@@ -730,19 +750,77 @@ public class LoadTaskService {
         }
     }
 
-    private void failDispatch(AcceptedRun run, Throwable failure) {
-        boolean resolved = false;
+    private void failDispatch(AcceptedRun run, Throwable failure, boolean legacyBatch) {
+        boolean persisted = false;
+        LoadTask task = run.task;
         try {
-            resolved = this.markDispatchFailed(run.task, failure);
-        } finally {
-            if (resolved) {
-                // The request still receives its dispatch error, but native
-                // cleanup and its committed FAILED marker need no recovery.
-                run.completed.complete(null);
-            } else {
-                run.completed.completeExceptionally(failure);
+            this.markDispatchFailed(task, failure);
+            if (legacyBatch) {
+                synchronized (this.admissionLock) {
+                    this.pendingDispatchFailures.put(task.getId(), run);
+                }
             }
-            this.release(run);
+            try {
+                this.persistDispatchFailure(task, legacyBatch);
+                persisted = true;
+            } catch (RuntimeException | Error e) {
+                // Dispatch failed after admission committed. Do not make the batch retryable.
+                if (failure != e) {
+                    failure.addSuppressed(e);
+                }
+                log.error("Failed to persist dispatch failure for load task {}", task.getId(), e);
+            }
+        } finally {
+            synchronized (this.admissionLock) {
+                if (persisted && legacyBatch) {
+                    this.pendingDispatchFailures.remove(task.getId(), run);
+                }
+                if (persisted && !task.isCleanupFailed()) {
+                    run.completed.complete(null);
+                } else {
+                    run.completed.completeExceptionally(failure);
+                }
+                this.release(run);
+            }
+        }
+    }
+
+    @Scheduled(fixedDelay = 5 * 1000, scheduler = "maintenanceScheduler")
+    public void retryDispatchFailure() {
+        AcceptedRun run;
+        synchronized (this.admissionLock) {
+            if (this.closing) {
+                return;
+            }
+        }
+        synchronized (this.pendingDispatchFailures) {
+            if (this.pendingDispatchFailures.isEmpty()) {
+                return;
+            }
+            // Rotate one candidate per tick so a persistent error cannot starve other jobs.
+            run = this.pendingDispatchFailures.values().iterator().next();
+            this.pendingDispatchFailures.remove(run.task.getId());
+            this.pendingDispatchFailures.put(run.task.getId(), run);
+        }
+        try (TaskReservation reservation = this.tryReserveJob(run.task.getJobId())) {
+            if (reservation == null) {
+                return;
+            }
+            synchronized (this.admissionLock) {
+                if (this.closing || this.pendingDispatchFailures.get(run.task.getId()) != run ||
+                    !run.completed.isCompletedExceptionally()) {
+                    return;
+                }
+            }
+            this.persistDispatchFailure(run.task, true);
+            synchronized (this.admissionLock) {
+                this.pendingDispatchFailures.remove(run.task.getId(), run);
+                if (!run.task.isCleanupFailed()) {
+                    this.acceptedRuns.remove(run);
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("Dispatch failure for load task {} is still pending", run.task.getId(), e);
         }
     }
 
@@ -1026,17 +1104,27 @@ public class LoadTaskService {
         }
     }
 
-    public String readLoadFailedReason(FileMapping mapping) {
+    public String readLoadFailedReason(LoadTask task, FileMapping mapping) {
         if (mapping == null) {
             return NO_ERROR_FILE_REASON;
         }
         String path = mapping.getPath();
         File parentDir = FileUtils.getFile(path).getParentFile();
-        File failureDataDir = FileUtils.getFile(parentDir, "mapping",
-                                                "failure-data");
+        Path owned = this.ownedMappingDirectory(task);
+        if (owned != null) {
+            parentDir = owned.toFile();
+        }
+        File mappingResults = new File(parentDir, "mapping");
+        File failureDataDir = new File(mappingResults, "failure-data");
+        if (owned != null && (Files.isSymbolicLink(mappingResults.toPath()) ||
+                             Files.isSymbolicLink(failureDataDir.toPath()))) {
+            return NO_ERROR_FILE_REASON;
+        }
         // list error data file
         File[] errorFiles = failureDataDir.listFiles((dir, name) -> {
-            return name.endsWith("error");
+            File candidate = new File(dir, name);
+            return name.endsWith("error") && candidate.isFile() &&
+                   (owned == null || !Files.isSymbolicLink(candidate.toPath()));
         });
         if (errorFiles == null || errorFiles.length == 0) {
             return NO_ERROR_FILE_REASON;
@@ -1267,31 +1355,95 @@ public class LoadTaskService {
         }
     }
 
-    private LoadTask buildLoadTask(GraphConnection connection,
-                                   FileMapping fileMapping, HugeClient client) {
+    private LoadTask buildLoadTask(GraphConnection connection, FileMapping fileMapping,
+                                   HugeClient client, boolean ownMapping) {
+        Path directory = null;
         try {
             LoadOptions options = this.buildLoadOptions(connection, fileMapping);
             // NOTE: For simplicity, one file corresponds to one import task
             LoadMapping mapping = this.buildLoadMapping(connection, fileMapping,
                                                         client);
-            this.bindMappingToOptions(options, mapping, fileMapping.getPath());
+            if (ownMapping) {
+                directory = LoadTaskArtifacts.create(this.uploadLocation(), fileMapping.getJobId(),
+                                                     fileMapping.getId());
+            }
+            this.bindMappingToOptions(options, mapping, directory == null ?
+                                      Path.of(fileMapping.getPath()).toAbsolutePath().getParent() : directory);
             return new LoadTask(options, connection, fileMapping);
-        } catch (Exception e) {
-            Throwable rootCause = Ex.rootCause(e);
-            throw new ExternalException("load.build-task.failed", rootCause);
+        } catch (Exception | Error failure) {
+            if (directory != null) {
+                try {
+                    LoadTaskArtifacts.delete(directory);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            if (failure instanceof Error) {
+                throw (Error) failure;
+            }
+            throw new ExternalException("load.build-task.failed", Ex.rootCause(failure));
         }
     }
 
     private void bindMappingToOptions(LoadOptions options, LoadMapping mapping,
-                                      String fileMappingPath) {
-        String parentDir = new File(fileMappingPath).getParentFile()
-                                                    .getAbsolutePath();
-        String mappingPath = Paths.get(parentDir, Constant.MAPPING_FILE_NAME)
-                                  .toString();
+                                      Path directory) {
+        String mappingPath = directory.resolve(Constant.MAPPING_FILE_NAME).toString();
         MappingUtil.write(mapping, mappingPath);
         log.info("Convert mapping file successfuly, stored at {}", mappingPath);
         // NOTE: HugeGraphLoader need specified mapping file(on disk)
         options.file = mappingPath;
+    }
+
+    private String uploadLocation() {
+        return this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION);
+    }
+
+    private Path ownedMappingDirectory(LoadTask task) {
+        try {
+            return LoadTaskArtifacts.ownedDirectory(this::uploadLocation, task);
+        } catch (IOException | InvalidPathException failure) {
+            log.warn("Could not identify artifacts for load task {}", task.getId(), failure);
+            return null;
+        }
+    }
+
+    private void deleteTaskArtifacts(LoadTask task, Throwable originalFailure) {
+        Path directory = this.ownedMappingDirectory(task);
+        if (directory == null) {
+            return;
+        }
+        this.deleteTaskArtifacts(directory, task.getId(), originalFailure);
+    }
+
+    private void deleteTaskArtifacts(Path directory, Integer taskId, Throwable originalFailure) {
+        try {
+            LoadTaskArtifacts.delete(directory);
+        } catch (IOException failure) {
+            if (originalFailure != null) {
+                originalFailure.addSuppressed(failure);
+            }
+            log.warn("Could not remove artifacts for load task {}", taskId, failure);
+        }
+    }
+
+    private void deleteTaskArtifactsAfterCommit(LoadTask task) {
+        if (task == null) {
+            return;
+        }
+        Path directory = this.ownedMappingDirectory(task);
+        if (directory == null) {
+            return;
+        }
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            this.deleteTaskArtifacts(directory, task.getId(), null);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                deleteTaskArtifacts(directory, task.getId(), null);
+            }
+        });
     }
 
     private LoadOptions buildLoadOptions(GraphConnection connection,

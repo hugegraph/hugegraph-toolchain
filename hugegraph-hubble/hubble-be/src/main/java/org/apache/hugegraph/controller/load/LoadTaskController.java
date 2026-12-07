@@ -84,7 +84,9 @@ public class LoadTaskController extends BaseController {
                                               required = false,
                                               defaultValue = "10")
                                 int pageSize) {
-        return this.service.list(graphSpace, graph, jobId, pageNo, pageSize);
+        IPage<LoadTask> tasks = this.service.list(graphSpace, graph, jobId, pageNo, pageSize);
+        tasks.getRecords().forEach(this.service::presentDispatchStatus);
+        return tasks;
     }
 
     @GetMapping("ids")
@@ -92,7 +94,9 @@ public class LoadTaskController extends BaseController {
                                @PathVariable("graph") String graph,
                                @PathVariable("jobId") int jobId,
                                @RequestParam("task_ids") List<Integer> taskIds) {
-        return this.service.list(graphSpace, graph, jobId, taskIds);
+        List<LoadTask> tasks = this.service.list(graphSpace, graph, jobId, taskIds);
+        tasks.forEach(this.service::presentDispatchStatus);
+        return tasks;
     }
 
     @GetMapping("{id}")
@@ -104,6 +108,7 @@ public class LoadTaskController extends BaseController {
         if (task == null) {
             throw new ExternalException("load.task.not-exist.id", id);
         }
+        this.service.presentDispatchStatus(task);
         return task;
     }
 
@@ -256,7 +261,7 @@ public class LoadTaskController extends BaseController {
          */
         String reason = mapping == null ?
                         LoadTaskService.NO_ERROR_FILE_REASON :
-                        this.service.readLoadFailedReason(mapping);
+                        this.service.readLoadFailedReason(task, mapping);
         return Response.builder()
                        .status(Constant.STATUS_OK)
                        .data(reason)

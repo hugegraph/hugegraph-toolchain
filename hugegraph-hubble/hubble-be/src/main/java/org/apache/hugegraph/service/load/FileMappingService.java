@@ -502,7 +502,8 @@ public class FileMappingService {
         Path uploadRootPath = this.normalizePath(new File(
                 this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
         Path targetPath = this.normalizePath(file);
-        if (!targetPath.startsWith(uploadRootPath)) {
+        if (!targetPath.startsWith(uploadRootPath) ||
+            LoadTaskArtifacts.isReservedSource(uploadRootPath, targetPath)) {
             throw new InternalException("load.upload.file.path.outside-root",
                                         targetPath, uploadRootPath);
         }

@@ -424,6 +424,7 @@ public class IngestController extends BaseController {
         List<LoadTask> pageData = tasks.subList(fromIndex, toIndex);
 
         List<JobVO> records = pageData.stream().map(t -> {
+            loadTaskService.presentDispatchStatus(t);
             JobVO vo = new JobVO();
             vo.jobId = t.getId();
             vo.taskId = t.getJobId();
@@ -463,6 +464,7 @@ public class IngestController extends BaseController {
                            .message("Job not found: " + id).build();
         }
         this.requireLoadTaskAccess(task);
+        loadTaskService.presentDispatchStatus(task);
         return Response.builder().status(Constant.STATUS_OK).data(task).build();
     }
 

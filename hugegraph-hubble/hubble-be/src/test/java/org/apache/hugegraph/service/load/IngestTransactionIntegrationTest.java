@@ -20,6 +20,9 @@ package org.apache.hugegraph.service.load;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -93,6 +96,7 @@ import org.apache.hugegraph.handler.LoadTaskExecutor;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.executor.LoadContext;
+import org.apache.hugegraph.loader.util.LoadUtil;
 import org.apache.hugegraph.options.HubbleOptions;
 import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.service.schema.EdgeLabelService;
@@ -268,6 +272,103 @@ public class IngestTransactionIntegrationTest {
         this.assertLegacyBatchDispatchOutcome(true);
     }
 
+    @Test
+    public void testLegacyBatchShowsFailedChildWhileFailureWriteIsUnavailable() throws Exception {
+        this.assertLegacyDispatchFailureRecovery(false);
+    }
+
+    @Test
+    public void testLegacyBatchPersistsFailedChildWhenFailureWriteRecovers() throws Exception {
+        this.assertLegacyDispatchFailureRecovery(true);
+    }
+
+    private void assertLegacyDispatchFailureRecovery(boolean recover) throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping rejected = this.persistedMapping(job.getId(), "rejected.csv");
+        FileMapping accepted = this.persistedMapping(job.getId(), "accepted.csv");
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_failed_marker CHECK (file_id <> " +
+                          rejected.getId() + " OR load_status <> " + LoadStatus.FAILED.getValue() + ")");
+        int rejectedId;
+        try {
+            this.executor.onDispatch(task -> {
+                if (rejected.getId().equals(task.getFileId())) {
+                    throw new AssertionError("test first executor dispatch fails before FAILED marker write");
+                }
+            });
+            ResultActions response = mvc.perform(post(endpoint + "/start")
+                                        .param("file_mapping_ids", rejected.getId().toString(),
+                                               accepted.getId().toString()))
+                                        .andExpect(status().isOk())
+                                        .andExpect(jsonPath("$.length()").value(2))
+                                        .andExpect(jsonPath("$[0].status").value("FAILED"));
+            List<LoadTask> rows = this.taskService.taskListByJob(job.getId());
+            rejectedId = rows.stream().filter(task -> rejected.getId().equals(task.getFileId()))
+                             .findFirst().orElseThrow().getId();
+            int acceptedId = rows.stream().filter(task -> accepted.getId().equals(task.getFileId()))
+                                 .findFirst().orElseThrow().getId();
+            response.andExpect(jsonPath("$[0].id").value(rejectedId))
+                    .andExpect(jsonPath("$[1].id").value(acceptedId));
+            Assert.assertEquals(2, this.executor.executions());
+            Assert.assertNull(this.taskService.retainedTask(rejectedId));
+            LoadTask sibling = this.taskService.retainedTask(acceptedId);
+            Assert.assertNotNull(sibling);
+            this.executor.complete(sibling);
+
+            if (!recover) {
+                this.taskService.retryDispatchFailure();
+                // Public reads report the terminal dispatch result without changing control's durable view.
+                mvc.perform(get(endpoint + "/" + rejectedId)).andExpect(status().isOk())
+                   .andExpect(jsonPath("$.status").value("FAILED"));
+                mvc.perform(get(endpoint + "/ids").param("task_ids", String.valueOf(rejectedId)))
+                   .andExpect(status().isOk()).andExpect(jsonPath("$[0].status").value("FAILED"));
+                mvc.perform(get(endpoint)).andExpect(status().isOk())
+                   .andExpect(jsonPath("$.records[?(@.id == " + rejectedId + ")].status")
+                              .value(org.hamcrest.Matchers.contains("FAILED")));
+                MockMvc ingest = this.ingestReadEndpoint();
+                ingest.perform(get(Constant.API_VERSION + "ingest/jobs/" + rejectedId))
+                      .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("FAILED"));
+                ingest.perform(get(Constant.API_VERSION + "ingest/jobs/list")
+                               .param("taskid", job.getId().toString()))
+                      .andExpect(status().isOk())
+                      .andExpect(jsonPath("$.data.records[?(@.job_id == " + rejectedId + ")].job_status")
+                                 .value(org.hamcrest.Matchers.contains("FAILED")));
+                Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(rejectedId).getStatus());
+                Assert.assertThrows(AssertionError.class, () -> this.taskService.remove(rejectedId));
+                // Do not overwrite a newer durable state when the original marker can finally be written.
+                this.jdbc.update("UPDATE load_task SET load_status = ? WHERE id = ?",
+                                 LoadStatus.STOPPED.getValue(), rejectedId);
+            } else {
+                Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(rejectedId).getStatus());
+            }
+        } finally {
+            this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_failed_marker");
+            this.taskService.retryDispatchFailure();
+        }
+        Assert.assertEquals(recover ? LoadStatus.FAILED : LoadStatus.STOPPED,
+                            this.taskService.get(rejectedId).getStatus());
+        this.taskService.remove(rejectedId);
+        Assert.assertNull(this.taskService.get(rejectedId));
+    }
+
+    private MockMvc ingestReadEndpoint() {
+        IngestController controller = new IngestController() {
+            @Override
+            protected HugeClient authClient(String graphSpace, String graph) {
+                return null;
+            }
+
+            @Override
+            protected void requireGraphSpaceAccess(HugeClient client, String graphSpace) {
+                Assert.assertEquals("DEFAULT", graphSpace);
+            }
+        };
+        ReflectionTestUtils.setField(controller, "loadTaskService", this.taskService);
+        ReflectionTestUtils.setField(controller, "jobManagerService", this.jobService);
+        return MockMvcBuilders.standaloneSetup(controller).build();
+    }
+
     private void assertLegacyBatchDispatchOutcome(boolean earlyError) throws Exception {
         JobManager job = this.saveLegacyJob();
         FileMapping first = this.persistedMapping(job.getId(), "first.csv");
@@ -332,14 +433,22 @@ public class IngestTransactionIntegrationTest {
     @Test
     public void testLegacyBatchFailedSecondInsertRollsBackNativeLoaders() throws Exception {
         JobManager job = this.saveLegacyJob();
-        FileMapping first = this.persistedNativeMapping(job.getId(), "first.csv");
-        FileMapping second = this.persistedNativeMapping(job.getId(), "second.csv");
+        Path artifactRoot = this.temporaryMappingArtifactRoot();
+        Path directory = this.nativeFolder.newFolder().toPath();
+        Path sharedMapping = directory.resolve(Constant.MAPPING_FILE_NAME);
+        String sentinel = "{\"previous\":\"existing import mapping\"}";
+        Files.writeString(sharedMapping, sentinel);
+        Path source = Files.writeString(directory.resolve("people.csv"), "name\nexample\n");
+        FileMapping first = this.persistedNativeMapping(job.getId(), "first.csv", source);
+        FileMapping second = this.persistedNativeMapping(job.getId(), "second.csv", source);
         String endpoint = this.legacyTaskPath(job.getId());
         MockMvc mvc = this.loadTaskEndpoint();
         this.taskService.useNativeStart(true);
         this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_second_mapping CHECK (file_id <> " +
                           second.getId() + ")");
-        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+        List<Path> snapshots = new ArrayList<>();
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, arguments) -> snapshots.add(Path.of(((LoadOptions) arguments.arguments().get(0)).file)))) {
             Throwable failure = Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/start")
                     .param("file_mapping_ids", first.getId().toString(), second.getId().toString())));
             while (failure.getCause() != null) {
@@ -352,9 +461,91 @@ public class IngestTransactionIntegrationTest {
             Assert.assertEquals(0, this.executor.executions());
             Assert.assertEquals(JobStatus.SETTING, this.jobService.get(job.getId()).getJobStatus());
             loaders.constructed().forEach(loader -> Mockito.verify(loader).shutdown());
+            Assert.assertEquals(sentinel, Files.readString(sharedMapping));
+            Assert.assertEquals("name\nexample\n", Files.readString(source));
+            Assert.assertEquals(2, snapshots.size());
+            for (Path snapshot : snapshots) {
+                Assert.assertTrue(snapshot.startsWith(artifactRoot));
+                Assert.assertFalse("Rolled-back task still owns a snapshot", Files.exists(snapshot.getParent()));
+            }
         } finally {
             this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_second_mapping");
         }
+    }
+
+    @Test
+    public void testLegacyBatchStoresPerTaskMappingAndFailureReasonForSharedSource() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path artifactRoot = this.temporaryMappingArtifactRoot();
+        Path directory = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(directory.resolve("people.csv"), "name\nexample\n");
+        FileMapping first = this.persistedNativeMapping(job.getId(), "first.csv", source);
+        FileMapping second = this.persistedNativeMapping(job.getId(), "second.csv", source);
+        first.getFileSetting().setColumnNames(List.of("first-header"));
+        second.getFileSetting().setColumnNames(List.of("second-header"));
+        this.mappingService.update(first);
+        this.mappingService.update(second);
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+
+        List<String> runtimePaths = new ArrayList<>();
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, arguments) -> runtimePaths.add(((LoadOptions) arguments.arguments().get(0)).file))) {
+            mvc.perform(post(endpoint + "/start")
+                       .param("file_mapping_ids", first.getId().toString(), second.getId().toString()))
+               .andExpect(status().isOk())
+               .andExpect(jsonPath("$.length()").value(2));
+            List<LoadTask> tasks = this.taskService.taskListByJob(job.getId());
+            LoadTask firstTask = tasks.stream().filter(task -> first.getId().equals(task.getFileId()))
+                                      .findFirst().orElseThrow();
+            LoadTask secondTask = tasks.stream().filter(task -> second.getId().equals(task.getFileId()))
+                                       .findFirst().orElseThrow();
+            Path firstSnapshot = Path.of(firstTask.getOptions().file);
+            Path secondSnapshot = Path.of(secondTask.getOptions().file);
+            Assert.assertFalse(firstSnapshot.equals(secondSnapshot));
+            Assert.assertTrue(firstSnapshot.startsWith(artifactRoot) && secondSnapshot.startsWith(artifactRoot));
+            Assert.assertTrue(Files.readString(firstSnapshot).contains("first-header"));
+            Assert.assertTrue(Files.readString(secondSnapshot).contains("second-header"));
+            Assert.assertEquals(LoadStatus.FAILED, firstTask.getStatus());
+            Assert.assertEquals(LoadStatus.RUNNING, secondTask.getStatus());
+            Assert.assertEquals(List.of(firstSnapshot.toString(), secondSnapshot.toString()), runtimePaths);
+            writeMappingFailureReason(firstTask.getOptions(), "first task failure");
+            writeMappingFailureReason(secondTask.getOptions(), "second task failure");
+            mvc.perform(get(endpoint + "/" + firstTask.getId() + "/reason"))
+               .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("first task failure"));
+            mvc.perform(get(endpoint + "/" + secondTask.getId() + "/reason"))
+               .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("second task failure"));
+
+            mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                       .param("task_id", firstTask.getId().toString()))
+               .andExpect(status().isOk());
+            Assert.assertEquals(3, loaders.constructed().size());
+            Assert.assertEquals(firstSnapshot.toString(), runtimePaths.get(2));
+            LoadTask retried = this.taskService.get(firstTask.getId());
+            Assert.assertEquals(LoadStatus.RUNNING, retried.getStatus());
+            Assert.assertEquals(firstSnapshot.toString(), retried.getOptions().file);
+
+            secondTask.getOptions().file = directory.resolve(Constant.MAPPING_FILE_NAME).toString();
+            this.taskService.update(secondTask);
+            writeMappingFailureReason(secondTask.getOptions(), "historical shared failure");
+            mvc.perform(get(endpoint + "/" + secondTask.getId() + "/reason"))
+               .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("historical shared failure"));
+
+            this.stopOnNativeSignal(this.taskService.retainedTask(firstTask.getId()));
+            mvc.perform(post(endpoint + "/stop").param("task_id", firstTask.getId().toString()))
+               .andExpect(status().isOk());
+            mvc.perform(delete(endpoint + "/" + firstTask.getId())).andExpect(status().isOk());
+            Assert.assertFalse(Files.exists(firstSnapshot.getParent()));
+            Assert.assertTrue(Files.exists(secondSnapshot));
+            Assert.assertEquals("name\nexample\n", Files.readString(source));
+        }
+    }
+
+    private static void writeMappingFailureReason(LoadOptions options, String reason) throws Exception {
+        Path failures = Files.createDirectories(Path.of(LoadUtil.getStructDirPrefix(options), "failure-data"));
+        Files.writeString(failures.resolve("1.error"), reason);
     }
 
     @Test
@@ -1290,13 +1481,19 @@ public class IngestTransactionIntegrationTest {
                jobId + "/load-tasks";
     }
 
-    private FileMapping persistedNativeMapping(int jobId, String name) throws Exception {
+    private FileMapping persistedNativeMapping(int jobId, String name, Path source) {
         FileMapping mapping = this.mapping();
         mapping.setJobId(jobId);
         mapping.setName(name);
-        mapping.setPath(this.nativeFolder.newFolder().toPath().resolve(name).toString());
+        mapping.setPath(source.toString());
         this.mappingService.save(mapping);
         return mapping;
+    }
+
+    private Path temporaryMappingArtifactRoot() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath().toRealPath();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(root.toString());
+        return root.resolve("load-task-mappings");
     }
 
     @Test
