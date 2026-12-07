@@ -56,6 +56,7 @@ import org.apache.hugegraph.loader.util.Printer;
 import org.apache.hugegraph.mapper.load.JobManagerMapper;
 import org.apache.hugegraph.mapper.load.FileMappingMapper;
 import org.apache.hugegraph.mapper.load.LoadTaskMapper;
+import org.apache.hugegraph.options.HubbleOptions;
 import org.apache.hugegraph.service.schema.EdgeLabelService;
 import org.apache.hugegraph.service.schema.VertexLabelService;
 import org.apache.hugegraph.util.Ex;
@@ -75,7 +76,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
-import java.nio.file.Paths;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -319,6 +322,7 @@ public class LoadTaskService {
     public void save(LoadTask entity) {
         Integer jobId = entity.getJobId();
         Ex.check(jobId != null, "Load task has no job id");
+        Ex.check(!this.hasReservedMapping(entity), "Load task mapping location is reserved");
         try (TaskReservation reservation = this.reserveJob(jobId)) {
             this.ensureParentExists(jobId, entity.getGraphSpace(), entity.getGraph());
             this.insertTask(entity);
@@ -391,6 +395,7 @@ public class LoadTaskService {
                     throw new InternalException("entity.delete.failed", id);
                 }
                 this.forgetRuntimeAfterCommit(id, retained);
+                this.deleteTaskArtifactsAfterCommit(task);
             });
         }
     }
@@ -409,6 +414,16 @@ public class LoadTaskService {
 
     public LoadTask start(GraphConnection connection, FileMapping fileMapping,
                           HugeClient client) {
+        return this.start(connection, fileMapping, client, false);
+    }
+
+    public LoadTask startIngest(GraphConnection connection, FileMapping fileMapping,
+                               HugeClient client) {
+        return this.start(connection, fileMapping, client, true);
+    }
+
+    private LoadTask start(GraphConnection connection, FileMapping fileMapping,
+                           HugeClient client, boolean ownMapping) {
         synchronized (this.admissionLock) {
             this.checkAcceptingLoads();
         }
@@ -426,13 +441,16 @@ public class LoadTaskService {
                      "File mapping does not belong to the load task job");
             synchronized (this.admissionLock) {
                 this.checkAcceptingLoads();
-                LoadTask task = this.buildLoadTask(connection, current, client);
+                LoadTask task = this.buildLoadTask(connection, current, client, ownMapping);
                 try {
                     this.insertTask(task);
                     this.executeAfterCommit(task);
                     return task;
                 } catch (RuntimeException | Error failure) {
                     this.closeUnscheduled(task, failure);
+                    if (!task.isCleanupFailed()) {
+                        this.deleteTaskArtifacts(task, failure);
+                    }
                     throw failure;
                 }
             }
@@ -457,7 +475,7 @@ public class LoadTaskService {
                             @Override
                             public void afterCompletion(int status) {
                                 if (status != STATUS_COMMITTED) {
-                                    discardRolledBack(run);
+                                    discardRolledBack(run, status == STATUS_ROLLED_BACK);
                                 }
                             }
                         });
@@ -633,9 +651,12 @@ public class LoadTaskService {
         }
     }
 
-    private void discardRolledBack(AcceptedRun run) {
+    private void discardRolledBack(AcceptedRun run, boolean confirmedRollback) {
         try {
             this.cleanupUnstarted(run.task);
+            if (confirmedRollback) {
+                this.deleteTaskArtifacts(run.task, null);
+            }
             run.task.setFinished(true);
             run.completed.complete(null);
         } catch (RuntimeException | Error failure) {
@@ -958,18 +979,23 @@ public class LoadTaskService {
         }
     }
 
-    public String readLoadFailedReason(FileMapping mapping) {
+    public String readLoadFailedReason(LoadTask task, FileMapping mapping) {
         if (mapping == null) {
             return NO_ERROR_FILE_REASON;
         }
-        String path = mapping.getPath();
-        File parentDir = FileUtils.getFile(path).getParentFile();
-        File failureDataDir = FileUtils.getFile(parentDir, "mapping",
-                                                "failure-data");
-        // list error data file
-        File[] errorFiles = failureDataDir.listFiles((dir, name) -> {
-            return name.endsWith("error");
-        });
+        Path owned = this.ownedMappingDirectory(task);
+        if (owned == null && this.hasReservedMapping(task)) {
+            return NO_ERROR_FILE_REASON;
+        }
+        File parentDir = owned == null ? new File(mapping.getPath()).getParentFile() : owned.toFile();
+        File mappingResults = new File(parentDir, "mapping");
+        File failureDataDir = new File(mappingResults, "failure-data");
+        if (owned != null && (Files.isSymbolicLink(mappingResults.toPath()) ||
+                             Files.isSymbolicLink(failureDataDir.toPath()))) {
+            return NO_ERROR_FILE_REASON;
+        }
+        File[] errorFiles = failureDataDir.listFiles(file -> file.getName().endsWith("error") &&
+                file.isFile() && (owned == null || !Files.isSymbolicLink(file.toPath())));
         if (errorFiles == null || errorFiles.length == 0) {
             return NO_ERROR_FILE_REASON;
         }
@@ -1199,31 +1225,110 @@ public class LoadTaskService {
         }
     }
 
-    private LoadTask buildLoadTask(GraphConnection connection,
-                                   FileMapping fileMapping, HugeClient client) {
+    private LoadTask buildLoadTask(GraphConnection connection, FileMapping fileMapping,
+                                   HugeClient client, boolean ownMapping) {
+        Path directory = null;
         try {
             LoadOptions options = this.buildLoadOptions(connection, fileMapping);
             // NOTE: For simplicity, one file corresponds to one import task
             LoadMapping mapping = this.buildLoadMapping(connection, fileMapping,
                                                         client);
-            this.bindMappingToOptions(options, mapping, fileMapping.getPath());
+            if (ownMapping) {
+                directory = LoadTaskArtifacts.create(this.uploadLocation(), fileMapping.getJobId(),
+                                                     fileMapping.getId());
+            }
+            this.bindMappingToOptions(options, mapping, directory == null ?
+                                      Path.of(fileMapping.getPath()).toAbsolutePath().getParent() : directory);
             return new LoadTask(options, connection, fileMapping);
-        } catch (Exception e) {
-            Throwable rootCause = Ex.rootCause(e);
-            throw new ExternalException("load.build-task.failed", rootCause);
+        } catch (Exception | Error failure) {
+            if (directory != null) {
+                try {
+                    LoadTaskArtifacts.delete(directory);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            if (failure instanceof Error) {
+                throw (Error) failure;
+            }
+            throw new ExternalException("load.build-task.failed", Ex.rootCause(failure));
         }
     }
 
     private void bindMappingToOptions(LoadOptions options, LoadMapping mapping,
-                                      String fileMappingPath) {
-        String parentDir = new File(fileMappingPath).getParentFile()
-                                                    .getAbsolutePath();
-        String mappingPath = Paths.get(parentDir, Constant.MAPPING_FILE_NAME)
-                                  .toString();
+                                      Path directory) {
+        String mappingPath = directory.resolve(Constant.MAPPING_FILE_NAME).toString();
         MappingUtil.write(mapping, mappingPath);
         log.info("Convert mapping file successfuly, stored at {}", mappingPath);
         // NOTE: HugeGraphLoader need specified mapping file(on disk)
         options.file = mappingPath;
+    }
+
+    private String uploadLocation() {
+        return this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION);
+    }
+
+    private Path ownedMappingDirectory(LoadTask task) {
+        if (task == null) {
+            return null;
+        }
+        try {
+            return LoadTaskArtifacts.ownedDirectory(this::uploadLocation, task);
+        } catch (IOException | InvalidPathException failure) {
+            log.warn("Could not identify artifacts for load task {}", task.getId(), failure);
+            return null;
+        }
+    }
+
+    private boolean hasReservedMapping(LoadTask task) {
+        if (task == null || task.getOptions() == null || task.getOptions().file == null) {
+            return false;
+        }
+        try {
+            return LoadTaskArtifacts.isReservedMapping(this.uploadLocation(), task.getOptions().file);
+        } catch (IOException | InvalidPathException e) {
+            log.warn("Could not resolve the mapping for load task {}", task.getId(), e);
+            return true;
+        }
+    }
+
+    private void deleteTaskArtifacts(LoadTask task, Throwable originalFailure) {
+        Path directory = this.ownedMappingDirectory(task);
+        if (directory == null) {
+            return;
+        }
+        this.deleteTaskArtifacts(directory, task.getId(), originalFailure);
+    }
+
+    private void deleteTaskArtifacts(Path directory, Integer taskId, Throwable originalFailure) {
+        try {
+            LoadTaskArtifacts.delete(directory);
+        } catch (IOException failure) {
+            if (originalFailure != null) {
+                originalFailure.addSuppressed(failure);
+            }
+            log.warn("Could not remove artifacts for load task {}", taskId, failure);
+        }
+    }
+
+    private void deleteTaskArtifactsAfterCommit(LoadTask task) {
+        if (task == null) {
+            return;
+        }
+        Path directory = this.ownedMappingDirectory(task);
+        if (directory == null) {
+            return;
+        }
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            this.deleteTaskArtifacts(directory, task.getId(), null);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                deleteTaskArtifacts(directory, task.getId(), null);
+            }
+        });
     }
 
     private LoadOptions buildLoadOptions(GraphConnection connection,

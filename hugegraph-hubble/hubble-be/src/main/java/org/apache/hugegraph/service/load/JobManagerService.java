@@ -212,7 +212,7 @@ public class JobManagerService {
         this.save(job);
         mapping.setJobId(job.getId());
         this.fileMappingService.save(mapping);
-        return this.taskService.start(connection, mapping, client);
+        return this.taskService.startIngest(connection, mapping, client);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)

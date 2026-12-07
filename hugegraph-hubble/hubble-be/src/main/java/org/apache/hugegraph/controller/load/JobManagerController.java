@@ -210,7 +210,7 @@ public class JobManagerController extends BaseController {
                     // still references its file id
                     reason = LoadTaskService.NO_ERROR_FILE_REASON;
                 } else {
-                    reason = this.taskService.readLoadFailedReason(mapping);
+                    reason = this.taskService.readLoadFailedReason(task, mapping);
                 }
             }
             reasonResult.setTaskId(task.getId());

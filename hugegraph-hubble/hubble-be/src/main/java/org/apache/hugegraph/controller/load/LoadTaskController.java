@@ -307,7 +307,7 @@ public class LoadTaskController extends BaseController {
          */
         String reason = mapping == null ?
                         LoadTaskService.NO_ERROR_FILE_REASON :
-                        this.service.readLoadFailedReason(mapping);
+                        this.service.readLoadFailedReason(task, mapping);
         return Response.builder()
                        .status(Constant.STATUS_OK)
                        .data(reason)
