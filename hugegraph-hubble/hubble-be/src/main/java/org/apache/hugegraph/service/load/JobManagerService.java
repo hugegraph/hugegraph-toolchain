@@ -214,8 +214,24 @@ public class JobManagerService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void save(JobManager entity) {
-        if (this.mapper.insert(entity) != 1) {
-            throw new InternalException("entity.insert.failed", entity);
+        boolean generatedId = entity.getId() == null;
+        while (true) {
+            if (this.mapper.insert(entity) != 1) {
+                throw new InternalException("entity.insert.failed", entity);
+            }
+            if (!generatedId) {
+                return;
+            }
+            int jobId = entity.getId();
+            // A deleted job may still have children, or a writer holding its reservation.
+            try (LoadTaskService.TaskReservation reservation = this.taskService.tryReserveJob(jobId)) {
+                if (reservation != null && !this.taskService.hasTasksForJob(jobId) &&
+                    !this.fileMappingService.hasMappingsForJob(jobId)) {
+                    return;
+                }
+            }
+            this.remove(jobId);
+            entity.setId(null);
         }
     }
 

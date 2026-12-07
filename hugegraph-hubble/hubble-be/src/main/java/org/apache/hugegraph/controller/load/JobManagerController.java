@@ -97,6 +97,8 @@ public class JobManagerController extends BaseController {
             if (this.service.getTask(entity.getJobName(), graphSpace, graph) != null) {
                 throw new InternalException("job.manager.job-name.repeated");
             }
+            // Allocate a new identity so creation cannot reattach deleted jobs' tasks.
+            entity.setId(null);
             entity.setGraphSpace(graphSpace);
             entity.setGraph(graph);
             entity.setJobStatus(JobStatus.DEFAULT);

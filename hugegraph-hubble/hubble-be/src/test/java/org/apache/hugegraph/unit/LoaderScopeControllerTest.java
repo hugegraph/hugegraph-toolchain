@@ -65,6 +65,21 @@ public class LoaderScopeControllerTest {
     }
 
     @Test
+    public void testJobCreateAllocatesNewIdentity() {
+        JobManagerService service = Mockito.mock(JobManagerService.class);
+        JobManager entity = JobManager.builder().id(7).jobName("task_1").build();
+        JobManagerController controller = new TestJobManagerController(service);
+        Mockito.doAnswer(invocation -> {
+            JobManager created = invocation.getArgument(0);
+            org.junit.Assert.assertNull(created.getId());
+            created.setId(8);
+            return null;
+        }).when(service).save(entity);
+
+        org.junit.Assert.assertEquals(Integer.valueOf(8), controller.create("space-a", "graph-a", entity).getId());
+    }
+
+    @Test
     public void testJobLookupUsesGraphScope() {
         JobManagerService service = Mockito.mock(JobManagerService.class);
         JobManager expected = new JobManager();

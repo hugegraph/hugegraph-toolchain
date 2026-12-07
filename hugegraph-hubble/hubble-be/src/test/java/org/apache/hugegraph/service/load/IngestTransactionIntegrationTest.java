@@ -1006,6 +1006,127 @@ public class IngestTransactionIntegrationTest {
     }
 
     @Test
+    public void testGeneratedJobIdSkipsDetachedChildren() {
+        this.executor.reject(true);
+        LoadTask detached = this.jobService.createIngestTask(
+                this.job(), this.mapping(), this.connection(), this.client());
+        JobManager uploadsOnly = this.job();
+        uploadsOnly.setJobName("uploads-only");
+        this.jobService.save(uploadsOnly);
+        FileMapping detachedUpload = this.persistedMapping(uploadsOnly.getId(), "upload.csv");
+        this.jobService.removeByGraph("DEFAULT", "hugegraph");
+
+        // Reproduce automatic IDs colliding with IDs explicitly assigned by an older version.
+        this.jdbc.execute("ALTER TABLE job_manager ALTER COLUMN id RESTART WITH " + detached.getJobId());
+        JobManager next = this.saveLegacyJob();
+
+        Assert.assertNotEquals(detached.getJobId(), next.getId());
+        Assert.assertNotEquals(uploadsOnly.getId(), next.getId());
+        Assert.assertNull(this.jobService.get(detached.getJobId()));
+        Assert.assertNull(this.jobService.get(uploadsOnly.getId()));
+        Assert.assertEquals(detached.getJobId(), this.taskService.get(detached.getId()).getJobId());
+        Assert.assertEquals(uploadsOnly.getId(), this.mappingService.get(detachedUpload.getId()).getJobId());
+    }
+
+    @Test
+    public void testJobCreationDoesNotWaitOnReusedJobId() throws Exception {
+        JobManager oldJob = this.saveLegacyJob();
+        this.jobService.removeByGraph("DEFAULT", "hugegraph");
+        this.jdbc.execute("ALTER TABLE job_manager ALTER COLUMN id RESTART WITH " + oldJob.getId());
+
+        ExecutorService creator = Executors.newSingleThreadExecutor();
+        try (LoadTaskService.TaskReservation writer = this.taskService.reserveJob(oldJob.getId())) {
+            JobManager created = creator.submit(this::saveLegacyJob).get(5, TimeUnit.SECONDS);
+            Assert.assertNotEquals(oldJob.getId(), created.getId());
+            Assert.assertNull(this.jobService.get(oldJob.getId()));
+        } finally {
+            creator.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testOrphanSweepRemovesOnlyProvenCompletedTaskArtifacts() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path artifactRoot = this.temporaryMappingArtifactRoot();
+        Path uploadRoot = artifactRoot.getParent();
+        FileMapping complete = this.persistedNativeMapping(job.getId(), "complete.csv",
+                writeOrphanCleanupSource(uploadRoot, "complete"));
+        FileMapping running = this.persistedNativeMapping(job.getId(), "running.csv",
+                writeOrphanCleanupSource(uploadRoot, "running"));
+        FileMapping failed = this.persistedNativeMapping(job.getId(), "failed.csv",
+                writeOrphanCleanupSource(uploadRoot, "failed"));
+        this.taskService.useNativeStart(true);
+        this.executor.onDispatch(task -> {
+            if (!complete.getId().equals(task.getFileId())) {
+                throw new org.springframework.core.task.TaskRejectedException("test detached task");
+            }
+        });
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, ignored) -> {
+                    LoadContext context = Mockito.mock(LoadContext.class, Mockito.RETURNS_DEEP_STUBS);
+                    Mockito.when(loader.context()).thenReturn(context);
+                    Mockito.when(loader.load()).thenReturn(true);
+                })) {
+            this.loadTaskEndpoint().perform(post(this.legacyTaskPath(job.getId()) + "/start")
+                    .param("file_mapping_ids", complete.getId().toString(), running.getId().toString(),
+                           failed.getId().toString())).andExpect(status().isOk());
+            Assert.assertEquals(3, loaders.constructed().size());
+        }
+
+        List<LoadTask> tasks = this.taskService.taskListByJob(job.getId());
+        LoadTask completeTask = tasks.stream().filter(task -> complete.getId().equals(task.getFileId()))
+                                     .findFirst().orElseThrow();
+        LoadTask runningTask = tasks.stream().filter(task -> running.getId().equals(task.getFileId()))
+                                    .findFirst().orElseThrow();
+        LoadTask failedTask = tasks.stream().filter(task -> failed.getId().equals(task.getFileId()))
+                                   .findFirst().orElseThrow();
+        LoadTask nativeTask = this.taskService.retainedTask(completeTask.getId());
+        nativeTask.run();
+        this.executor.complete(nativeTask);
+        Assert.assertEquals(LoadStatus.SUCCEED, this.taskService.get(completeTask.getId()).getStatus());
+
+        // Simulate rows left behind by a prior Hubble process without a runtime owner.
+        Assert.assertNull(this.taskService.retainedTask(runningTask.getId()));
+        Assert.assertNull(this.taskService.retainedTask(failedTask.getId()));
+        runningTask.setStatus(LoadStatus.RUNNING);
+        this.taskService.update(runningTask);
+        Path completedSnapshot = Path.of(completeTask.getOptions().file);
+        Path runningSnapshot = Path.of(runningTask.getOptions().file);
+        Path failedSnapshot = Path.of(failedTask.getOptions().file);
+        Path unrelated = Files.writeString(Files.createDirectory(artifactRoot.resolve("unrelated"))
+                                                .resolve(Constant.MAPPING_FILE_NAME), "other mapping");
+        Assert.assertTrue(Files.isRegularFile(completedSnapshot));
+        Assert.assertTrue(Files.isRegularFile(runningSnapshot));
+        Assert.assertTrue(Files.isRegularFile(failedSnapshot));
+
+        new TransactionTemplate(this.transactionManager).executeWithoutResult(transaction -> {
+            this.jobService.removeByGraph("DEFAULT", "hugegraph");
+            Assert.assertNull(this.jobService.get(job.getId()));
+            transaction.setRollbackOnly();
+        });
+        this.mappingService.deleteOrphanedJobFiles();
+        Assert.assertNotNull(this.jobService.get(job.getId()));
+        Assert.assertTrue(Files.exists(completedSnapshot));
+
+        this.jobService.removeByGraph("DEFAULT", "hugegraph");
+        this.mappingService.deleteOrphanedJobFiles();
+
+        Assert.assertNull(this.jobService.get(job.getId()));
+        Assert.assertFalse(Files.exists(completedSnapshot.getParent()));
+        Assert.assertTrue(Files.exists(runningSnapshot));
+        Assert.assertTrue(Files.exists(failedSnapshot));
+        Assert.assertEquals("other mapping", Files.readString(unrelated));
+        Assert.assertEquals(LoadStatus.SUCCEED, this.taskService.get(completeTask.getId()).getStatus());
+        Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(runningTask.getId()).getStatus());
+        Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(failedTask.getId()).getStatus());
+    }
+
+    private static Path writeOrphanCleanupSource(Path uploadRoot, String directory) throws Exception {
+        Path sourceDir = Files.createDirectory(uploadRoot.resolve(directory));
+        return Files.writeString(sourceDir.resolve("people.csv"), "name\nexample\n");
+    }
+
+    @Test
     public void testRejectedDispatchCommitsFailedTaskAndJobWithoutThrowing() {
         this.executor.reject(true);
 

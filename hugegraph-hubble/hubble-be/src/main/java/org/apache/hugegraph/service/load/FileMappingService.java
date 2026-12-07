@@ -128,6 +128,10 @@ public class FileMappingService {
         return this.mapper.selectList(null);
     }
 
+    boolean hasMappingsForJob(int jobId) {
+        return this.mapper.exists(Wrappers.<FileMapping>query().eq("job_id", jobId));
+    }
+
     public List<FileMapping> listByJob(int jobId) {
         QueryWrapper<FileMapping> query = Wrappers.query();
         query.eq("job_id", jobId);
@@ -405,6 +409,7 @@ public class FileMappingService {
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
     public void deleteOrphanedJobFiles() {
         this.cleanupMappings(this.listOrphanedJobFiles());
+        this.taskService.cleanupDetachedTaskArtifacts();
     }
 
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")

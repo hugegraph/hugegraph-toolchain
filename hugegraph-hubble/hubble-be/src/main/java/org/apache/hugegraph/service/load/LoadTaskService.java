@@ -78,6 +78,7 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -467,10 +468,69 @@ public class LoadTaskService {
         }
     }
 
+    void cleanupDetachedTaskArtifacts() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            return;
+        }
+        Set<LoadStatus> terminal = Set.of(LoadStatus.SUCCEED, LoadStatus.FAILED, LoadStatus.STOPPED);
+        List<LoadTask> candidates = this.mapper.selectList(Wrappers.<LoadTask>query()
+                .select("id", "job_id")
+                .isNotNull("job_id")
+                .in("load_status", LoadStatus.SUCCEED.getValue(),
+                    LoadStatus.FAILED.getValue(), LoadStatus.STOPPED.getValue())
+                .notExists("SELECT 1 FROM job_manager WHERE job_manager.id = load_task.job_id"));
+        for (LoadTask candidate : candidates) {
+            try (TaskReservation job = this.tryReserveJob(candidate.getJobId())) {
+                if (job == null) {
+                    continue;
+                }
+                Lock task = this.taskControls.get(candidate.getId());
+                if (!task.tryLock()) {
+                    continue;
+                }
+                try {
+                    LoadTask current = this.get(candidate.getId());
+                    if (current == null || !Objects.equals(current.getJobId(), candidate.getJobId()) ||
+                        !terminal.contains(current.getStatus()) ||
+                        this.jobManagerMapper.selectById(current.getJobId()) != null ||
+                        !this.canCleanDetachedArtifacts(current)) {
+                        continue;
+                    }
+                    Path directory = this.ownedMappingDirectory(current);
+                    if (directory != null && Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                        // Keep the detached row so a later sweep can retry a failed disk removal.
+                        this.deleteTaskArtifacts(directory, current.getId(), null);
+                    }
+                } finally {
+                    task.unlock();
+                }
+            }
+        }
+    }
+
+    private boolean canCleanDetachedArtifacts(LoadTask task) {
+        synchronized (this.admissionLock) {
+            if (this.closing || this.acceptedRuns.stream().anyMatch(run ->
+                    Objects.equals(run.task.getId(), task.getId()))) {
+                return false;
+            }
+            LoadTask retained = this.runningTaskContainer.get(task.getId());
+            if (retained != null) {
+                return retained.isFinished() && !retained.isCleanupFailed();
+            }
+            // A failed or stopped row alone does not certify native cleanup after a restart.
+            return task.getStatus() == LoadStatus.SUCCEED;
+        }
+    }
+
     private void inDeleteTransaction(Runnable action) {
         TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         transaction.executeWithoutResult(status -> action.run());
+    }
+
+    boolean hasTasksForJob(int jobId) {
+        return this.mapper.exists(Wrappers.<LoadTask>query().eq("job_id", jobId));
     }
 
     public List<LoadTask> batchTasks(int jobId) {
