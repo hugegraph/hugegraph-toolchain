@@ -26,6 +26,7 @@ import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -38,9 +39,12 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -72,8 +76,11 @@ import org.apache.hugegraph.loader.failure.FailWriter;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
+import org.apache.hugegraph.loader.progress.AcknowledgedFileProgress;
 import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
+import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.reader.file.LocalFileReader;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
 import org.apache.hugegraph.structure.LoadingModeOwner;
@@ -981,6 +988,72 @@ public class LoadContextTest {
     @Test
     public void testShutdownDuringFirstHdfsReadCanWriteCheckpoint() throws Exception {
         this.assertCheckpointWhileHdfsReadIsBlocked(false);
+    }
+
+    @Test
+    public void testFailedReaderSignalsContextBeforeTheCoordinatorJoins() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, false);
+            LoadMapping mapping = LoadMapping.of(options.file);
+            HugeGraphLoader loader = new HugeGraphLoader(options, mapping, true);
+            ExecutorService loading = Executors.newSingleThreadExecutor();
+            CountDownLatch closeEntered = new CountDownLatch(1);
+            CountDownLatch releaseClose = new CountDownLatch(1);
+            LoadException failure = new LoadException("Test reader failed");
+            try {
+                loader.context().summary().initMetrics(mapping);
+                InputStruct local = new InputStruct(List.of(), List.of());
+                local.id("acknowledged-file");
+                local.input(new FileSource());
+                AcknowledgedFileProgress progress = new AcknowledgedFileProgress(local);
+                progress.track(new FileItemProgress("local.csv", 1L, "crc", 2L), false,
+                               List.of(CompletableFuture.completedFuture(true)));
+                Assert.assertNotNull(progress.snapshot());
+                @SuppressWarnings("unchecked")
+                Queue<AcknowledgedFileProgress> tracked =
+                        (Queue<AcknowledgedFileProgress>) field(loader, "acknowledgedFiles");
+                tracked.add(progress);
+                InputReader reader = new LocalFileReader(new FileSource()) {
+                    @Override
+                    public boolean hasNext() {
+                        throw failure;
+                    }
+
+                    @Override
+                    public void close() {
+                        closeEntered.countDown();
+                        try {
+                            Assert.assertTrue(releaseClose.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                };
+                Method start = HugeGraphLoader.class.getDeclaredMethod("asyncLoadStruct", InputStruct.class,
+                                                                      InputReader.class, ExecutorService.class);
+                start.setAccessible(true);
+                Future<?> load = (Future<?>) start.invoke(loader, mapping.structs().get(0), reader, loading);
+
+                Assert.assertTrue(closeEntered.await(5, TimeUnit.SECONDS));
+                Assert.assertFalse(load.isDone());
+                Assert.assertSame(failure, Assert.assertThrows(LoadException.class, loader.context()::throwIfFailed));
+                Assert.assertSame(failure, Assert.assertThrows(LoadException.class, loader::shutdown));
+                Path replacement = Path.of(LoadProgress.format(options, loader.context().timestamp()));
+                Assert.assertFalse(Files.exists(replacement));
+                releaseClose.countDown();
+                Assert.assertSame(failure, Assert.assertThrows(ExecutionException.class,
+                                                               () -> load.get(5, TimeUnit.SECONDS)).getCause());
+            } finally {
+                releaseClose.countDown();
+                loading.shutdownNow();
+                try {
+                    loader.shutdown();
+                } catch (LoadException caught) {
+                    Assert.assertSame(failure, caught);
+                }
+            }
+        }
     }
 
     @Test

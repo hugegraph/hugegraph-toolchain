@@ -338,11 +338,7 @@ public final class LoadContext implements Cloneable {
                         this.newProgress.write(this);
                         LOG.info("Write load progress successfully");
                     } else {
-                        LoadProgress snapshot = partialProgress.get();
-                        if (snapshot != null) {
-                            snapshot.writeAtomically(this);
-                            LOG.info("Write acknowledged file progress successfully");
-                        }
+                        this.writeAcknowledgedProgress(partialProgress);
                     }
                 } catch (IOException e) {
                     this.occurredError();
@@ -356,6 +352,16 @@ public final class LoadContext implements Cloneable {
             this.closed = true;
         }
         LOG.info("Close loader clients successfully");
+    }
+
+    private synchronized void writeAcknowledgedProgress(Supplier<LoadProgress> partialProgress) throws IOException {
+        // Serialize partial publication with failLoading, which can run on a reader thread.
+        this.throwIfFailed();
+        LoadProgress snapshot = partialProgress.get();
+        if (snapshot != null) {
+            snapshot.writeAtomically(this);
+            LOG.info("Write acknowledged file progress successfully");
+        }
     }
 
     @Override

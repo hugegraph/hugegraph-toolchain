@@ -798,12 +798,17 @@ public final class HugeGraphLoader {
     private CompletableFuture<Void> asyncLoadStruct(
             InputStruct struct, InputReader reader, ExecutorService service) {
         return CompletableFuture.runAsync(() -> {
-            try {
-                this.loadStruct(struct, reader);
-            } catch (Throwable t) {
-                throw t;
-            } finally {
-                reader.close();
+            try (reader) {
+                try {
+                    this.loadStruct(struct, reader);
+                } catch (Throwable failure) {
+                    // A reader can block in close while shutdown is deciding whether to save progress.
+                    this.context.failLoading(failure);
+                    throw failure;
+                }
+            } catch (Throwable failure) {
+                this.context.failLoading(failure);
+                throw failure;
             }
         }, service);
     }

@@ -28,6 +28,7 @@ import org.apache.hadoop.fs.Path;
 import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.reader.line.Line;
+import org.apache.hugegraph.loader.source.SourceType;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.util.ParquetUtil;
 import org.apache.parquet.column.page.PageReadStore;
@@ -152,9 +153,28 @@ public class ParquetFileLineFetcher extends FileLineFetcher {
         if (offset <= 0) {
             return;
         }
-        if (offset > this.reader.getRecordCount()) {
-            throw new LoadException("Offset %s is past the end of Parquet file '%s'", offset, readable);
+        boolean hdfs = this.source().type() == SourceType.HDFS;
+        try {
+            if (offset <= this.reader.getRecordCount()) {
+                this.seekToOffset(readable, offset);
+                this.addOffset(offset);
+                return;
+            }
+        } catch (RuntimeException e) {
+            if (hdfs) {
+                Throwable failure = e instanceof LoadException && e.getCause() != null ? e.getCause() : e;
+                throw new LoadException("Failed to resume HDFS Parquet file at offset %s (%s)",
+                                        offset, failure.getClass().getSimpleName());
+            }
+            throw e;
         }
+        if (hdfs) {
+            throw new LoadException("Offset %s is past the end of HDFS Parquet file", offset);
+        }
+        throw new LoadException("Offset %s is past the end of Parquet file '%s'", offset, readable);
+    }
+
+    private void seekToOffset(Readable readable, long offset) {
         long remaining = offset;
         for (BlockMetaData group : this.reader.getRowGroups()) {
             if (remaining == 0) {
@@ -177,7 +197,6 @@ public class ParquetFileLineFetcher extends FileLineFetcher {
                 break;
             }
         }
-        this.addOffset(offset);
     }
 
     @Override
