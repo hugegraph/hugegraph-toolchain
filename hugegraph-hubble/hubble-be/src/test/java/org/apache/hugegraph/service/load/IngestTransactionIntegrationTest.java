@@ -738,15 +738,22 @@ public class IngestTransactionIntegrationTest {
 
     @Test
     public void testPausedLegacyChildCanResumeAfterExecutorRejection() throws Exception {
-        this.assertPausedLegacyChildCanResumeAfterExecutorRejection(false);
+        this.assertPausedLegacyChildCanResumeAfterExecutorRejection(false, false);
     }
 
     @Test
     public void testPausedLegacyChildCanResumeAfterRejectedStatusWriteRecovers() throws Exception {
-        this.assertPausedLegacyChildCanResumeAfterExecutorRejection(true);
+        this.assertPausedLegacyChildCanResumeAfterExecutorRejection(true, false);
     }
 
-    private void assertPausedLegacyChildCanResumeAfterExecutorRejection(boolean rejectStatusWrite) throws Exception {
+    @Test
+    @DirtiesContext
+    public void testRejectedPausedResumeWithFailedShutdownPreservesGuard() throws Exception {
+        this.assertPausedLegacyChildCanResumeAfterExecutorRejection(false, true);
+    }
+
+    private void assertPausedLegacyChildCanResumeAfterExecutorRejection(boolean rejectStatusWrite,
+                                                                       boolean cleanupFails) throws Exception {
         JobManager job = this.saveLegacyJob();
         Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
         FileMapping mapping = this.persistedNativeMapping(job.getId(), "resume.csv",
@@ -754,7 +761,13 @@ public class IngestTransactionIntegrationTest {
         String endpoint = this.legacyTaskPath(job.getId());
         MockMvc mvc = this.loadTaskEndpoint();
         this.taskService.useNativeStart(true);
-        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, construction) -> {
+                    if (cleanupFails && construction.getCount() == 2) {
+                        Mockito.doThrow(new IllegalStateException("resume loader shutdown failed")).when(loader)
+                               .shutdown();
+                    }
+                })) {
             mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
                .andExpect(status().isOk());
             LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
@@ -791,6 +804,11 @@ public class IngestTransactionIntegrationTest {
             }
             Assert.assertEquals(2, this.executor.executions());
             Mockito.verify(loaders.constructed().get(1)).shutdown();
+            if (cleanupFails) {
+                this.assertFreshServiceBlocksUnconfirmedCleanup(child.getId());
+                Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
+                return;
+            }
             Assert.assertNull(this.taskService.retainedTask(child.getId()));
             LoadTask paused = this.taskService.get(child.getId());
             Assert.assertEquals(LoadStatus.PAUSED, paused.getStatus());
