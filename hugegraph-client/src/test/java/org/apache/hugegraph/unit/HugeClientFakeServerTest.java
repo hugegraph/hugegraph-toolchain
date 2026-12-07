@@ -24,6 +24,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -35,6 +36,7 @@ import org.apache.hugegraph.exception.ServerException;
 import org.apache.hugegraph.rest.SerializeException;
 import org.apache.hugegraph.structure.auth.Belong;
 import org.apache.hugegraph.testutil.Assert;
+import org.apache.hugegraph.util.JsonUtil;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -218,6 +220,7 @@ public class HugeClientFakeServerTest extends BaseUnitTest {
         List<String> requests = new CopyOnWriteArrayList<>();
         List<String> authorization = new CopyOnWriteArrayList<>();
         List<String> queries = new CopyOnWriteArrayList<>();
+        List<String> createBodies = new CopyOnWriteArrayList<>();
         this.others = exchange -> {
             authorization.add(exchange.getRequestHeaders().getFirst("Authorization"));
             String path = exchange.getRequestURI().getPath();
@@ -232,8 +235,13 @@ public class HugeClientFakeServerTest extends BaseUnitTest {
             String link = otherSpace ? ",\"link\":\"ug\"" : "";
             String row = "{\"id\":\"assignment\",\"graphspace\":\"" + scope + "\",\"user\":\"member\"," +
                          "\"group\":\"reader\"" + link + "}";
-            queries.add(exchange.getRequestURI().getQuery());
-            reply(exchange, 200, "{\"belongs\":[" + row + "]}");
+            if ("POST".equals(exchange.getRequestMethod())) {
+                createBodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                reply(exchange, 201, row);
+            } else {
+                queries.add(exchange.getRequestURI().getQuery());
+                reply(exchange, 200, "{\"belongs\":[" + row + "]}");
+            }
         };
 
         try (HugeClient client = HugeClient.builder(this.url(), "DEFAULT", "hugegraph")
@@ -243,13 +251,18 @@ public class HugeClientFakeServerTest extends BaseUnitTest {
             Assert.assertEquals("other", assignment.graphSpace());
             Assert.assertEquals("ug", assignment.link());
             client.auth("other").deleteBelong(assignment.id());
+            client.auth("other").createBelong(assignment);
             Belong legacy = client.auth().listBelongsByUser("member", -1).get(0);
             Assert.assertEquals("DEFAULT", legacy.graphSpace());
             Assert.assertNull(legacy.link());
         }
         Assert.assertEquals(List.of("GET " + otherPath, "DELETE " + otherPath + "/assignment",
-                                    "GET " + primaryPath), requests);
-        Assert.assertEquals(3, authorization.size());
+                                    "POST " + otherPath, "GET " + primaryPath), requests);
+        Assert.assertEquals(4, authorization.size());
+        Map<?, ?> payload = JsonUtil.fromJson(createBodies.get(0), Map.class);
+        Assert.assertEquals("member", payload.get("user"));
+        Assert.assertEquals("reader", payload.get("group"));
+        Assert.assertFalse(payload.containsKey("link"));
         Assert.assertTrue(authorization.stream().allMatch("Bearer scope-test-token"::equals));
         for (String query : queries) {
             Assert.assertTrue(query.contains("user=member"));

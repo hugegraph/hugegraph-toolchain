@@ -20,8 +20,10 @@ package org.apache.hugegraph.service.auth;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -61,12 +63,16 @@ public class BelongService extends AuthService {
 
     public void add(HugeClient client, String graphSpace, String roleId,
                     String userId) {
-        RoleService.requireScopedGroup(client.auth(), graphSpace, roleId);
+        this.add(client, this.scopedAssignment(client.auth(), graphSpace, roleId, userId));
+    }
+
+    private Belong scopedAssignment(AuthManager auth, String graphSpace, String roleId, String userId) {
+        RoleService.requireScopedGroup(auth, graphSpace, roleId);
         Belong belong = new Belong();
         belong.graphSpace(graphSpace);
         belong.user(userId);
         belong.group(roleId);
-        this.add(client, belong);
+        return belong;
     }
 
     public void add(HugeClient client, Belong belong) {
@@ -214,6 +220,70 @@ public class BelongService extends AuthService {
             assignments.add(belong);
         }
         return assignments;
+    }
+
+    List<BelongEntity> capturePresetAssignments(HugeClient client, String graphSpace, String userId) {
+        List<Belong> assignments = this.listCustomAssignments(client, graphSpace, userId);
+        AuthManager auth = client.auth(graphSpace);
+        Set<String> ids = new HashSet<>();
+        List<BelongEntity> snapshot = new ArrayList<>();
+        for (Belong belong : assignments) {
+            String id = belong.id().toString();
+            String role = belong.group().toString();
+            if (!ids.add(id)) {
+                throw incompleteAssignmentSnapshot();
+            }
+            Group group;
+            Belong detail;
+            try {
+                group = RoleService.requireScopedGroup(auth, graphSpace, role);
+                detail = this.requireBelong(auth, graphSpace, id);
+            } catch (RuntimeException failure) {
+                throw incompleteAssignmentSnapshot();
+            }
+            if (!role.equals(Objects.toString(group.id(), "")) ||
+                !id.equals(Objects.toString(detail.id(), "")) ||
+                !userId.equals(Objects.toString(detail.user(), "")) ||
+                !role.equals(Objects.toString(detail.group(), ""))) {
+                throw incompleteAssignmentSnapshot();
+            }
+            snapshot.add(BelongEntity.builder().id(id).userId(userId).roleId(role).build());
+        }
+        return snapshot;
+    }
+
+    void deletePresetAssignments(HugeClient client, String graphSpace, List<BelongEntity> snapshot) {
+        String[] ids = snapshot.stream().map(BelongEntity::getId).toArray(String[]::new);
+        this.deleteMany(client, graphSpace, ids);
+    }
+
+    void restorePresetAssignment(HugeClient client, String graphSpace, String userId, String roleId) {
+        boolean assigned = this.listCustomAssignments(client, graphSpace, userId).stream()
+                               .anyMatch(belong -> roleId.equals(belong.group().toString()));
+        if (!assigned) {
+            AuthManager auth = client.auth(graphSpace);
+            auth.createBelong(this.scopedAssignment(auth, graphSpace, roleId, userId));
+        }
+    }
+
+    void requireUnchangedPresetAssignments(HugeClient client, String graphSpace, String userId,
+                                          List<BelongEntity> snapshot) {
+        // Stop if the checked assignments changed between preflight and this space's update.
+        Map<String, String> assignments = new HashMap<>();
+        for (Belong belong : this.listCustomAssignments(client, graphSpace, userId)) {
+            if (assignments.put(belong.id().toString(), belong.group().toString()) != null) {
+                throw incompleteAssignmentSnapshot();
+            }
+        }
+        for (BelongEntity belong : snapshot) {
+            String expectedRole = assignments.remove(belong.getId());
+            if (expectedRole == null || !expectedRole.equals(belong.getRoleId())) {
+                throw incompleteAssignmentSnapshot();
+            }
+        }
+        if (!assignments.isEmpty()) {
+            throw incompleteAssignmentSnapshot();
+        }
     }
 
     private static ExternalException incompleteAssignmentSnapshot() {
