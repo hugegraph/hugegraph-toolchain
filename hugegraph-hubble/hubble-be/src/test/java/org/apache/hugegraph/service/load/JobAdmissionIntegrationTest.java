@@ -463,31 +463,66 @@ public class JobAdmissionIntegrationTest {
         controller.upload("DEFAULT", "hugegraph", job.getId(), first, name, 20L, tokens.get(name), 2, 0);
         FileMapping mapping = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
         Path directory = Path.of(mapping.getPath());
-        Path aliasDirectory = directory.resolveSibling(alias);
-        boolean equivalent = Files.exists(aliasDirectory) && Files.isSameFile(directory, aliasDirectory);
-        AtomicInteger aliasWrites = new AtomicInteger();
-        MockMultipartFile second = new MockMultipartFile("file", alias, "text/csv", "other\nbeta\n".getBytes()) {
-            @Override
-            public void transferTo(File destination) throws IOException {
-                aliasWrites.incrementAndGet();
-                super.transferTo(destination);
-            }
-        };
-        if (equivalent) {
-            Assert.assertThrows(RuntimeException.class, () -> controller.upload("DEFAULT", "hugegraph", job.getId(),
-                    second, alias, 20L, tokens.get(alias), 2, 0));
-            Assert.assertEquals(0, aliasWrites.get());
-            Assert.assertTrue(this.mappings.get("DEFAULT", "hugegraph", job.getId(), alias) == null);
-            Assert.assertEquals("name\nalpha\n", Files.readString(directory.resolve(name + "-0")));
-        } else {
-            var accepted = controller.upload("DEFAULT", "hugegraph", job.getId(), second, alias, 20L,
-                                              tokens.get(alias), 2, 0);
-            Assert.assertFalse(accepted.getStatus() ==
-                               org.apache.hugegraph.entity.load.FileUploadResult.Status.FAILURE);
-            Assert.assertFalse(Files.isSameFile(directory, aliasDirectory));
-            Assert.assertEquals("name\nalpha\n", Files.readString(directory.resolve(name + "-0")));
-            Assert.assertEquals("other\nbeta\n", Files.readString(aliasDirectory.resolve(alias + "-0")));
-        }
+        MockMultipartFile second = new MockMultipartFile("file", alias, "text/csv", "other\nbeta\n".getBytes());
+        var accepted = controller.upload("DEFAULT", "hugegraph", job.getId(), second, alias, 20L, tokens.get(alias), 2, 0);
+        Assert.assertFalse(accepted.getStatus() == org.apache.hugegraph.entity.load.FileUploadResult.Status.FAILURE);
+        FileMapping other = this.mappings.get("DEFAULT", "hugegraph", job.getId(), alias);
+        Path aliasDirectory = Path.of(other.getPath());
+        Assert.assertFalse(Files.isSameFile(directory, aliasDirectory));
+        Assert.assertEquals("name\nalpha\n", Files.readString(directory.resolve(name + "-0")));
+        Assert.assertEquals("other\nbeta\n", Files.readString(aliasDirectory.resolve(alias + "-0")));
+    }
+
+    @Test
+    public void testDelayedLegacyCleanupCannotDeleteASameNameUpload() throws Exception {
+        FileMapping old = this.seed();
+        int jobId = old.getJobId();
+        String name = old.getName();
+        Path legacy = this.uploads.resolve("graph-connection-DEFAULT-hugegraph")
+                                 .resolve("job-" + jobId).resolve(name);
+        Path oldOutput = Files.writeString(Files.createDirectories(legacy).resolve(name), "old\n");
+        old.setPath(oldOutput.toString());
+        this.mappings.update(old);
+        this.mappings.detachFromJob(old.getId(), jobId);
+        FileMapping delayed = this.mappings.get(old.getId());
+        this.mappings.cleanupMappings(List.of(delayed));
+        Assert.assertFalse(Files.exists(legacy));
+
+        FileUploadController controller = this.uploadController();
+        String token = controller.fileToken("DEFAULT", "hugegraph", jobId, List.of(name)).get(name);
+        controller.upload("DEFAULT", "hugegraph", jobId, this.file(name), name, null, token, 1, 0);
+        FileMapping replacement = this.mappings.get("DEFAULT", "hugegraph", jobId, name);
+
+        this.mappings.cleanupMappings(List.of(delayed));
+
+        Assert.assertEquals(FileMappingStatus.COMPLETED, this.mappings.get(replacement.getId()).getFileStatus());
+        Assert.assertEquals("name\nperson\n", Files.readString(Path.of(replacement.getPath())));
+        Assert.assertFalse(Files.exists(legacy));
+    }
+
+    @Test
+    public void testDetachedLegacyCleanupWaitsWhileAnotherMappingOwnsThePath() throws Exception {
+        FileMapping old = this.seed();
+        int jobId = old.getJobId();
+        String name = old.getName();
+        Path legacy = this.uploads.resolve("graph-connection-DEFAULT-hugegraph")
+                                 .resolve("job-" + jobId).resolve(name);
+        Path output = Files.writeString(Files.createDirectories(legacy).resolve(name), "current\n");
+        old.setPath(output.toString());
+        this.mappings.update(old);
+        this.mappings.detachFromJob(old.getId(), jobId);
+        FileMapping delayed = this.mappings.get(old.getId());
+
+        FileMapping live = this.seed();
+        live.setJobId(jobId);
+        live.setName(name);
+        live.setPath(output.toString());
+        this.mappings.update(live);
+
+        this.mappings.cleanupMappings(List.of(delayed));
+
+        Assert.assertEquals("current\n", Files.readString(output));
+        Assert.assertEquals(FileMappingStatus.COMPLETED, this.mappings.get(live.getId()).getFileStatus());
     }
 
     @Test

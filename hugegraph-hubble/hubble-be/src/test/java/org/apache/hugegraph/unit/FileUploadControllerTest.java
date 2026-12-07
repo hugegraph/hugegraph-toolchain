@@ -148,24 +148,24 @@ public class FileUploadControllerTest {
 
         ArgumentCaptor<FileMapping> captor = ArgumentCaptor.forClass(
                                              FileMapping.class);
-        Mockito.verify(service).save(captor.capture());
+        Mockito.verify(service).saveFreshUpload(captor.capture());
         Assert.assertEquals(mapping, captor.getValue());
         Assert.assertEquals("DEFAULT", mapping.getGraphSpace());
         Assert.assertEquals("hugegraph", mapping.getGraph());
         Assert.assertEquals("data.csv", mapping.getName());
         Assert.assertEquals(uploadPath.toString(), mapping.getPath());
-        Assert.assertTrue(Files.isDirectory(uploadPath));
+        Assert.assertFalse(Files.exists(uploadPath));
         Assert.assertEquals(10L, mapping.getTotalSize());
         Assert.assertEquals(FileMappingStatus.UPLOADING,
                             mapping.getFileStatus());
 
         Path failedPath = uploadRoot.resolve("failed.csv");
-        Mockito.doThrow(new InternalException("database failure")).when(service).save(Mockito.any());
+        Mockito.doThrow(new InternalException("database failure")).when(service).saveFreshUpload(Mockito.any());
         Assert.assertThrows(InternalException.class, () ->
                 this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
                                         "failed.csv", failedPath.toString(), 10L));
         Assert.assertFalse(Files.exists(failedPath));
-        Assert.assertTrue(Files.isDirectory(uploadPath));
+        Assert.assertFalse(Files.exists(uploadPath));
     }
 
     @Test
@@ -190,7 +190,7 @@ public class FileUploadControllerTest {
             this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
                                     "data.csv", "upload/data.csv", 10L);
         });
-        Mockito.verify(service, Mockito.never()).save(Mockito.any());
+        Mockito.verify(service, Mockito.never()).saveFreshUpload(Mockito.any());
         Mockito.verify(service, Mockito.never()).update(Mockito.any());
     }
 
@@ -237,7 +237,7 @@ public class FileUploadControllerTest {
         Assert.assertEquals(FileMappingStatus.UPLOADING,
                             mapping.getFileStatus());
         Mockito.verify(service).update(existing);
-        Mockito.verify(service, Mockito.never()).save(Mockito.any());
+        Mockito.verify(service, Mockito.never()).saveFreshUpload(Mockito.any());
     }
 
     @Test
@@ -246,6 +246,7 @@ public class FileUploadControllerTest {
         FileUploadController controller = this.controller("csv");
         Path uploadRoot = this.folder.newFolder("chunk-upload").toPath();
         Path uploadPath = uploadRoot.resolve("data.csv");
+        Path registeredPath = uploadRoot.resolve("attempt");
         FileMappingService service = Mockito.spy(this.fileMappingService(uploadRoot));
         JobManagerService jobService = Mockito.mock(JobManagerService.class);
         JobManager job = JobManager.builder().id(1).jobSize(20L).build();
@@ -263,9 +264,11 @@ public class FileUploadControllerTest {
         Mockito.doAnswer(call -> {
             FileMapping mapping = call.getArgument(0);
             mapping.setId(2);
+            mapping.setPath(registeredPath.toString());
+            Files.createDirectory(registeredPath);
             mappings.add(mapping);
             return null;
-        }).when(service).save(Mockito.any());
+        }).when(service).saveFreshUpload(Mockito.any());
         Mockito.doNothing().when(service).update(Mockito.any());
         this.setField(controller, "service", service);
         this.setField(controller, "jobService", jobService);
@@ -275,11 +278,10 @@ public class FileUploadControllerTest {
                                     "data.csv", uploadPath.toString(), 10L);
             MockMultipartFile chunk = new MockMultipartFile(
                     "file", "data.csv", "text/csv", ("part" + i).getBytes());
-            service.uploadFile(chunk, "data.csv", i, uploadPath.toString());
+            service.uploadFile(chunk, "data.csv", i, registeredPath.toString());
         }
-        // One quota scan per chunk and one physical alias scan for the first chunk.
-        Mockito.verify(service, Mockito.times(4)).listByJob(1);
-        Mockito.verify(service).requirePathUnderUploadRoot(otherPath.toString());
+        Mockito.verify(service, Mockito.times(3)).listByJob(1);
+        Assert.assertFalse(Files.exists(uploadPath));
         Path outsidePath = uploadRoot.getParent().resolve("outside.csv");
         FileMapping registered = mappings.get(1);
         registered.setPath(outsidePath.toString());
@@ -288,11 +290,11 @@ public class FileUploadControllerTest {
                     this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
                                             "data.csv", uploadPath.toString(), 10L));
         } finally {
-            registered.setPath(uploadPath.toString());
+            registered.setPath(registeredPath.toString());
         }
-        Assert.assertEquals(15L, service.tryMergePartFiles(uploadPath.toString(), "data.csv", 3,
+        Assert.assertEquals(15L, service.tryMergePartFiles(registeredPath.toString(), "data.csv", 3,
                                                          size -> Assert.assertEquals(15L, size)).size());
-        Assert.assertEquals("part0part1part2", Files.readString(uploadPath.resolve("data.csv")));
+        Assert.assertEquals("part0part1part2", Files.readString(registeredPath.resolve("data.csv")));
 
         // Increasing the declared size and a concurrently increased job size are still checked.
         Assert.assertThrows(ExternalException.class, () ->
@@ -332,7 +334,7 @@ public class FileUploadControllerTest {
             Assert.assertThrows(ExternalException.class, () ->
                     this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
                                             names[1], alias.toString(), 10L));
-            Mockito.verify(service, Mockito.never()).save(Mockito.any());
+            Mockito.verify(service, Mockito.never()).saveFreshUpload(Mockito.any());
             Assert.assertTrue(Files.isDirectory(original));
         }
     }

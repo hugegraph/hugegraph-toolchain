@@ -390,31 +390,24 @@ public class FileUploadController extends BaseController {
         this.checkFileSizeLimit(reservedFileSize, currentJob.getJobSize(),
                                 reservedUploadingSize);
 
-        // Later chunks use the persisted directory, including a previous fresh attempt.
-        Path createdDirectory = null;
-        if (mapping == null || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-            createdDirectory = this.reservePhysicalUploadDirectory(jobId, fileName, uploadPath,
-                                                                   directory, mapping == null);
+        if (mapping == null) {
+            this.checkLegacyUploadPath(jobId, fileName, directory);
+            mapping = new FileMapping(graphSpace, graph, fileName, uploadPath.toString());
+            mapping.setJobId(jobId);
+            this.fillUploadingReservation(mapping, reservedFileSize);
+            this.service.saveFreshUpload(mapping);
+            return new UploadReservation(mapping, previousSize);
         }
-        try {
-            if (mapping == null) {
-                mapping = new FileMapping(graphSpace, graph, fileName, uploadPath.toString());
-                mapping.setJobId(jobId);
-                this.fillUploadingReservation(mapping, reservedFileSize);
-                if (createdDirectory == null) {
-                    this.service.saveFreshUpload(mapping);
-                } else {
-                    this.service.save(mapping);
-                }
-                return new UploadReservation(mapping, previousSize);
-            }
 
+        // Existing registrations, including legacy ones, continue using their saved path.
+        boolean createdDirectory = this.ensureUploadDirectory(directory, fileName);
+        try {
             this.fillUploadingReservation(mapping, reservedFileSize);
             this.service.update(mapping);
             return new UploadReservation(mapping, previousSize);
         } catch (RuntimeException | Error failure) {
-            if (createdDirectory != null) {
-                this.removeUnusedUploadDirectory(createdDirectory, failure);
+            if (createdDirectory) {
+                this.removeUnusedUploadDirectory(directory, failure);
             }
             throw failure;
         }
@@ -434,44 +427,43 @@ public class FileUploadController extends BaseController {
     private record UploadReservation(FileMapping mapping, long previousSize) {
     }
 
-    private Path reservePhysicalUploadDirectory(int jobId, String fileName, Path uploadPath,
-                                                Path directory, boolean newMapping) {
-        Path created = null;
+    private void checkLegacyUploadPath(int jobId, String fileName, Path legacyPath) {
+        if (Files.notExists(legacyPath, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        boolean directory = Files.isDirectory(legacyPath, LinkOption.NOFOLLOW_LINKS);
+        Ex.check(directory || Files.isRegularFile(legacyPath, LinkOption.NOFOLLOW_LINKS),
+                 "load.upload.file.existed", fileName);
         try {
-            try {
-                Files.createDirectory(directory);
-                created = uploadPath;
-            } catch (FileAlreadyExistsException existing) {
-                Ex.check(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) ||
-                         newMapping && Files.isRegularFile(directory, LinkOption.NOFOLLOW_LINKS),
-                         "load.upload.file.existed", fileName);
-            }
-            // Compare native filesystem identity before adopting a spelling alias.
             for (FileMapping current : this.service.listByJob(jobId)) {
                 if (fileName.equals(current.getName()) || current.getPath() == null) {
                     continue;
                 }
                 Path existing = this.service.requirePathUnderUploadRoot(current.getPath()).toPath();
-                if (current.getFileStatus() == FileMappingStatus.COMPLETED &&
-                    Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                if (directory && current.getFileStatus() == FileMappingStatus.COMPLETED) {
                     existing = existing.getParent();
                 }
-                Ex.check(existing == null || !Files.exists(existing) || !Files.isSameFile(directory, existing),
+                Ex.check(existing == null || !Files.exists(existing) || !Files.isSameFile(legacyPath, existing),
                          "load.upload.file.existed", fileName);
             }
-            return created;
-        } catch (IOException error) {
-            InternalException failure = new InternalException("Failed to reserve upload directory '%s'", error,
-                                                               uploadPath);
-            if (created != null) {
-                this.removeUnusedUploadDirectory(created, failure);
-            }
-            throw failure;
-        } catch (RuntimeException | Error failure) {
-            if (created != null) {
-                this.removeUnusedUploadDirectory(created, failure);
-            }
-            throw failure;
+        } catch (IOException failure) {
+            throw new InternalException("Failed to check legacy upload path '%s'", failure, legacyPath);
+        }
+    }
+
+    private boolean ensureUploadDirectory(Path directory, String fileName) {
+        if (Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        try {
+            Files.createDirectory(directory);
+            return true;
+        } catch (FileAlreadyExistsException existing) {
+            Ex.check(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS),
+                     "load.upload.file.existed", fileName);
+            return false;
+        } catch (IOException failure) {
+            throw new InternalException("Failed to reserve upload directory '%s'", failure, directory);
         }
     }
 

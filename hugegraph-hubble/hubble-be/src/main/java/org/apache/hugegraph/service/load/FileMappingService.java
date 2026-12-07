@@ -629,16 +629,65 @@ public class FileMappingService {
     }
 
     private void tryCleanupMapping(FileMapping mapping) {
-        if (mapping.getJobId() != null) {
-            this.removeUploadingTokens(mapping.getJobId(), mapping.getName());
-        }
         try {
-            this.deleteDiskFile(mapping);
-            this.removeCleanupRecord(mapping.getId());
-        } catch (RuntimeException e) {
+            Path legacy = this.legacyMultipartPath(mapping);
+            if (legacy == null) {
+                this.cleanupMapping(mapping);
+                return;
+            }
+            // An old deterministic path can still belong to a live legacy upload.
+            int jobId = Integer.parseInt(legacy.getParent().getFileName().toString().substring(JOB_PREIFX.length()));
+            try (var reservation = this.taskService.tryReserveJobForPartCleanup(jobId)) {
+                if (reservation != null && !this.liveLegacyUploadOwns(legacy, jobId, mapping.getId())) {
+                    this.cleanupMapping(mapping);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
             log.warn("Failed to cleanup disk file for mapping {} at {}",
                      mapping.getId(), mapping.getPath(), e);
         }
+    }
+
+    private void cleanupMapping(FileMapping mapping) {
+        if (mapping.getJobId() != null) {
+            this.removeUploadingTokens(mapping.getJobId(), mapping.getName());
+        }
+        this.deleteDiskFile(mapping);
+        this.removeCleanupRecord(mapping.getId());
+    }
+
+    private Path legacyMultipartPath(FileMapping mapping) {
+        Path path = Path.of(mapping.getPath()).toAbsolutePath().normalize();
+        Path root = this.storedUploadRoot(path);
+        if (!path.startsWith(root)) {
+            return null;
+        }
+        Path relative = root.relativize(path);
+        int levels = relative.getNameCount();
+        String connection = CONN_PREIFX + mapping.getGraphSpace() + "-" + mapping.getGraph();
+        if ((levels != 3 && levels != 4) || !relative.getName(0).toString().equals(connection) ||
+            !UPLOAD_JOB.matcher(relative.getName(1).toString()).matches() ||
+            !relative.getName(2).toString().equals(mapping.getName()) ||
+            !path.getFileName().toString().equals(mapping.getName())) {
+            return null;
+        }
+        return root.resolve(relative.subpath(0, 3));
+    }
+
+    private boolean liveLegacyUploadOwns(Path legacy, int jobId, int mappingId) throws IOException {
+        Path safeLegacy = this.requirePathUnderUploadRoot(legacy.toString()).toPath();
+        for (FileMapping current : this.listByJob(jobId)) {
+            if (current.getId() == mappingId || current.getPath() == null) {
+                continue;
+            }
+            Path owned = this.requirePathUnderUploadRoot(current.getPath()).toPath();
+            if (owned.startsWith(safeLegacy) ||
+                Files.exists(safeLegacy) && Files.exists(owned) &&
+                (Files.isSameFile(safeLegacy, owned) || Files.isSameFile(safeLegacy, owned.getParent()))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void removeCleanupRecord(int mappingId) {
@@ -697,7 +746,7 @@ public class FileMappingService {
     }
 
     private void tryDeleteUnfinishedMapping(FileMapping mapping) {
-        if (mapping.getJobId() == null) {
+        if (mapping.getJobId() == null || mapping.getJobId() < 0) {
             this.tryCleanupMapping(mapping);
             return;
         }
