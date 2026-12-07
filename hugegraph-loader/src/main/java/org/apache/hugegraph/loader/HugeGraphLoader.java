@@ -73,6 +73,7 @@ import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.loader.reader.kafka.KafkaReader;
+import org.apache.hugegraph.loader.reader.kafka.KafkaReader.PolledWindow;
 import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.SourceType;
@@ -901,16 +902,21 @@ public final class HugeGraphLoader {
 
     private KafkaReader.Window readKafkaWindowWithinLimit(InputStruct struct, KafkaReader reader,
                                                            LoadMetrics metrics) {
-        if (this.options.maxReadLines == Constants.NO_LIMIT) {
-            return this.readKafkaWindow(struct, reader, metrics);
+        if (this.context.stopped() || this.reachedMaxReadLines()) {
+            return null;
         }
-        // File reads and Kafka polls share the same budget.
+        PolledWindow polled = reader.pollWindow();
+        if (this.options.maxReadLines == Constants.NO_LIMIT) {
+            return this.readKafkaWindow(struct, reader, metrics, polled);
+        }
+        // Admit and count a Kafka prefix under the same budget as other readers.
         synchronized (this.readLimitLock) {
-            return this.readKafkaWindow(struct, reader, metrics);
+            return this.readKafkaWindow(struct, reader, metrics, polled);
         }
     }
 
-    private KafkaReader.Window readKafkaWindow(InputStruct struct, KafkaReader reader, LoadMetrics metrics) {
+    private KafkaReader.Window readKafkaWindow(InputStruct struct, KafkaReader reader, LoadMetrics metrics,
+                                               PolledWindow polled) {
         long maximum = this.options.maxReadLines;
         long remaining = maximum == Constants.NO_LIMIT ? Long.MAX_VALUE :
                          maximum - this.context.summary().totalReadLines();
@@ -918,7 +924,7 @@ public final class HugeGraphLoader {
             return null;
         }
         try {
-            KafkaReader.Window window = reader.readWindow(remaining);
+            KafkaReader.Window window = reader.readWindow(polled, remaining);
             metrics.plusReadSuccess(window.lines().size());
             return window;
         } catch (ReadException e) {
