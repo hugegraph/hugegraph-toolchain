@@ -185,7 +185,7 @@ public class LoadTaskController extends BaseController {
                           @PathVariable("jobId") int jobId,
                           @RequestParam("task_id") int taskId) {
         return this.controlTask(graphSpace, graph, jobId, taskId,
-                                "load.task.pause.no-permission", false,
+                                "load.task.pause.no-permission", FailedBatchAction.DENY,
                                 () -> this.service.pause(taskId));
     }
 
@@ -195,7 +195,7 @@ public class LoadTaskController extends BaseController {
                            @PathVariable("jobId") int jobId,
                            @RequestParam("task_id") int taskId) {
         return this.controlTask(graphSpace, graph, jobId, taskId,
-                                "load.task.resume.no-permission", false,
+                                "load.task.resume.no-permission", FailedBatchAction.DENY,
                                 () -> this.service.resume(taskId, this.getToken()));
     }
 
@@ -205,7 +205,7 @@ public class LoadTaskController extends BaseController {
                          @PathVariable("jobId") int jobId,
                          @RequestParam("task_id") int taskId) {
         return this.controlTask(graphSpace, graph, jobId, taskId,
-                                "load.task.stop.no-permission", true,
+                                "load.task.stop.no-permission", FailedBatchAction.STOP,
                                 () -> this.service.stop(taskId));
     }
 
@@ -215,12 +215,14 @@ public class LoadTaskController extends BaseController {
                           @PathVariable("jobId") int jobId,
                           @RequestParam("task_id") int taskId) {
         return this.controlTask(graphSpace, graph, jobId, taskId,
-                                "load.task.retry.no-permission", false,
+                                "load.task.retry.no-permission", FailedBatchAction.RETRY,
                                 () -> this.service.retry(taskId, this.getToken()));
     }
 
+    private enum FailedBatchAction { DENY, STOP, RETRY }
+
     private LoadTask controlTask(String graphSpace, String graph, int jobId, int taskId,
-                                 String denied, boolean recoverFailedBatch, Supplier<LoadTask> action) {
+                                 String denied, FailedBatchAction failedBatch, Supplier<LoadTask> action) {
         this.requireGraphSpaceWrite(graphSpace);
         // Admission holds this reservation until its committed children have runtime owners.
         try (LoadTaskService.TaskReservation reservation = this.jobService.reserveJob(jobId)) {
@@ -228,13 +230,18 @@ public class LoadTaskController extends BaseController {
             Ex.check(job != null, "job-manager.not-exist.id", jobId);
             LoadTask task = this.service.get(graphSpace, graph, jobId, taskId);
             Ex.check(task != null, "load.task.not-exist.id", taskId);
-            // Older batches could fail their parent while a child was still active.
-            boolean activeChildOfFailedBatch = recoverFailedBatch && job.getJobStatus() == JobStatus.FAILED &&
-                                               (task.getStatus() == LoadStatus.RUNNING ||
-                                                task.getStatus() == LoadStatus.PAUSED);
-            if (activeChildOfFailedBatch) {
-                // Allow stopping work without reopening a possibly disabled job.
-                return action.get();
+            if (job.getJobStatus() == JobStatus.FAILED) {
+                if (failedBatch == FailedBatchAction.STOP &&
+                    (task.getStatus() == LoadStatus.RUNNING || task.getStatus() == LoadStatus.PAUSED)) {
+                    // A failed historical batch may still have active work to stop.
+                    return action.get();
+                }
+                if (failedBatch == FailedBatchAction.RETRY && Boolean.TRUE.equals(task.getDispatchRetryable()) &&
+                    task.getStatus() == LoadStatus.FAILED) {
+                    LoadTask retried = action.get();
+                    this.jobService.transitionStatus(job, JobStatus.LOADING);
+                    return retried;
+                }
             }
             Ex.check(job.getJobStatus() == JobStatus.LOADING, denied);
             try {

@@ -135,6 +135,8 @@ CREATE TABLE IF NOT EXISTS `load_task` (
     PRIMARY KEY (`id`)
 );
 
+ALTER TABLE load_task ADD COLUMN IF NOT EXISTS dispatch_retryable BOOLEAN NOT NULL DEFAULT FALSE;
+
 CREATE TABLE IF NOT EXISTS `job_manager` (
     `id` INT NOT NULL AUTO_INCREMENT,
     `conn_id` INT DEFAULT 0,

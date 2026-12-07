@@ -310,6 +310,12 @@ public class JobManagerService {
         return true;
     }
 
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void changeScheduleStatus(JobManager job, JobStatus status) {
+        this.advanceStatus(job, status);
+        this.taskService.revokeDispatchRetries(job.getId());
+    }
+
     public JobManager advanceStatus(JobManager job, JobStatus status) {
         if (this.transitionStatus(job, status)) {
             return job;

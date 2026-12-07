@@ -669,13 +669,19 @@ public class LoadTaskService {
         }
     }
 
-    private void persistDispatchFailure(LoadTask task, boolean onlyRunning) {
+    private void persistDispatchFailure(AcceptedRun run, boolean onlyRunning, boolean retryUndispatched) {
+        LoadTask task = run.task;
         TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         transaction.executeWithoutResult(status -> {
+            JobManager job = task.getJobId() == null ? null : this.jobManagerMapper.selectById(task.getJobId());
+            boolean retryable = !run.dispatchRetryRevoked && !task.isCleanupFailed() &&
+                                (retryUndispatched || (onlyRunning && job != null &&
+                                 job.getJobStatus() == JobStatus.LOADING));
             int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
                                      .eq("id", task.getId())
                                      .eq(onlyRunning, "load_status", LoadStatus.RUNNING.getValue())
+                                     .set("dispatch_retryable", retryable)
                                      .set("load_status", LoadStatus.FAILED.getValue()));
             if (updated != 1) {
                 if (onlyRunning) {
@@ -686,10 +692,6 @@ public class LoadTaskService {
                 }
                 throw new InternalException("entity.update.failed", task);
             }
-            if (task.getJobId() == null) {
-                return;
-            }
-            JobManager job = this.jobManagerMapper.selectById(task.getJobId());
             if (job == null || (onlyRunning && job.getJobStatus() != JobStatus.LOADING)) {
                 return;
             }
@@ -710,13 +712,17 @@ public class LoadTaskService {
     }
 
     private void execute(LoadTask task) {
+        this.execute(task, false);
+    }
+
+    private void execute(LoadTask task, boolean retryUndispatched) {
         synchronized (this.admissionLock) {
             AcceptedRun run = this.accept(task);
             this.runningTaskContainer.put(task.getId(), task);
             try {
                 this.taskExecutor.execute(task, () -> this.complete(run));
             } catch (RuntimeException | Error failure) {
-                this.failDispatch(run, failure, false);
+                this.failDispatch(run, failure, false, retryUndispatched);
                 throw failure;
             }
         }
@@ -753,7 +759,7 @@ public class LoadTaskService {
         }
     }
 
-    private void updateAndExecute(LoadTask task) {
+    private void updateAndExecute(LoadTask task, boolean retryUndispatched) {
         try {
             this.update(task);
         } catch (RuntimeException | Error failure) {
@@ -761,7 +767,7 @@ public class LoadTaskService {
             throw failure;
         }
         // Frontend resume/retry must preserve a synchronous dispatch failure.
-        this.execute(task);
+        this.execute(task, retryUndispatched);
     }
 
     private void closeUnscheduled(LoadTask task, Throwable failure) {
@@ -827,7 +833,7 @@ public class LoadTaskService {
             this.runningTaskContainer.put(run.task.getId(), run.task);
             this.taskExecutor.execute(run.task, () -> this.complete(run));
         } catch (RuntimeException | Error failure) {
-            this.failDispatch(run, failure, returnAcceptedTask);
+            this.failDispatch(run, failure, returnAcceptedTask, false);
             // A legacy batch is committed. One failure must not skip the later
             // dispatch callbacks or hide the accepted task IDs from the caller.
             if (!returnAcceptedTask && failure instanceof Error) {
@@ -836,7 +842,8 @@ public class LoadTaskService {
         }
     }
 
-    private void failDispatch(AcceptedRun run, Throwable failure, boolean legacyBatch) {
+    private void failDispatch(AcceptedRun run, Throwable failure, boolean legacyBatch,
+                              boolean retryUndispatched) {
         boolean persisted = false;
         LoadTask task = run.task;
         try {
@@ -847,7 +854,7 @@ public class LoadTaskService {
                 }
             }
             try {
-                this.persistDispatchFailure(task, legacyBatch);
+                this.persistDispatchFailure(run, legacyBatch, retryUndispatched);
                 persisted = true;
             } catch (RuntimeException | Error e) {
                 // Dispatch failed after admission committed. Do not make the batch retryable.
@@ -897,7 +904,7 @@ public class LoadTaskService {
                     return;
                 }
             }
-            this.persistDispatchFailure(run.task, true);
+            this.persistDispatchFailure(run, true, false);
             synchronized (this.admissionLock) {
                 this.pendingDispatchFailures.remove(run.task.getId(), run);
                 if (!run.task.isCleanupFailed()) {
@@ -963,11 +970,13 @@ public class LoadTaskService {
                          "Can only resume the PAUSED or FAILED task");
                 task.lock();
                 try {
-                    // Set work mode in incrental mode, load from last breakpoint
+                    boolean retryUndispatched = this.consumeDispatchRetry(task, token,
+                                                                          "load.task.resume.no-permission");
+                    // Resume loading from the last breakpoint.
                     task.getOptions().incrementalMode = true;
                     task.reconnect(token);
                     task.setStatus(LoadStatus.RUNNING);
-                    this.updateAndExecute(task);
+                    this.updateAndExecute(task, retryUndispatched);
                 } finally {
                     task.unlock();
                 }
@@ -1154,6 +1163,25 @@ public class LoadTaskService {
         return task;
     }
 
+    void revokeDispatchRetries(int jobId) {
+        this.mapper.update(null, Wrappers.<LoadTask>update()
+                        .eq("job_id", jobId)
+                        .eq("dispatch_retryable", true)
+                        .set("dispatch_retryable", false));
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                synchronized (LoadTaskService.this.pendingDispatchFailures) {
+                    for (AcceptedRun run : LoadTaskService.this.pendingDispatchFailures.values()) {
+                        if (Objects.equals(run.task.getJobId(), jobId)) {
+                            run.dispatchRetryRevoked = true;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     public LoadTask retry(int taskId, String token) {
         try (TaskReservation reservation = this.reserveTasks(Collections.singletonList(taskId))) {
             synchronized (this.admissionLock) {
@@ -1174,19 +1202,37 @@ public class LoadTaskService {
                          "Can only retry the FAILED or STOPPED task");
                 task.lock();
                 try {
+                    boolean retryUndispatched = this.consumeDispatchRetry(task, token, "load.task.retry.no-permission");
                     // Set work mode in normal mode, load from begin
                     task.getOptions().incrementalMode = false;
                     task.reconnect(token);
                     task.setStatus(LoadStatus.RUNNING);
                     task.setLastDuration(0L);
                     task.setCurrDuration(0L);
-                    this.updateAndExecute(task);
+                    this.updateAndExecute(task, retryUndispatched);
                 } finally {
                     task.unlock();
                 }
                 return task;
             }
         }
+    }
+
+    private boolean consumeDispatchRetry(LoadTask task, String token, String denied) {
+        if (!Boolean.TRUE.equals(task.getDispatchRetryable())) {
+            return false;
+        }
+        Ex.check(token != null && !token.isEmpty(),
+                 "A current authentication token is required to resume loading");
+        // Invalidate the prior cleanup proof before constructing a new native Loader.
+        int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                 .eq("id", task.getId())
+                                 .eq("load_status", LoadStatus.FAILED.getValue())
+                                 .eq("dispatch_retryable", true)
+                                 .set("dispatch_retryable", false));
+        Ex.check(updated == 1, denied);
+        task.setDispatchRetryable(false);
+        return true;
     }
 
     public String readLoadFailedReason(LoadTask task, FileMapping mapping) {
@@ -1405,6 +1451,7 @@ public class LoadTaskService {
 
         private final LoadTask task;
         private final CompletableFuture<Void> completed = new CompletableFuture<>();
+        private volatile boolean dispatchRetryRevoked;
 
         private AcceptedRun(LoadTask task) {
             this.task = task;

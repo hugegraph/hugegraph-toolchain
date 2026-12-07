@@ -35,6 +35,7 @@ import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.util.Ex;
 import org.apache.hugegraph.util.HubbleUtil;
 import org.apache.hugegraph.util.SerializeUtil;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
@@ -137,6 +138,11 @@ public class LoadTask implements Runnable {
     @MergeProperty
     @JsonProperty("status")
     private volatile LoadStatus status;
+
+    @TableField(value = "dispatch_retryable", insertStrategy = FieldStrategy.NEVER,
+                updateStrategy = FieldStrategy.NEVER)
+    @JsonIgnore
+    private Boolean dispatchRetryable;
 
     @TableField("file_read_lines")
     @MergeProperty

@@ -377,28 +377,25 @@ public class IngestController extends BaseController {
 
     @PutMapping("/tasks/{id}/enable")
     public Response enableTask(@PathVariable("id") int id) {
-        JobManager job = jobManagerService.get(id);
-        if (job == null) {
-            return Response.builder().status(Constant.STATUS_NOT_FOUND)
-                           .message("Task not found: " + id).build();
-        }
-        this.requireJobWrite(job);
-        job.setJobStatus(JobStatus.DEFAULT);
-        jobManagerService.update(job);
-        return Response.builder().status(Constant.STATUS_OK).build();
+        return this.changeTaskScheduleStatus(id, JobStatus.DEFAULT);
     }
 
     @PutMapping("/tasks/{id}/disable")
     public Response disableTask(@PathVariable("id") int id) {
-        JobManager job = jobManagerService.get(id);
-        if (job == null) {
-            return Response.builder().status(Constant.STATUS_NOT_FOUND)
-                           .message("Task not found: " + id).build();
+        return this.changeTaskScheduleStatus(id, JobStatus.FAILED);
+    }
+
+    private Response changeTaskScheduleStatus(int id, JobStatus status) {
+        try (LoadTaskService.TaskReservation reservation = this.jobManagerService.reserveJob(id)) {
+            JobManager job = this.jobManagerService.get(id);
+            if (job == null) {
+                return Response.builder().status(Constant.STATUS_NOT_FOUND)
+                               .message("Task not found: " + id).build();
+            }
+            this.requireJobWrite(job);
+            this.jobManagerService.changeScheduleStatus(job, status);
+            return Response.builder().status(Constant.STATUS_OK).build();
         }
-        this.requireJobWrite(job);
-        job.setJobStatus(JobStatus.FAILED);
-        jobManagerService.update(job);
-        return Response.builder().status(Constant.STATUS_OK).build();
     }
 
     // ===== Job endpoints (load_task table) =====

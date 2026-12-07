@@ -19,6 +19,7 @@
 package org.apache.hugegraph.service.load;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -283,6 +284,174 @@ public class IngestTransactionIntegrationTest {
     }
 
     @Test
+    public void testLegacyBatchCanRetryWhenEveryDispatchWasRejected() throws Exception {
+        this.assertLegacyRetryAfterAllDispatchesRejected(false);
+    }
+
+    @Test
+    public void testLegacyBatchCannotRetryAfterExplicitDisable() throws Exception {
+        this.assertLegacyRetryAfterAllDispatchesRejected(true);
+    }
+
+    @Test
+    public void testLegacyResumeConsumesDispatchRetryEligibility() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping first = this.persistedNativeMapping(job.getId(), "first.csv",
+                writeOrphanCleanupSource(uploadRoot, "first"));
+        FileMapping second = this.persistedNativeMapping(job.getId(), "second.csv",
+                writeOrphanCleanupSource(uploadRoot, "second"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, ignored) -> Mockito.when(loader.context())
+                    .thenReturn(Mockito.mock(LoadContext.class, Mockito.RETURNS_DEEP_STUBS)))) {
+            mvc.perform(post(endpoint + "/start")
+                       .param("file_mapping_ids", first.getId().toString(), second.getId().toString()))
+               .andExpect(status().isOk());
+            List<LoadTask> tasks = this.taskService.taskListByJob(job.getId());
+            LoadTask failed = tasks.stream().filter(task -> first.getId().equals(task.getFileId()))
+                                   .findFirst().orElseThrow();
+            LoadTask sibling = tasks.stream().filter(task -> second.getId().equals(task.getFileId()))
+                                    .findFirst().orElseThrow();
+            Assert.assertEquals(LoadStatus.FAILED, failed.getStatus());
+            Assert.assertEquals(Boolean.TRUE, failed.getDispatchRetryable());
+            Assert.assertEquals(LoadStatus.RUNNING, sibling.getStatus());
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+            mvc.perform(post(endpoint + "/resume").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                       .param("task_id", failed.getId().toString()))
+               .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(failed.getId()));
+            Assert.assertEquals(3, loaders.constructed().size());
+            Assert.assertEquals(3, this.executor.executions());
+            LoadTask resumed = this.taskService.get(failed.getId());
+            Assert.assertEquals(LoadStatus.RUNNING, resumed.getStatus());
+            Assert.assertEquals(Boolean.FALSE, resumed.getDispatchRetryable());
+
+            LoadTask runtime = this.taskService.retainedTask(failed.getId());
+            runtime.run();
+            this.executor.complete(runtime);
+            LoadTask completed = this.taskService.get(failed.getId());
+            Assert.assertEquals(LoadStatus.FAILED, completed.getStatus());
+            Assert.assertEquals(Boolean.FALSE, completed.getDispatchRetryable());
+        }
+    }
+
+    @Test
+    public void testLegacyDispatchCleanupFailureDoesNotPersistRetryEligibility() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping mapping = this.persistedNativeMapping(job.getId(), "unsafe.csv",
+                writeOrphanCleanupSource(uploadRoot, "unsafe"));
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, ignored) -> Mockito.doThrow(new IllegalStateException("fixture cleanup failed"))
+                                            .doNothing().when(loader).shutdown())) {
+            ResultActions admitted = this.loadTaskEndpoint().perform(post(this.legacyTaskPath(job.getId()) + "/start")
+                    .param("file_mapping_ids", mapping.getId().toString())).andExpect(status().isOk());
+            LoadTask persisted = this.taskService.taskListByJob(job.getId()).get(0);
+            admitted.andExpect(jsonPath("$[0].id").value(persisted.getId()));
+            Assert.assertEquals(1, this.executor.executions());
+            Mockito.verify(loaders.constructed().get(0)).shutdown();
+            Assert.assertTrue(this.taskService.retainedTask(persisted.getId()).isCleanupFailed());
+            Assert.assertEquals(LoadStatus.FAILED, persisted.getStatus());
+            Assert.assertEquals(Boolean.FALSE, persisted.getDispatchRetryable());
+        }
+    }
+
+    private void assertLegacyRetryAfterAllDispatchesRejected(boolean disable) throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping first = this.persistedNativeMapping(job.getId(), "first.csv",
+                writeOrphanCleanupSource(uploadRoot, "first"));
+        FileMapping second = this.persistedNativeMapping(job.getId(), "second.csv",
+                writeOrphanCleanupSource(uploadRoot, "second"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.reject(true);
+
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, ignored) -> {
+                    LoadContext context = Mockito.mock(LoadContext.class, Mockito.RETURNS_DEEP_STUBS);
+                    Mockito.when(loader.context()).thenReturn(context);
+                    Mockito.when(loader.load()).thenReturn(true);
+                })) {
+            ResultActions admitted = mvc.perform(post(endpoint + "/start")
+                    .param("file_mapping_ids", first.getId().toString(), second.getId().toString()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(2));
+            List<LoadTask> tasks = this.taskService.taskListByJob(job.getId());
+            LoadTask child = tasks.stream().filter(task -> first.getId().equals(task.getFileId()))
+                                  .findFirst().orElseThrow();
+            LoadTask sibling = tasks.stream().filter(task -> second.getId().equals(task.getFileId()))
+                                    .findFirst().orElseThrow();
+            admitted.andExpect(jsonPath("$[0].id").value(child.getId()))
+                    .andExpect(jsonPath("$[1].id").value(sibling.getId()));
+            Assert.assertEquals(LoadStatus.FAILED, child.getStatus());
+            Assert.assertEquals(LoadStatus.FAILED, sibling.getStatus());
+            Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
+            Assert.assertTrue(Files.isRegularFile(Path.of(child.getOptions().file)));
+            Assert.assertTrue(Files.isRegularFile(Path.of(sibling.getOptions().file)));
+            Assert.assertEquals(2, this.executor.executions());
+            this.executor.reject(false);
+
+            if (disable) {
+                this.ingestEndpoint().perform(put(Constant.API_VERSION + "ingest/tasks/" + job.getId() + "/disable"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.status").value(Constant.STATUS_OK));
+                Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                        .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                        .param("task_id", child.getId().toString())));
+                Assert.assertEquals(2, this.executor.executions());
+                Assert.assertEquals(2, loaders.constructed().size());
+                Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(child.getId()).getStatus());
+                Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
+                return;
+            }
+
+            this.executor.rejectAt(3);
+            Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", child.getId().toString())));
+            Assert.assertEquals("Retry must reach the executor even when it rejects again", 3,
+                                this.executor.executions());
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(child.getId()).getStatus());
+
+            this.executor.rejectAt(0);
+            mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                       .param("task_id", child.getId().toString()))
+               .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(child.getId()));
+            Assert.assertEquals(4, this.executor.executions());
+            Assert.assertEquals(4, loaders.constructed().size());
+            LoadTask retried = this.taskService.get(child.getId());
+            Assert.assertEquals(LoadStatus.RUNNING, retried.getStatus());
+            Assert.assertEquals(child.getOptions().file, retried.getOptions().file);
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+            LoadTask runtime = this.taskService.retainedTask(child.getId());
+            runtime.run();
+            this.executor.complete(runtime);
+            this.jobService.refreshStatus(this.jobService.get(job.getId()));
+            Assert.assertEquals(LoadStatus.SUCCEED, this.taskService.get(child.getId()).getStatus());
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(sibling.getId()).getStatus());
+            Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
+
+            mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                       .param("task_id", sibling.getId().toString()))
+               .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(sibling.getId()));
+            Assert.assertEquals(5, this.executor.executions());
+            Assert.assertEquals(5, loaders.constructed().size());
+            LoadTask retriedSibling = this.taskService.get(sibling.getId());
+            Assert.assertEquals(LoadStatus.RUNNING, retriedSibling.getStatus());
+            Assert.assertEquals(sibling.getOptions().file, retriedSibling.getOptions().file);
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+        }
+    }
+
+    @Test
     public void testLegacyFailureRetryPreservesConcurrentParentTransition() throws Exception {
         JobManager job = this.saveLegacyJob();
         FileMapping mapping = this.persistedMapping(job.getId(), "rejected.csv");
@@ -316,6 +485,44 @@ public class IngestTransactionIntegrationTest {
         Assert.assertEquals(JobStatus.SUCCESS, this.jobService.get(job.getId()).getJobStatus());
         Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(childId).getStatus());
         this.taskService.remove(childId);
+    }
+
+    @Test
+    public void testLegacyAdminStatusChangeRevokesPendingDispatchRetryEligibility() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping mapping = this.persistedMapping(job.getId(), "rejected.csv");
+        this.executor.rejectAt(1);
+        this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_failed_marker " +
+                          "CHECK (load_status <> " + LoadStatus.FAILED.getValue() + ")");
+        int childId;
+        try {
+            this.loadTaskEndpoint().perform(post(this.legacyTaskPath(job.getId()) + "/start")
+                                           .param("file_mapping_ids", mapping.getId().toString()))
+                .andExpect(status().isOk());
+            childId = this.taskService.taskListByJob(job.getId()).get(0).getId();
+            Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(childId).getStatus());
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+            MockMvc ingest = this.ingestEndpoint();
+            String task = Constant.API_VERSION + "ingest/tasks/" + job.getId();
+            ingest.perform(put(task + "/disable"))
+                  .andExpect(status().isOk()).andExpect(jsonPath("$.status").value(Constant.STATUS_OK));
+            Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
+            ingest.perform(put(task + "/enable"))
+                  .andExpect(status().isOk()).andExpect(jsonPath("$.status").value(Constant.STATUS_OK));
+            JobManager enabled = this.jobService.get(job.getId());
+            Assert.assertEquals(JobStatus.DEFAULT, enabled.getJobStatus());
+            Assert.assertTrue(this.jobService.transitionStatus(enabled, JobStatus.LOADING));
+        } finally {
+            this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_failed_marker");
+        }
+
+        this.taskService.retryDispatchFailure();
+
+        LoadTask child = this.taskService.get(childId);
+        Assert.assertEquals(LoadStatus.FAILED, child.getStatus());
+        Assert.assertEquals(Boolean.FALSE, child.getDispatchRetryable());
+        Assert.assertEquals(1, this.executor.executions());
     }
 
     private void assertLegacyDispatchFailureRecovery(boolean recover) throws Exception {
