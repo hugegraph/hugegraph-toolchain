@@ -3038,7 +3038,15 @@ public class IngestTransactionIntegrationTest {
 
         @Override
         public List<LoadTask> taskListByJob(int jobId) {
-            List<LoadTask> snapshot = super.taskListByJob(jobId);
+            return this.notifyTaskSnapshot(super.taskListByJob(jobId));
+        }
+
+        @Override
+        public List<LoadTask> taskMetadataByJob(int jobId) {
+            return this.notifyTaskSnapshot(super.taskMetadataByJob(jobId));
+        }
+
+        private List<LoadTask> notifyTaskSnapshot(List<LoadTask> snapshot) {
             Runnable action = this.afterTaskSnapshot;
             this.afterTaskSnapshot = null;
             if (action != null) {
