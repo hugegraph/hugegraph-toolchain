@@ -27,6 +27,7 @@ import org.apache.hugegraph.annotation.MergeProperty;
 import org.apache.hugegraph.entity.GraphConnection;
 import org.apache.hugegraph.entity.enums.LoadStatus;
 import org.apache.hugegraph.exception.InternalException;
+import org.apache.hugegraph.handler.LoadTaskOptionsTypeHandler;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
@@ -112,7 +113,7 @@ public class LoadTask implements Runnable {
     @JsonProperty("file_name")
     private String fileName;
 
-    @TableField(value = "options", typeHandler = JacksonTypeHandler.class)
+    @TableField(value = "options", typeHandler = LoadTaskOptionsTypeHandler.class)
     @MergeProperty
     @JsonProperty(value = "options", access = JsonProperty.Access.WRITE_ONLY)
     private LoadOptions options;

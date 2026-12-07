@@ -474,36 +474,57 @@ public class LoadTaskService {
         }
         Set<LoadStatus> terminal = Set.of(LoadStatus.SUCCEED, LoadStatus.FAILED, LoadStatus.STOPPED);
         List<LoadTask> candidates = this.mapper.selectList(Wrappers.<LoadTask>query()
-                .select("id", "job_id")
+                .select("id", "job_id", "load_status")
                 .isNotNull("job_id")
                 .in("load_status", LoadStatus.SUCCEED.getValue(),
                     LoadStatus.FAILED.getValue(), LoadStatus.STOPPED.getValue())
-                .notExists("SELECT 1 FROM job_manager WHERE job_manager.id = load_task.job_id"));
+                .like("options", LoadTaskArtifacts.ROOT_DIRECTORY)
+                .notExists("SELECT 1 FROM job_manager WHERE job_manager.id = load_task.job_id")
+                .orderByAsc("id"));
         for (LoadTask candidate : candidates) {
-            try (TaskReservation job = this.tryReserveJob(candidate.getJobId())) {
-                if (job == null) {
-                    continue;
+            try {
+                if (this.canCleanDetachedArtifacts(candidate)) {
+                    this.cleanDetachedTaskArtifacts(candidate, terminal);
                 }
-                Lock task = this.taskControls.get(candidate.getId());
-                if (!task.tryLock()) {
-                    continue;
+            } catch (RuntimeException failure) {
+                // A malformed options payload must not prevent cleaning later tasks.
+                log.warn("Could not sweep detached load task {} ({})",
+                         candidate.getId(), failure.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private void cleanDetachedTaskArtifacts(LoadTask candidate, Set<LoadStatus> terminal) {
+        try (TaskReservation job = this.tryReserveJob(candidate.getJobId())) {
+            if (job == null) {
+                return;
+            }
+            Lock task = this.taskControls.get(candidate.getId());
+            if (!task.tryLock()) {
+                return;
+            }
+            try {
+                LoadTask current = this.get(candidate.getId());
+                if (current == null || !Objects.equals(current.getJobId(), candidate.getJobId()) ||
+                    !terminal.contains(current.getStatus()) ||
+                    this.jobManagerMapper.selectById(current.getJobId()) != null ||
+                    !this.canCleanDetachedArtifacts(current)) {
+                    return;
                 }
-                try {
-                    LoadTask current = this.get(candidate.getId());
-                    if (current == null || !Objects.equals(current.getJobId(), candidate.getJobId()) ||
-                        !terminal.contains(current.getStatus()) ||
-                        this.jobManagerMapper.selectById(current.getJobId()) != null ||
-                        !this.canCleanDetachedArtifacts(current)) {
-                        continue;
-                    }
-                    Path directory = this.ownedMappingDirectory(current);
-                    if (directory != null && Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-                        // Keep the detached row so a later sweep can retry a failed disk removal.
-                        this.deleteTaskArtifacts(directory, current.getId(), null);
-                    }
-                } finally {
-                    task.unlock();
+                Path directory = this.ownedMappingDirectory(current);
+                if (directory == null) {
+                    return;
                 }
+                if (Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    this.deleteTaskArtifacts(directory, current.getId(), null);
+                }
+                if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    // Keep the row for job ID allocation, but stop retrying the removed path.
+                    current.getOptions().file = null;
+                    this.update(current);
+                }
+            } finally {
+                task.unlock();
             }
         }
     }

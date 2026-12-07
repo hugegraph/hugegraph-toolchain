@@ -1049,6 +1049,8 @@ public class IngestTransactionIntegrationTest {
         JobManager job = this.saveLegacyJob();
         Path artifactRoot = this.temporaryMappingArtifactRoot();
         Path uploadRoot = artifactRoot.getParent();
+        FileMapping corrupt = this.persistedNativeMapping(job.getId(), "corrupt.csv",
+                writeOrphanCleanupSource(uploadRoot, "corrupt"));
         FileMapping complete = this.persistedNativeMapping(job.getId(), "complete.csv",
                 writeOrphanCleanupSource(uploadRoot, "complete"));
         FileMapping running = this.persistedNativeMapping(job.getId(), "running.csv",
@@ -1068,12 +1070,14 @@ public class IngestTransactionIntegrationTest {
                     Mockito.when(loader.load()).thenReturn(true);
                 })) {
             this.loadTaskEndpoint().perform(post(this.legacyTaskPath(job.getId()) + "/start")
-                    .param("file_mapping_ids", complete.getId().toString(), running.getId().toString(),
-                           failed.getId().toString())).andExpect(status().isOk());
-            Assert.assertEquals(3, loaders.constructed().size());
+                    .param("file_mapping_ids", corrupt.getId().toString(), complete.getId().toString(),
+                           running.getId().toString(), failed.getId().toString())).andExpect(status().isOk());
+            Assert.assertEquals(4, loaders.constructed().size());
         }
 
         List<LoadTask> tasks = this.taskService.taskListByJob(job.getId());
+        LoadTask corruptTask = tasks.stream().filter(task -> corrupt.getId().equals(task.getFileId()))
+                                    .findFirst().orElseThrow();
         LoadTask completeTask = tasks.stream().filter(task -> complete.getId().equals(task.getFileId()))
                                      .findFirst().orElseThrow();
         LoadTask runningTask = tasks.stream().filter(task -> running.getId().equals(task.getFileId()))
@@ -1090,6 +1094,7 @@ public class IngestTransactionIntegrationTest {
         Assert.assertNull(this.taskService.retainedTask(failedTask.getId()));
         runningTask.setStatus(LoadStatus.RUNNING);
         this.taskService.update(runningTask);
+        Path corruptSnapshot = Path.of(corruptTask.getOptions().file);
         Path completedSnapshot = Path.of(completeTask.getOptions().file);
         Path runningSnapshot = Path.of(runningTask.getOptions().file);
         Path failedSnapshot = Path.of(failedTask.getOptions().file);
@@ -1098,6 +1103,13 @@ public class IngestTransactionIntegrationTest {
         Assert.assertTrue(Files.isRegularFile(completedSnapshot));
         Assert.assertTrue(Files.isRegularFile(runningSnapshot));
         Assert.assertTrue(Files.isRegularFile(failedSnapshot));
+        Assert.assertTrue(Files.isRegularFile(corruptSnapshot));
+        Assert.assertTrue(corruptTask.getId() < completeTask.getId());
+        // Keep the owned path marker in the malformed payload so the row is a sweep candidate.
+        String malformedOptions = "{\"password\":\"fixture-sweep-secret-canary\",\"file\":\"" +
+                                  corruptSnapshot + "\"";
+        this.jdbc.update("UPDATE load_task SET load_status = ?, options = ? WHERE id = ?",
+                         LoadStatus.SUCCEED.getValue(), malformedOptions, corruptTask.getId());
 
         new TransactionTemplate(this.transactionManager).executeWithoutResult(transaction -> {
             this.jobService.removeByGraph("DEFAULT", "hugegraph");
@@ -1107,18 +1119,28 @@ public class IngestTransactionIntegrationTest {
         this.mappingService.deleteOrphanedJobFiles();
         Assert.assertNotNull(this.jobService.get(job.getId()));
         Assert.assertTrue(Files.exists(completedSnapshot));
+        Assert.assertEquals(completedSnapshot.toString(), this.taskService.get(completeTask.getId()).getOptions().file);
 
         this.jobService.removeByGraph("DEFAULT", "hugegraph");
         this.mappingService.deleteOrphanedJobFiles();
 
         Assert.assertNull(this.jobService.get(job.getId()));
         Assert.assertFalse(Files.exists(completedSnapshot.getParent()));
+        Assert.assertTrue(Files.exists(corruptSnapshot));
+        Assert.assertEquals(malformedOptions, this.jdbc.queryForObject("SELECT options FROM load_task WHERE id = ?",
+                                                                       String.class, corruptTask.getId()));
         Assert.assertTrue(Files.exists(runningSnapshot));
         Assert.assertTrue(Files.exists(failedSnapshot));
         Assert.assertEquals("other mapping", Files.readString(unrelated));
-        Assert.assertEquals(LoadStatus.SUCCEED, this.taskService.get(completeTask.getId()).getStatus());
-        Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(runningTask.getId()).getStatus());
-        Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(failedTask.getId()).getStatus());
+        LoadTask completed = this.taskService.get(completeTask.getId());
+        Assert.assertEquals(LoadStatus.SUCCEED, completed.getStatus());
+        Assert.assertNull(completed.getOptions().file);
+        LoadTask detachedRunning = this.taskService.get(runningTask.getId());
+        Assert.assertEquals(LoadStatus.RUNNING, detachedRunning.getStatus());
+        Assert.assertEquals(runningSnapshot.toString(), detachedRunning.getOptions().file);
+        LoadTask detachedFailed = this.taskService.get(failedTask.getId());
+        Assert.assertEquals(LoadStatus.FAILED, detachedFailed.getStatus());
+        Assert.assertEquals(failedSnapshot.toString(), detachedFailed.getOptions().file);
     }
 
     private static Path writeOrphanCleanupSource(Path uploadRoot, String directory) throws Exception {

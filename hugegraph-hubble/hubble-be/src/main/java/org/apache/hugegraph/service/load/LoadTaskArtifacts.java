@@ -30,7 +30,7 @@ import org.apache.hugegraph.entity.load.LoadTask;
 
 final class LoadTaskArtifacts {
 
-    private static final String ROOT_DIRECTORY = "load-task-mappings";
+    static final String ROOT_DIRECTORY = "load-task-mappings";
 
     private LoadTaskArtifacts() {
     }
