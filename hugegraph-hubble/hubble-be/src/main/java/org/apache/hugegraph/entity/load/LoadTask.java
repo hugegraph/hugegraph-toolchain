@@ -152,6 +152,15 @@ public class LoadTask implements Runnable {
     @JsonIgnore
     private Boolean dispatchCleanupUnconfirmed;
 
+    @TableField(value = "queued_dispatch_owner", insertStrategy = FieldStrategy.NEVER,
+                updateStrategy = FieldStrategy.NEVER)
+    @JsonIgnore
+    private volatile String queuedDispatchOwner;
+
+    @TableField(exist = false)
+    @JsonIgnore
+    private transient Runnable claimQueuedDispatch;
+
     @TableField("file_read_lines")
     @MergeProperty
     @JsonProperty("file_read_lines")
@@ -218,6 +227,9 @@ public class LoadTask implements Runnable {
         this.cleanupFailed = false;
         Throwable failure = null;
         try {
+            if (this.claimQueuedDispatch != null) {
+                this.claimQueuedDispatch.run();
+            }
             // A queued task can be paused before its worker starts.
             noError = this.context().stopped() ? this.context().noError() : this.loader.load();
         } catch (Throwable e) {

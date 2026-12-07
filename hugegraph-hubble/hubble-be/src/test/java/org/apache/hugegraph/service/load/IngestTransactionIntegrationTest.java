@@ -25,6 +25,9 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -51,6 +54,7 @@ import com.google.common.util.concurrent.Striped;
 import com.sun.net.httpserver.HttpServer;
 import com.zaxxer.hikari.HikariDataSource;
 
+import org.h2.api.ErrorCode;
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.rules.TemporaryFolder;
@@ -62,8 +66,11 @@ import org.mockito.MockedConstruction;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.boot.SpringBootConfiguration;
+import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Bean;
@@ -295,6 +302,53 @@ public class IngestTransactionIntegrationTest {
     @Test
     public void testLegacyBatchPersistsFailedChildWhenFailureWriteRecovers() throws Exception {
         this.assertLegacyDispatchFailureRecovery(true);
+    }
+
+    @Test
+    public void testRejectedLegacyDispatchIsReconciledAfterProcessLoss() throws Exception {
+        Path storage = this.nativeFolder.newFolder("dispatch-restart").toPath();
+        Process producer = startCrashProcess(storage, "admit");
+        try {
+            Path ready = storage.resolve("pool-empty");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+            while (!Files.exists(ready) && System.nanoTime() < deadline &&
+                   !producer.waitFor(25, TimeUnit.MILLISECONDS)) {
+                // Wait for the producer to evict all pooled connections.
+            }
+            Assert.assertTrue(Files.readString(storage.resolve("admit.log")), Files.exists(ready));
+            awaitCrashProcess(startCrashProcess(storage, "probe"), storage, "probe", 0);
+            Assert.assertTrue("The database probe must run before the producer exits", producer.isAlive());
+            Files.createFile(storage.resolve("halt"));
+            awaitCrashProcess(producer, storage, "admit", LegacyDispatchCrashProcess.CRASH_EXIT_CODE);
+        } finally {
+            stopCrashProcess(producer);
+        }
+        awaitCrashProcess(startCrashProcess(storage, "reopen"), storage, "reopen", 0);
+    }
+
+    private static Process startCrashProcess(Path storage, String phase) throws Exception {
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        return new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx384m", "-XX:ActiveProcessorCount=2", "-cp", classpath, LegacyDispatchCrashProcess.class.getName(),
+                phase, storage.toString()).redirectErrorStream(true)
+                .redirectOutput(storage.resolve(phase + ".log").toFile()).start();
+    }
+
+    private static void awaitCrashProcess(Process child, Path storage, String phase, int expectedExit)
+                                          throws Exception {
+        try {
+            Assert.assertTrue("Dispatch " + phase + " process timed out", child.waitFor(45, TimeUnit.SECONDS));
+            Assert.assertEquals(Files.readString(storage.resolve(phase + ".log")), expectedExit, child.exitValue());
+        } finally {
+            stopCrashProcess(child);
+        }
+    }
+
+    private static void stopCrashProcess(Process child) throws InterruptedException {
+        if (child.isAlive()) {
+            child.destroyForcibly();
+            Assert.assertTrue(child.waitFor(5, TimeUnit.SECONDS));
+        }
     }
 
     @Test
@@ -2939,6 +2993,156 @@ public class IngestTransactionIntegrationTest {
     private int count(String table) {
         return this.jdbc.queryForObject("SELECT COUNT(*) FROM " + table,
                                         Integer.class);
+    }
+
+    public static final class LegacyDispatchCrashProcess {
+
+        private static final int CRASH_EXIT_CODE = 23;
+
+        public static void main(String[] args) throws Exception {
+            boolean producer = "admit".equals(args[0]);
+            Path storage = Path.of(args[1]).toRealPath();
+            String url = "jdbc:h2:file:" + storage.resolve("fixture") + ";WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE";
+            if ("probe".equals(args[0])) {
+                SQLException locked = (SQLException) Assert.assertThrows(SQLException.class, () -> {
+                    try (Connection ignored = DriverManager.getConnection(url + ";IFEXISTS=TRUE", "sa", "")) {
+                        Assert.fail("A second JVM opened the producer's database");
+                    }
+                });
+                Assert.assertEquals(ErrorCode.DATABASE_ALREADY_OPEN_1, locked.getErrorCode());
+                return;
+            }
+            String[] properties = IngestTransactionIntegrationTest.class
+                                  .getAnnotation(SpringBootTest.class).properties();
+            try (ConfigurableApplicationContext context = new SpringApplicationBuilder(TestConfiguration.class)
+                    .initializers(application -> {
+                        application.getBeanFactory().registerSingleton("vertexLabelService",
+                                                                      Mockito.mock(VertexLabelService.class));
+                        application.getBeanFactory().registerSingleton("edgeLabelService",
+                                                                      Mockito.mock(EdgeLabelService.class));
+                    })
+                    .web(WebApplicationType.NONE)
+                    .properties(properties)
+                    .run("--spring.datasource.url=" + url, "--spring.sql.init.mode=" +
+                         (producer ? "always" : "never"), "--spring.main.banner-mode=off",
+                         "--spring.sql.init.schema-locations=classpath:database/ingest-transaction-schema.sql",
+                         "--spring.datasource.hikari.minimum-idle=0",
+                         "--spring.datasource.hikari.maximum-pool-size=2")) {
+                DataSource dataSource = context.getBean(DataSource.class);
+                JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+                TestLoadTaskService tasks = context.getBean(TestLoadTaskService.class);
+                RecordingLoadTaskExecutor executor = context.getBean(RecordingLoadTaskExecutor.class);
+                if (producer) {
+                    admitRejectedBatch(context, jdbc, tasks, executor, storage);
+                    var pool = dataSource.unwrap(HikariDataSource.class).getHikariPoolMXBean();
+                    pool.softEvictConnections();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (pool.getTotalConnections() > 0 && System.nanoTime() < deadline) {
+                        Thread.sleep(25L);
+                    }
+                    Assert.assertEquals("The producer must hold the file independently of the pool",
+                                        0, pool.getTotalConnections());
+                    Files.createFile(storage.resolve("pool-empty"));
+                    deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                    while (!Files.exists(storage.resolve("halt")) && System.nanoTime() < deadline) {
+                        Thread.sleep(25L);
+                    }
+                    Assert.assertTrue("The producer did not receive the halt signal",
+                                      Files.exists(storage.resolve("halt")));
+                    Runtime.getRuntime().halt(CRASH_EXIT_CODE);
+                }
+
+                int id = jdbc.queryForObject("SELECT id FROM load_task WHERE file_name = 'people.csv'",
+                                             Integer.class);
+                int claimedId = jdbc.queryForObject("SELECT id FROM load_task WHERE file_name = 'claimed.csv'",
+                                                    Integer.class);
+                Assert.assertEquals(LoadStatus.RUNNING, tasks.get(id).getStatus());
+                Assert.assertNull(tasks.retainedTask(id));
+                Assert.assertEquals(0, executor.executions());
+                Assert.assertThrows(ExternalException.class, () -> tasks.stop(id));
+                Assert.assertThrows(ExternalException.class, () -> tasks.pause(id));
+                Assert.assertEquals(LoadStatus.RUNNING, tasks.get(id).getStatus());
+                jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT crash_reject_failed");
+                tasks.updateLoadTaskProgress();
+                LoadTask recovered = tasks.get(id);
+                Assert.assertEquals("A fresh process must reconcile the rejected dispatch",
+                                    LoadStatus.FAILED, recovered.getStatus());
+                Assert.assertEquals(Boolean.TRUE, recovered.getDispatchCleanupUnconfirmed());
+                Assert.assertEquals(Boolean.FALSE, recovered.getDispatchRetryable());
+                Assert.assertNull(recovered.getQueuedDispatchOwner());
+                Assert.assertThrows(ExternalException.class, () -> tasks.retry(id, "fixture-token"));
+                Assert.assertThrows(ExternalException.class, () -> tasks.remove(id));
+                LoadTask claimed = tasks.get(claimedId);
+                Assert.assertEquals(LoadStatus.RUNNING, claimed.getStatus());
+                Assert.assertEquals(Boolean.FALSE, claimed.getDispatchCleanupUnconfirmed());
+                Assert.assertNull(claimed.getQueuedDispatchOwner());
+                Assert.assertEquals(JobStatus.LOADING, context.getBean(JobManagerService.class)
+                                                              .get(recovered.getJobId()).getJobStatus());
+                Assert.assertEquals(0, executor.executions());
+            }
+        }
+
+        private static void admitRejectedBatch(ConfigurableApplicationContext context, JdbcTemplate jdbc,
+                                               TestLoadTaskService tasks, RecordingLoadTaskExecutor executor,
+                                               Path storage) throws Exception {
+            IngestTransactionIntegrationTest fixture = new IngestTransactionIntegrationTest();
+            JobManagerService jobs = context.getBean(JobManagerService.class);
+            FileMappingService mappings = context.getBean(FileMappingService.class);
+            HugeConfig config = context.getBean(HugeConfig.class);
+            Mockito.when(config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(storage.toString());
+            JobManager job = fixture.job();
+            job.setJobStatus(JobStatus.SETTING);
+            jobs.save(job);
+            FileMapping mapping = fixture.mapping();
+            mapping.setJobId(job.getId());
+            mapping.setPath(Files.writeString(storage.resolve("people.csv"), "name\nexample\n").toString());
+            mappings.save(mapping);
+            FileMapping sibling = fixture.mapping();
+            sibling.setName("claimed.csv");
+            sibling.setJobId(job.getId());
+            sibling.setPath(Files.writeString(storage.resolve("claimed.csv"), "name\nsibling\n").toString());
+            mappings.save(sibling);
+            jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT crash_reject_failed CHECK (load_status <> " +
+                         LoadStatus.FAILED.getValue() + ")");
+            executor.rejectAt(1);
+            tasks.useNativeStart(true);
+            AtomicReference<LoadTask> worker = new AtomicReference<>();
+            AtomicInteger claimedCalls = new AtomicInteger();
+            try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                    (loader, mockContext) -> {
+                        if (mockContext.getCount() == 1) {
+                            Mockito.doThrow(new IllegalStateException("fixture cleanup failed"))
+                                   .when(loader).shutdown();
+                        } else {
+                            Mockito.when(loader.context())
+                                   .thenReturn(Mockito.mock(LoadContext.class, Mockito.RETURNS_DEEP_STUBS));
+                            Mockito.when(loader.load()).thenAnswer(invocation -> {
+                                Assert.assertNull(tasks.get(worker.get().getId()).getQueuedDispatchOwner());
+                                claimedCalls.incrementAndGet();
+                                return true;
+                            });
+                        }
+                    })) {
+                List<LoadTask> accepted = jobs.startLegacyBatch(fixture.connection(), job.getId(),
+                        List.of(mapping.getId(), sibling.getId()), fixture.client());
+                Assert.assertEquals(2, loaders.constructed().size());
+                Mockito.verify(loaders.constructed().get(0)).shutdown();
+                Assert.assertEquals(2, executor.executions());
+                LoadTask queued = tasks.get(accepted.get(0).getId());
+                Assert.assertEquals(LoadStatus.RUNNING, queued.getStatus());
+                Assert.assertNotNull("A failed write must leave the queued owner intact",
+                                     queued.getQueuedDispatchOwner());
+                Assert.assertEquals(Boolean.FALSE, queued.getDispatchCleanupUnconfirmed());
+
+                worker.set(accepted.get(1));
+                Assert.assertNotNull(tasks.get(worker.get().getId()).getQueuedDispatchOwner());
+                worker.get().run();
+                Assert.assertEquals(1, claimedCalls.get());
+                // Simulate termination after native load but before its final status callback.
+                Assert.assertEquals(LoadStatus.RUNNING, tasks.get(worker.get().getId()).getStatus());
+            }
+        }
+
     }
 
     @SpringBootConfiguration
