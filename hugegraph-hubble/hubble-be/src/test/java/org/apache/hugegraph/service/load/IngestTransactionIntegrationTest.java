@@ -54,6 +54,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.junit4.SpringRunner;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
@@ -68,6 +69,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.test.util.ReflectionTestUtils;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import org.apache.hugegraph.driver.HugeClient;
@@ -221,6 +223,48 @@ public class IngestTransactionIntegrationTest {
             this.closeLoader(first);
             this.closeLoader(second);
             this.closeLoader(retry);
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testDeletingIngestJobsKeepsUploadedDatasourceAvailable() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        try {
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_FORMAT_LIST)).thenReturn(List.of("csv"));
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_SINGLE_FILE_SIZE_LIMIT)).thenReturn(1024L);
+            MockMvc mvc = this.ingestEndpoint();
+            String contents = "name\nmarko\n";
+            mvc.perform(multipart(Constant.API_VERSION + "ingest/files/upload")
+                                .file(new MockMultipartFile("file", "people.csv", "text/csv",
+                                                           contents.getBytes(StandardCharsets.UTF_8))))
+               .andExpect(status().isOk());
+            Path source;
+            try (var files = Files.walk(root.resolve("ingest"))) {
+                source = files.filter(Files::isRegularFile).findFirst().orElseThrow();
+            }
+            LoadTask first = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                              connection, this.client());
+            LoadTask second = this.jobService.createIngestTask(this.job().setJobName("tx-beta"),
+                                                               this.nativeMapping(source, "beta"),
+                                                               connection, this.client());
+            this.finishFixture(first, LoadStatus.SUCCEED);
+            this.finishFixture(second, LoadStatus.SUCCEED);
+            mvc.perform(delete(Constant.API_VERSION + "ingest/tasks/" + first.getJobId()))
+               .andExpect(status().isOk());
+            this.assertTableCounts(1, 1, 1);
+            Assert.assertEquals(contents, Files.readString(source));
+            mvc.perform(delete(Constant.API_VERSION + "ingest/tasks/" + second.getJobId()))
+               .andExpect(status().isOk());
+            this.assertTableCounts(0, 0, 0);
+            Assert.assertEquals(contents, Files.readString(source));
+            LoadTask reused = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                               connection, this.client());
+            this.finishFixture(reused, LoadStatus.SUCCEED);
+            this.assertTableCounts(1, 1, 1);
+        } finally {
             server.stop(0);
         }
     }
@@ -1185,6 +1229,7 @@ public class IngestTransactionIntegrationTest {
         };
         ReflectionTestUtils.setField(controller, "loadTaskService", this.taskService);
         ReflectionTestUtils.setField(controller, "jobManagerService", this.jobService);
+        ReflectionTestUtils.setField(controller, "config", this.config);
         return MockMvcBuilders.standaloneSetup(controller).build();
     }
 

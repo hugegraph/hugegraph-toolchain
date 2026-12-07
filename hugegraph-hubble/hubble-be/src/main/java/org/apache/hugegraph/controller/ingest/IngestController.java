@@ -158,7 +158,7 @@ public class IngestController extends BaseController {
         Path uploadRoot = Paths.get(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION))
                                .toAbsolutePath()
                                .normalize();
-        Path target = uploadRoot.resolve("ingest")
+        Path target = uploadRoot.resolve(FileMappingService.INGEST_UPLOAD_DIRECTORY)
                                 .resolve(UUID.randomUUID().toString())
                                 .resolve(fileName)
                                 .normalize();

@@ -76,6 +76,7 @@ public class FileMappingService {
     public static final String CONN_PREIFX = "graph-connection-";
     public static final String JOB_PREIFX = "job-";
     public static final String FILE_PREIFX = "file-mapping-";
+    public static final String INGEST_UPLOAD_DIRECTORY = "ingest";
 
     private static final String TOKEN_SUFFIX_CHARS =
             "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -433,6 +434,11 @@ public class FileMappingService {
         Path uploadRoot = this.uploadRootPath();
         if (safePath.toPath().equals(uploadRoot)) {
             throw new InternalException("load.upload.file.path.outside-root", safePath, uploadRoot);
+        }
+        Path ingestRoot = this.normalizePath(uploadRoot.resolve(INGEST_UPLOAD_DIRECTORY).toFile());
+        if (safePath.toPath().startsWith(ingestRoot)) {
+            // An uploaded datasource can be reused even after its current jobs are gone.
+            return;
         }
         if (!safePath.exists()) {
             log.info("Skip deleting path {} for mapping {} because it no " +
