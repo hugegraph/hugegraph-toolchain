@@ -19,6 +19,7 @@
 package org.apache.hugegraph.service.algorithm;
 
 // TODO import difference
+import org.apache.hugegraph.api.gremlin.GremlinRequest;
 import org.apache.hugegraph.api.traverser.NeighborRankAPI;
 import org.apache.hugegraph.api.traverser.PersonalRankAPI;
 //import org.apache.hugegraph.client.api.traverser.PersonalRankAPI;
@@ -102,6 +103,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -1339,9 +1341,12 @@ public class OltpAlgoService {
                 if (frontier.isEmpty()) {
                     break;
                 }
-                int eligibleCount = eligibleIds.size();
+                List<Object> oneSlotIds = eligibleIds.stream()
+                        .filter(id -> degrees.getOrDefault(id, 0) == degreeLimit - 1)
+                        .toList();
                 ResultSet resultSet = this.querySupplementalEdges(client, frontier, eligibleIds,
-                                                                  offset, edgeLimit);
+                                                                  oneSlotIds, offset, edgeLimit);
+                boolean candidateSetChanged = false;
                 for (Iterator<Result> iter = resultSet.iterator(); iter.hasNext();) {
                     Edge edge = iter.next().getEdge();
                     Object source = edge.sourceId();
@@ -1356,12 +1361,16 @@ public class OltpAlgoService {
                         continue;
                     }
                     edges.put(edge.id(), edge);
-                    if (degrees.merge(source, 1, Integer::sum) == degreeLimit) {
+                    int sourceDegree = degrees.merge(source, 1, Integer::sum);
+                    int targetDegree = degrees.merge(target, 1, Integer::sum);
+                    if (sourceDegree == degreeLimit) {
                         eligibleIds.remove(source);
                     }
-                    if (degrees.merge(target, 1, Integer::sum) == degreeLimit) {
+                    if (targetDegree == degreeLimit) {
                         eligibleIds.remove(target);
                     }
+                    candidateSetChanged |= sourceDegree >= degreeLimit - 1 ||
+                                           targetDegree >= degreeLimit - 1;
                     if (edges.size() == edgeLimit) {
                         return;
                     }
@@ -1369,15 +1378,16 @@ public class OltpAlgoService {
                 if (resultSet.size() < edgeLimit) {
                     break;
                 }
-                // Removing saturated vertices changes the candidate stream. Restart rather
-                // than applying an offset that could skip still-eligible edges.
-                offset = eligibleIds.size() == eligibleCount ? offset + edgeLimit : 0;
+                // A saturated vertex or one newly unable to accept a self-loop
+                // changes the candidate stream and invalidates the offset.
+                offset = candidateSetChanged ? 0 : offset + edgeLimit;
             }
         }
     }
 
     private ResultSet querySupplementalEdges(HugeClient client, List<Object> frontier,
-                                             Set<Object> eligibleIds, long offset, int pageSize) {
+                                             Set<Object> eligibleIds, List<Object> oneSlotIds,
+                                             long offset, int pageSize) {
         List<Object> textIds = new ArrayList<>();
         List<Object> numericIds = new ArrayList<>();
         for (Object id : eligibleIds) {
@@ -1390,16 +1400,26 @@ public class OltpAlgoService {
         List<String> escapedIds = frontier.stream().map(GremlinUtil::escapeId).toList();
         String ids = StringUtils.join(escapedIds, ",");
         // HugeGraph's hasId compares text and numeric ID lists differently.
-        String gremlin = String.format("g.V(%s).bothE()" +
+        String loopFilter = oneSlotIds.isEmpty() ? "" :
+                ".not(and(or(where(outV().hasId(P.within(oltp_one_text_ids)))," +
+                "where(outV().hasId(P.within(oltp_one_numeric_ids))))," +
+                "where(bothV().dedup().count().is(P.eq(1L)))))";
+        String gremlin = String.format(Locale.ROOT, "g.V(%s).bothE()" +
                 ".or(where(outV().hasId(P.within(oltp_text_ids)))," +
                 "where(outV().hasId(P.within(oltp_numeric_ids))))" +
                 ".or(where(inV().hasId(P.within(oltp_text_ids)))," +
                 "where(inV().hasId(P.within(oltp_numeric_ids))))" +
-                ".range(%d,%d)", ids, offset, offset + pageSize);
-        return client.gremlin().gremlin(gremlin)
-                     .binding("oltp_text_ids", textIds)
-                     .binding("oltp_numeric_ids", numericIds)
-                     .execute();
+                "%s.range(%d,%d)", ids, loopFilter, offset, offset + pageSize);
+        GremlinRequest.Builder request = client.gremlin().gremlin(gremlin)
+                                               .binding("oltp_text_ids", textIds)
+                                               .binding("oltp_numeric_ids", numericIds);
+        if (!oneSlotIds.isEmpty()) {
+            request.binding("oltp_one_text_ids",
+                            oneSlotIds.stream().filter(id -> !(id instanceof Number)).toList());
+            request.binding("oltp_one_numeric_ids",
+                            oneSlotIds.stream().filter(Number.class::isInstance).toList());
+        }
+        return request.execute();
     }
 
     private Map<Object, Vertex> verticesOfEdge(Map<String, Edge> edges,
