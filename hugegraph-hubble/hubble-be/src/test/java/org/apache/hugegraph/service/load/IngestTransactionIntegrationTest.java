@@ -23,6 +23,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.concurrent.CountDownLatch;
@@ -31,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -39,6 +41,7 @@ import javax.sql.DataSource;
 
 import jakarta.servlet.ServletException;
 
+import com.google.common.util.concurrent.Striped;
 import com.zaxxer.hikari.HikariDataSource;
 
 import org.junit.After;
@@ -501,6 +504,78 @@ public class IngestTransactionIntegrationTest {
             pool.shutdownNow();
             Assert.assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
         }
+    }
+
+    @Test
+    public void testLegacyRefreshFindsCompletedChildDuringUnrelatedUpload() {
+        LoadTask task = this.jobService.createIngestTask(this.job(), this.mapping(),
+                                                       this.connection(), this.client());
+        HugeGraphLoader loader = Mockito.mock(HugeGraphLoader.class);
+        LoadContext context = Mockito.mock(LoadContext.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(loader.context()).thenReturn(context);
+        Mockito.when(loader.load()).thenReturn(true);
+        task.setLoader(loader);
+        task.run();
+        this.executor.complete(task);
+        Assert.assertEquals(LoadStatus.SUCCEED, this.taskService.get(task.getId()).getStatus());
+
+        JobManager job = this.jobService.get(task.getJobId());
+        Assert.assertEquals(JobStatus.LOADING, job.getJobStatus());
+        int unrelatedJobId = this.otherJobOnSameFormerStripe(job.getId());
+        try (LoadTaskService.TaskReservation ignored = this.jobService.reserveUpload(unrelatedJobId)) {
+            this.jobService.refreshStatus(job);
+            Assert.assertEquals(JobStatus.SUCCESS, job.getJobStatus());
+        }
+        Assert.assertEquals(JobStatus.SUCCESS, this.jobService.get(job.getId()).getJobStatus());
+    }
+
+    @Test
+    public void testModernCreateDoesNotWaitForUnrelatedJobControl() throws Exception {
+        JobManager heldJob = this.saveLegacyJob();
+        int modernId = this.otherJobOnSameFormerStripe(heldJob.getId());
+        this.jdbc.execute("ALTER TABLE job_manager ALTER COLUMN id RESTART WITH " + modernId);
+        JobManager modernJob = this.job();
+        modernJob.setJobName("modern-collision");
+        FileMapping mapping = this.mapping();
+        mapping.setPath(this.nativeFolder.newFolder().toPath().resolve("people.csv").toString());
+        this.taskService.useNativeStart(true);
+
+        ExecutorService request = Executors.newSingleThreadExecutor();
+        try {
+            try (LoadTaskService.TaskReservation ignored = this.jobService.reserveJob(heldJob.getId())) {
+                Future<LoadTask> creation = request.submit(() -> {
+                    try (MockedConstruction<HugeGraphLoader> loaders =
+                         Mockito.mockConstruction(HugeGraphLoader.class)) {
+                        LoadTask task = this.jobService.createIngestTask(modernJob, mapping,
+                                                                       this.connection(), this.client());
+                        Assert.assertEquals(1, loaders.constructed().size());
+                        return task;
+                    }
+                });
+                LoadTask accepted = creation.get(2, TimeUnit.SECONDS);
+                Assert.assertEquals(modernId, accepted.getJobId().intValue());
+                Assert.assertEquals(1, this.executor.executions());
+            }
+            this.assertTableCounts(2, 1, 1);
+        } finally {
+            request.shutdown();
+            Assert.assertTrue(request.awaitTermination(5, TimeUnit.SECONDS));
+            this.jdbc.execute("ALTER TABLE job_manager ALTER COLUMN id RESTART WITH " + (heldJob.getId() + 1));
+        }
+        Map<?, ?> controls = (Map<?, ?>) ReflectionTestUtils.getField(this.taskService, "jobControls");
+        Assert.assertFalse(controls.containsKey(heldJob.getId()));
+        Assert.assertFalse(controls.containsKey(modernId));
+    }
+
+    private int otherJobOnSameFormerStripe(int jobId) {
+        Striped<ReadWriteLock> formerStripes = Striped.readWriteLock(Runtime.getRuntime().availableProcessors() << 2);
+        ReadWriteLock stripe = formerStripes.get(jobId);
+        for (int candidate = jobId + 1; candidate <= jobId + 16 * formerStripes.size(); candidate++) {
+            if (formerStripes.get(candidate) == stripe) {
+                return candidate;
+            }
+        }
+        throw new AssertionError("No different job found on the former reservation stripe");
     }
 
     @Test

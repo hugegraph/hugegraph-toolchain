@@ -91,6 +91,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import com.google.common.util.concurrent.Striped;
 import java.util.concurrent.RejectedExecutionException;
@@ -129,20 +130,58 @@ public class LoadTaskService {
     private boolean closing;
     private final Striped<Lock> taskControls = Striped.lock(Runtime.getRuntime().availableProcessors() << 2);
 
-    private final Striped<ReadWriteLock> jobControls =
-            Striped.readWriteLock(Runtime.getRuntime().availableProcessors() << 2);
+    private final Map<Integer, JobControl> jobControls = new ConcurrentHashMap<>();
 
     TaskReservation reserveJob(int id) {
-        return this.reserve(Collections.singletonList(this.jobControls.get(id).writeLock()));
+        return this.reserveJobControl(id, true, true);
     }
 
     TaskReservation tryReserveJob(int id) {
-        Lock lock = this.jobControls.get(id).writeLock();
-        return lock.tryLock() ? new TaskReservation(Collections.singletonList(lock)) : null;
+        return this.reserveJobControl(id, true, false);
     }
 
     TaskReservation reserveUpload(int id) {
-        return this.reserve(Collections.singletonList(this.jobControls.get(id).readLock()));
+        return this.reserveJobControl(id, false, true);
+    }
+
+    private TaskReservation reserveJobControl(int id, boolean exclusive, boolean wait) {
+        JobControl control = this.jobControls.compute(id, (key, existing) -> {
+            JobControl current = existing == null ? new JobControl() : existing;
+            // Count waiters too, so the lock cannot be replaced while they queue.
+            current.references++;
+            return current;
+        });
+        Lock lock = exclusive ? control.lock.writeLock() : control.lock.readLock();
+        Runnable release = () -> this.releaseJobControl(id);
+        TaskReservation reservation;
+        boolean acquired;
+        try {
+            reservation = new TaskReservation(Collections.singletonList(lock), release);
+            if (wait) {
+                lock.lock();
+                acquired = true;
+            } else {
+                acquired = lock.tryLock();
+            }
+        } catch (RuntimeException | Error failure) {
+            release.run();
+            throw failure;
+        }
+        if (!acquired) {
+            release.run();
+            return null;
+        }
+        return reservation;
+    }
+
+    private void releaseJobControl(int id) {
+        this.jobControls.computeIfPresent(id, (key, control) -> --control.references == 0 ? null : control);
+    }
+
+    private static final class JobControl {
+
+        private final ReadWriteLock lock = new ReentrantReadWriteLock();
+        private int references;
     }
 
     TaskReservation reserveTasks(List<Integer> ids) {
@@ -163,7 +202,7 @@ public class LoadTaskService {
                 lock.lock();
                 acquired++;
             }
-            return new TaskReservation(locks);
+            return new TaskReservation(locks, null);
         } catch (RuntimeException | Error failure) {
             for (int i = acquired - 1; i >= 0; i--) {
                 locks.get(i).unlock();
@@ -175,15 +214,20 @@ public class LoadTaskService {
     public final class TaskReservation implements AutoCloseable {
 
         private final List<Lock> locks;
+        private final Runnable release;
         private boolean closed;
 
-        private TaskReservation(List<Lock> locks) {
+        private TaskReservation(List<Lock> locks, Runnable release) {
             this.locks = locks;
+            this.release = release;
         }
 
         private void unlock() {
             for (int i = this.locks.size() - 1; i >= 0; i--) {
                 this.locks.get(i).unlock();
+            }
+            if (this.release != null) {
+                this.release.run();
             }
         }
 
