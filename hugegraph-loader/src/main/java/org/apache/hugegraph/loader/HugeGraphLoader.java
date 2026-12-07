@@ -1039,13 +1039,11 @@ public final class HugeGraphLoader {
             try {
                 // Keep dependencies alive if cancellation could not terminate the workers.
                 if (tasksStopped) {
-                    Supplier<LoadProgress> partialProgress = !writeProgress && this.saveProgress ?
-                                                            this::acknowledgedProgress : null;
                     try {
                         this.context.unsetLoadingMode();
                     } catch (Throwable resetFailure) {
                         try {
-                            this.context.close(writeProgress, partialProgress);
+                            this.closeLoadContext(writeProgress);
                         } catch (Throwable closeFailure) {
                             if (closeFailure instanceof Error && !(resetFailure instanceof Error)) {
                                 suppressCleanupFailure(closeFailure, resetFailure);
@@ -1055,13 +1053,21 @@ public final class HugeGraphLoader {
                         }
                         throw resetFailure;
                     }
-                    this.context.close(writeProgress, partialProgress);
+                    this.closeLoadContext(writeProgress);
                 }
             } finally {
                 if (interrupted) {
                     Thread.currentThread().interrupt();
                 }
             }
+        }
+    }
+
+    private void closeLoadContext(boolean writeProgress) {
+        if (!writeProgress && this.saveProgress) {
+            this.context.close(false, this::acknowledgedProgress);
+        } else {
+            this.context.close(writeProgress);
         }
     }
 
