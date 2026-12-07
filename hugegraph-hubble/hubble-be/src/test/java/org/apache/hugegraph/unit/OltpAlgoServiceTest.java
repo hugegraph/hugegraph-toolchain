@@ -27,7 +27,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.Assume;
 import org.junit.Test;
 import org.mockito.Mockito;
 
@@ -59,6 +63,55 @@ import org.apache.hugegraph.testutil.Assert;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 public class OltpAlgoServiceTest {
+
+    @Test
+    public void testSupplementalEdgesAgainstRealServer() throws Exception {
+        String endpoint = System.getProperty("hubble.oltp.test.disposableServer");
+        Assume.assumeTrue("Set hubble.oltp.test.disposableServer to run this live test",
+                          endpoint != null && !endpoint.isBlank());
+        String prefix = "oltp_" + UUID.randomUUID().toString().substring(0, 8);
+        String textLabel = prefix + "_text";
+        String numericLabel = prefix + "_number";
+        String textEdgeLabel = prefix + "_text_edge";
+        String numericEdgeLabel = prefix + "_number_edge";
+        String mixedEdgeLabel = prefix + "_mixed_edge";
+        AtomicInteger gremlinRequests = new AtomicInteger();
+        try (HugeClient client = HugeClient.builder(endpoint, "hugegraph").configHttpBuilder(builder ->
+                builder.addInterceptor(chain -> {
+                    if (chain.request().url().encodedPath().endsWith("/gremlin")) {
+                        gremlinRequests.incrementAndGet();
+                    }
+                    return chain.proceed(chain.request());
+                })).build()) {
+            client.schema().vertexLabel(textLabel).useCustomizeStringId().create();
+            client.schema().vertexLabel(numericLabel).useCustomizeNumberId().create();
+            client.schema().edgeLabel(textEdgeLabel).sourceLabel(textLabel).targetLabel(textLabel).create();
+            client.schema().edgeLabel(numericEdgeLabel).sourceLabel(numericLabel).targetLabel(numericLabel).create();
+            client.schema().edgeLabel(mixedEdgeLabel).sourceLabel(textLabel).targetLabel(numericLabel).create();
+
+            long number = ThreadLocalRandom.current().nextLong(1L << 33, 1L << 52);
+            Vertex a = client.graph().addVertex(textLabel, prefix + "_a", Map.of());
+            Vertex b = client.graph().addVertex(textLabel, prefix + "_b", Map.of());
+            Vertex first = client.graph().addVertex(numericLabel, number, Map.of());
+            Vertex second = client.graph().addVertex(numericLabel, number + 1, Map.of());
+            Edge text = client.graph().addEdge(a, textEdgeLabel, b);
+            Edge numeric = client.graph().addEdge(first, numericEdgeLabel, second);
+            Edge mixed = client.graph().addEdge(b, mixedEdgeLabel, first);
+            Edge textLoop = client.graph().addEdge(a, textEdgeLabel, a);
+            client.graph().addEdge(second, numericEdgeLabel, second);
+
+            OltpAlgoService oneSlot = this.serviceWithConfig(4, 10, 1);
+            Assert.assertEquals(Set.of(text.id()), this.supplementalEdges(oneSlot, client, a, b).keySet());
+            Assert.assertEquals(Set.of(numeric.id()), this.supplementalEdges(oneSlot, client, first, second).keySet());
+            Assert.assertEquals(Set.of(mixed.id()), this.supplementalEdges(oneSlot, client, b, first).keySet());
+            Assert.assertEquals(Set.of(textLoop.id()),
+                                this.supplementalEdges(this.serviceWithConfig(4, 10, 2), client, a).keySet());
+
+            int before = gremlinRequests.get();
+            Assert.assertTrue(this.supplementalEdges(this.serviceWithConfig(4, 1, 1), client, a).isEmpty());
+            Assert.assertEquals(1, gremlinRequests.get() - before);
+        }
+    }
 
     @Test
     public void testKoutRequestsPathsAndReturnsEdgesForBothForms()
