@@ -603,6 +603,67 @@ public class JobAdmissionIntegrationTest {
     }
 
     @Test
+    public void testUnderdeclaredPartsRespectFileAndJobLimitsBeforeWriting() throws Exception {
+        JobManager job = this.seedJob();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_SINGLE_FILE_SIZE_LIMIT)).thenReturn(12L);
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(15L);
+        var upload = this.uploadController();
+        var tokens = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of("data.csv", "other.csv"));
+        var first = new MockMultipartFile("file", "data.csv", "text/csv", "name\n".getBytes());
+        upload.upload("DEFAULT", "hugegraph", job.getId(), first, "other.csv", 5L, tokens.get("other.csv"), 2, 0);
+        upload.upload("DEFAULT", "hugegraph", job.getId(), first, "data.csv", 2L, tokens.get("data.csv"), 2, 0);
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), "data.csv");
+        Path directory = Path.of(pending.getPath());
+        Assert.assertEquals(5L, pending.getTotalSize());
+        for (int size : new int[]{10, 7}) {
+            var part = new MockMultipartFile("file", "data.csv", "text/csv", new byte[size]);
+            Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+                    upload.upload("DEFAULT", "hugegraph", job.getId(), part, "data.csv", 2L,
+                                  tokens.get("data.csv"), 2, 1));
+            Assert.assertFalse(Files.exists(directory.resolve("data.csv-1")));
+        }
+        var last = new MockMultipartFile("file", "data.csv", "text/csv", "alice".getBytes());
+        var result = upload.upload("DEFAULT", "hugegraph", job.getId(), last, "data.csv", 2L,
+                                   tokens.get("data.csv"), 2, 1);
+        Assert.assertEquals(pending.getId(), result.getId());
+        Assert.assertEquals(10L, this.jobs.get(job.getId()).getJobSize());
+    }
+
+    @Test
+    public void testMaintenanceRecoversOnlyPartsOfAnOwnedCompletedUpload() throws Exception {
+        FileMapping unrelated = this.seed();
+        Path unrelatedPart = Path.of(unrelated.getPath()).resolveSibling("people.csv-0");
+        Files.writeString(unrelatedPart, "keep");
+        Files.createFile(unrelatedPart.resolveSibling("..upload-parts"));
+
+        JobManager job = this.seedJob();
+        FileUploadController upload = this.uploadController();
+        String name = "recover.csv";
+        String token = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        this.mappings.interruptPartCleanup();
+        var result = upload.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, null, token, 1, 0);
+        Path output = Path.of(this.mappings.get(result.getId()).getPath());
+        Path part = output.resolveSibling(name + "-0");
+        Path marker = output.resolveSibling("..upload-parts");
+        Assert.assertTrue(Files.isRegularFile(marker));
+        Assert.assertTrue(Files.isRegularFile(part));
+
+        Files.delete(part);
+        Files.createDirectory(part);
+        this.mappings.deleteOrphanedJobFiles();
+        Assert.assertTrue(Files.isDirectory(part));
+        Assert.assertTrue(Files.isRegularFile(marker));
+
+        Files.delete(part);
+        Files.writeString(part, "name\nperson\n");
+        this.mappings.deleteOrphanedJobFiles();
+        Assert.assertFalse(Files.exists(part));
+        Assert.assertFalse(Files.exists(marker));
+        Assert.assertEquals("name\nperson\n", Files.readString(output));
+        Assert.assertEquals("keep", Files.readString(unrelatedPart));
+    }
+
+    @Test
     public void testFailedReplacementReleasesQuotaForAnotherFile() throws Exception {
         JobManager job = this.seedJob();
         Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(20L);
@@ -1780,6 +1841,22 @@ public class JobAdmissionIntegrationTest {
     }
 
     public static class GateMappingService extends FileMappingService {
+        private boolean interruptPartCleanup;
+
+        public void interruptPartCleanup() {
+            this.interruptPartCleanup = true;
+        }
+
+        @Override
+        public void finishMergedUpload(MergedUpload upload, boolean completed) {
+            if (completed && this.interruptPartCleanup) {
+                this.interruptPartCleanup = false;
+                return;
+            }
+            super.finishMergedUpload(upload, completed);
+        }
+
+
         private Runnable afterSnapshot;
         public void afterSnapshot(Runnable action) {
             this.afterSnapshot = action;

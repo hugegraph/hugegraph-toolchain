@@ -76,6 +76,7 @@ public class FileMappingService {
     public static final String JOB_PREIFX = "job-";
     public static final String FILE_PREIFX = "file-mapping-";
 
+    private static final String PART_CLEANUP_MARKER = "..upload-parts";
     private static final String TOKEN_SUFFIX_CHARS =
             "0123456789abcdefghijklmnopqrstuvwxyz";
     private static final int TOKEN_SUFFIX_LENGTH = 4;
@@ -274,6 +275,10 @@ public class FileMappingService {
             // An interrupted attempt can only leave output inside this mapping's directory.
             Files.deleteIfExists(merged);
             this.checkUsableSpace(directory, size);
+            Path marker = directory.resolve(PART_CLEANUP_MARKER);
+            if (Files.notExists(marker, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createFile(marker);
+            }
             try (OutputStream output = Files.newOutputStream(merged)) {
                 for (UploadPart part : parts) {
                     long written = Files.copy(part.path(), output);
@@ -285,7 +290,7 @@ public class FileMappingService {
                 this.deleteTemporaryUpload(merged);
                 throw failure;
             }
-            return new MergedUpload(merged, size, parts.stream().map(UploadPart::path).toList());
+            return new MergedUpload(merged, size);
         } catch (IOException | ArithmeticException e) {
             log.error("Failed to merge upload parts in {}", directory, e);
             throw new InternalException("load.upload.merge-file.failed", e);
@@ -294,13 +299,27 @@ public class FileMappingService {
 
     public void finishMergedUpload(MergedUpload upload, boolean completed) {
         if (completed) {
-            upload.parts().forEach(this::deleteTemporaryUpload);
+            this.cleanupCommittedParts(upload.path());
         } else {
             this.deleteTemporaryUpload(upload.path());
+            this.deleteTemporaryUpload(upload.path().resolveSibling(PART_CLEANUP_MARKER));
         }
     }
 
-    public record MergedUpload(Path path, long size, List<Path> parts) {
+    public record MergedUpload(Path path, long size) {
+    }
+
+    private void cleanupCommittedParts(Path output) {
+        Path directory = output.getParent();
+        Path marker = directory.resolve(PART_CLEANUP_MARKER);
+        try {
+            for (UploadPart part : this.readParts(directory, output.getFileName().toString())) {
+                Files.deleteIfExists(part.path());
+            }
+            Files.deleteIfExists(marker);
+        } catch (IOException e) {
+            log.warn("Failed to cleanup committed upload parts in {}", directory, e);
+        }
     }
 
     private List<UploadPart> readParts(Path directory, String fileName)
@@ -397,7 +416,7 @@ public class FileMappingService {
 
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
     public void deleteOrphanedJobFiles() {
-        this.cleanupMappings(this.listOrphanedJobFiles());
+        this.cleanupMappings(this.findOrphansAndRecoverParts());
     }
 
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
@@ -444,7 +463,7 @@ public class FileMappingService {
         }
     }
 
-    private List<FileMapping> listOrphanedJobFiles() {
+    private List<FileMapping> findOrphansAndRecoverParts() {
         List<FileMapping> mappings = this.mapper.selectList(null);
         if (mappings.isEmpty()) {
             return Collections.emptyList();
@@ -463,11 +482,56 @@ public class FileMappingService {
                                           .map(JobManager::getId)
                                           .collect(Collectors.toCollection(
                                                   HashSet::new));
-        return mappings.stream()
-                       .filter(mapping -> mapping.getJobId() == null ||
-                                          !existingJobIds.contains(
-                                                  mapping.getJobId()))
-                       .collect(Collectors.toList());
+        List<FileMapping> orphans = new ArrayList<>();
+        for (FileMapping mapping : mappings) {
+            if (mapping.getJobId() == null || !existingJobIds.contains(mapping.getJobId())) {
+                orphans.add(mapping);
+            } else {
+                this.recoverCommittedParts(mapping);
+            }
+        }
+        return orphans;
+    }
+
+    private void recoverCommittedParts(FileMapping mapping) {
+        if (mapping.getFileStatus() != FileMappingStatus.COMPLETED || mapping.getPath() == null ||
+            mapping.getName() == null) {
+            return;
+        }
+        try {
+            Path root = Path.of(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).toAbsolutePath().normalize();
+            Path path = Path.of(mapping.getPath()).toAbsolutePath().normalize();
+            Path expected = root.resolve(CONN_PREIFX + mapping.getGraphSpace() + "-" + mapping.getGraph())
+                                .resolve(JOB_PREIFX + mapping.getJobId())
+                                .resolve(mapping.getName()).resolve(mapping.getName());
+            if (!path.equals(expected) || !path.startsWith(root) || root.relativize(path).getNameCount() != 4 ||
+                !Files.isRegularFile(path.resolveSibling(PART_CLEANUP_MARKER), LinkOption.NOFOLLOW_LINKS)) {
+                return;
+            }
+
+            try (LoadTaskService.TaskReservation reservation = this.taskService.reserveJob(mapping.getJobId())) {
+                FileMapping current = this.get(mapping.getId());
+                if (current == null || current.getFileStatus() != FileMappingStatus.COMPLETED ||
+                    !mapping.getJobId().equals(current.getJobId()) || !mapping.getPath().equals(current.getPath())) {
+                    return;
+                }
+                // Do not follow a link from a formerly owned path into another directory.
+                Path directory = this.uploadRootPath();
+                for (Path component : root.relativize(path.getParent())) {
+                    directory = directory.resolve(component);
+                    if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                        return;
+                    }
+                }
+                Path output = directory.resolve(path.getFileName());
+                if (Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS) &&
+                    Files.size(output) == current.getTotalSize()) {
+                    this.cleanupCommittedParts(output);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            log.warn("Failed to recover committed upload parts for mapping {}", mapping.getId(), e);
+        }
     }
 
     private void tryCleanupMapping(FileMapping mapping) {
