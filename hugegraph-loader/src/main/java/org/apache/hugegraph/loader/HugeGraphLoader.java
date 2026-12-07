@@ -1108,7 +1108,8 @@ public final class HugeGraphLoader {
 
     private void cleanupEmptyProgress() {
         Map<String, InputProgress> inputProgressMap = this.context.newProgress().inputProgress();
-        inputProgressMap.entrySet().removeIf(entry -> entry.getValue().loadedItems().isEmpty());
+        inputProgressMap.values().removeIf(progress -> progress.loadedItems().isEmpty() &&
+                                                       progress.loadingItems().isEmpty());
     }
 
     private static class SplitInputStructs {

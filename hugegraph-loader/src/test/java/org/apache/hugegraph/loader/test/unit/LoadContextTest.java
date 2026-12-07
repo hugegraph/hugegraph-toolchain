@@ -21,6 +21,7 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.StringWriter;
@@ -28,15 +29,19 @@ import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
+import java.util.zip.GZIPInputStream;
 
 import org.apache.hugegraph.driver.GraphsManager;
 import org.apache.hugegraph.driver.HugeClient;
@@ -56,6 +61,7 @@ import org.apache.hugegraph.loader.failure.FailWriter;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
+import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
@@ -891,6 +897,50 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testIncrementalCsvResumesAfterFiniteLimit() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path source = this.folder.newFile("people.csv").toPath();
+            Files.write(source, List.of("id", "a", "b", "c", "d"));
+            Path mapping = this.folder.newFile("people.json").toPath();
+            Files.writeString(mapping, JsonUtil.toJson(Map.of(
+                    "version", "2.0", "structs", List.of(Map.of(
+                            "id", "people", "input", Map.of("type", "FILE", "path", source.toString()),
+                            "vertices", List.of(Map.of("label", "person", "id", "id")))))));
+
+            LoadOptions options = new LoadOptions();
+            options.host = "127.0.0.1";
+            options.port = server.server.getAddress().getPort();
+            options.file = mapping.toString();
+            options.incrementalMode = true;
+            options.testMode = true;
+            options.printProgress = false;
+            options.parseThreads = 1;
+            options.batchInsertThreads = 1;
+            options.batchSize = 2;
+            options.maxReadLines = 2;
+            this.loadCsv(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            InputProgress firstCheckpoint = LoadProgress.parse(options).get("people");
+
+            options.maxReadLines = -1;
+            this.loadCsv(options);
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertNotNull(firstCheckpoint);
+            Assert.assertTrue(firstCheckpoint.loadedItems().isEmpty());
+            Assert.assertTrue(firstCheckpoint.loadingItem("people.csv").offset() > 0L);
+        }
+    }
+
+    private void loadCsv(LoadOptions options) {
+        HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+        try {
+            Assert.assertTrue(loader.load());
+        } finally {
+            loader.shutdown();
+        }
+    }
+
+    @Test
     public void testUnstartedShutdownPreservesCheckpoint() throws Exception {
         try (ModeServer server = new ModeServer()) {
             LoadOptions options = new LoadOptions();
@@ -1248,6 +1298,7 @@ public class LoadContextTest {
 
         private final HttpServer server;
         private volatile GraphMode mode = GraphMode.LOADING;
+        private final List<String> submittedVertexIds = Collections.synchronizedList(new ArrayList<>());
         private volatile String failure;
         private volatile String readFailure;
         private volatile boolean dropModeResponse;
@@ -1322,6 +1373,22 @@ public class LoadContextTest {
                         } else {
                             response = JsonUtil.toJson(Collections.singletonMap("mode", this.mode.name()));
                         }
+                    }
+                } else if (path.endsWith("/schema/propertykeys")) {
+                    response = "{\"propertykeys\":[]}";
+                } else if (path.endsWith("/schema/edgelabels")) {
+                    response = "{\"edgelabels\":[]}";
+                } else if (path.endsWith("/schema/vertexlabels")) {
+                    response = "{\"vertexlabels\":[{\"id\":1,\"name\":\"person\"," +
+                               "\"id_strategy\":\"CUSTOMIZE_STRING\"}]}";
+                } else if (path.endsWith("/graph/vertices/batch") && exchange.getRequestMethod().equals("POST")) {
+                    try (InputStream data = new GZIPInputStream(exchange.getRequestBody())) {
+                        List<?> vertices = JsonUtil.fromJson(new String(data.readAllBytes(), StandardCharsets.UTF_8),
+                                                            List.class);
+                        List<String> ids = vertices.stream().map(row -> (String) ((Map<?, ?>) row).get("id")).toList();
+                        this.submittedVertexIds.addAll(ids);
+                        status = 201;
+                        response = JsonUtil.toJson(ids);
                     }
                 } else {
                     status = 404;
