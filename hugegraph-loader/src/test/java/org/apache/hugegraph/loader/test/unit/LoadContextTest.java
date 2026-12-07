@@ -28,6 +28,7 @@ import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -914,6 +915,78 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testHdfsLegacyPreflightRejectsBeforeGraphSetup() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            for (boolean trust : new boolean[]{false, true}) {
+                LoadOptions options = this.legacyDirectoryOptions(server, false);
+                options.trustLegacyHdfsFile = trust;
+                options.clearAllData = true;
+                options.checkVertex = true;
+                options.startFile = 5;
+                Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+                String saved = Files.readString(checkpoint);
+                HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+                Assert.assertThrows(LoadException.class, loader::load, error -> {
+                    Assert.assertContains("Legacy HDFS checkpoint for 'hdfs-edges'", error.getMessage());
+                    Assert.assertFalse(error.toString().contains("private-fixture-key"));
+                });
+                Assert.assertThrows(LoadException.class, loader::shutdown);
+
+                Assert.assertEquals(0, server.modeReads);
+                Assert.assertEquals(0, server.mutations);
+                Assert.assertFalse(Files.exists(Path.of(LoadProgress.format(options, loader.context().timestamp()))));
+                Assert.assertEquals(saved, Files.readString(checkpoint));
+            }
+        }
+    }
+
+    @Test
+    public void testSkippingHdfsInputKeepsItsLegacyCheckpoint() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, true);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            try {
+                Assert.assertTrue(loader.load());
+            } finally {
+                loader.shutdown();
+            }
+
+            LoadProgress saved = LoadProgress.parse(options);
+            Assert.assertEquals(2L, saved.get("hdfs-edges").loadedItem("private-fixture-key.csv").offset());
+        }
+    }
+
+    private LoadOptions legacyDirectoryOptions(ModeServer server, boolean skip) throws IOException {
+        Path fixture = this.folder.newFolder().toPath();
+        Path input = Files.createDirectory(fixture.resolve("empty-hdfs"));
+        Path coreSite = Files.writeString(fixture.resolve("core-site.xml"),
+                "<configuration><property><name>fs.defaultFS</name><value>file:///</value></property></configuration>");
+        Path mapping = Files.writeString(fixture.resolve("mapping.json"), """
+                {"version":"2.0","structs":[
+                  {"id":"hdfs-edges","skip":%s,"input":{"type":"HDFS","path":%s,"core_site_path":%s},
+                   "edges":[{"label":"knows","source":["src"],"target":["dst"]}]}
+                ]}
+                """.formatted(skip, JsonUtil.toJson(input.toString()), JsonUtil.toJson(coreSite.toString())));
+        LoadOptions options = new LoadOptions();
+        options.host = "127.0.0.1";
+        options.port = server.server.getAddress().getPort();
+        options.file = mapping.toString();
+        options.incrementalMode = true;
+        Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+        Files.createDirectories(checkpoint.getParent());
+        Files.writeString(checkpoint, """
+                {"vertex_progress":0,"edge_progress":1,"input_progress":{
+                  "hdfs-edges":{"type":"HDFS","loading_items":{},"loaded_items":{
+                    "private-fixture-key.csv":{"name":"private-fixture-key.csv","last_modified":0,
+                                               "checksum":"fixture","offset":2}
+                  }}
+                }}
+                """);
+        return options;
+    }
+
+    @Test
     public void testEmbeddedShutdownHookDoesNotReplaceExistingCheckpoint() throws Exception {
         try (ModeServer server = new ModeServer()) {
             LoadOptions options = new LoadOptions();
@@ -1253,6 +1326,7 @@ public class LoadContextTest {
         private volatile boolean dropModeResponse;
         private volatile int modeReads;
         private volatile int modeWrites;
+        private volatile int mutations;
         private String ownerCapability;
         private int ownerStatus = 404;
         private boolean dropOwnerReply;
@@ -1274,6 +1348,9 @@ public class LoadContextTest {
                 String response;
                 int status = 200;
                 String path = exchange.getRequestURI().getPath();
+                if (!exchange.getRequestMethod().equals("GET")) {
+                    this.mutations++;
+                }
                 if (path.equals("/versions")) {
                     response = "{\"versions\":{\"core\":\"1.8.0\",\"api\":\"0.74\"}}";
                 } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/mode/owners")) {

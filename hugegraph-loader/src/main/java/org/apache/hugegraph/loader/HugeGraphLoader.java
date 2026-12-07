@@ -72,6 +72,7 @@ import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.reader.hdfs.HDFSFileReader;
 import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.SourceType;
@@ -218,6 +219,7 @@ public final class HugeGraphLoader {
         this.options.dumpParams();
 
         try {
+            this.validateHdfsCheckpoints();
             // check graph exists
             this.checkGraphExists();
             // set GraphMode
@@ -227,6 +229,7 @@ public final class HugeGraphLoader {
             // Create schema
             this.createSchema();
             this.loadInputs();
+            this.retainUnvisitedHdfsProgress();
             // Print load summary
             Printer.printSummary(this.context);
         } catch (Throwable t) {
@@ -250,6 +253,31 @@ public final class HugeGraphLoader {
 
     public void shutdown() {
         this.stopThenShutdown();
+    }
+
+    private void validateHdfsCheckpoints() {
+        if (!this.options.incrementalMode) {
+            return;
+        }
+        for (InputStruct struct : this.mapping.structs()) {
+            if (!struct.skip() && struct.input().type() == SourceType.HDFS) {
+                HDFSFileReader.validateCheckpoint(this.context, struct);
+            }
+        }
+    }
+
+    private void retainUnvisitedHdfsProgress() {
+        if (!this.options.incrementalMode) {
+            return;
+        }
+        for (InputStruct struct : this.mapping.structs()) {
+            if (struct.input().type() == SourceType.HDFS) {
+                InputProgress previous = this.context.oldProgress().get(struct.id());
+                if (previous != null) {
+                    this.context.newProgress().inputProgress().putIfAbsent(struct.id(), previous);
+                }
+            }
+        }
     }
 
     private void clearAllDataIfNeeded() {
@@ -707,7 +735,6 @@ public final class HugeGraphLoader {
                 return;
             }
 
-            this.validateInputProgress(taskItems);
             for (InputTaskItem item : taskItems) {
                 // Init reader
                 item.reader.init(this.context, item.struct);
@@ -737,25 +764,6 @@ public final class HugeGraphLoader {
                 loadService.shutdownNow();
             }
             LOG.info("Load end");
-        }
-    }
-
-    private void validateInputProgress(List<InputTaskItem> tasks) {
-        try {
-            for (InputTaskItem item : tasks) {
-                item.reader.validateProgress(this.context, item.struct);
-            }
-        } catch (RuntimeException | Error failure) {
-            for (InputTaskItem item : tasks) {
-                try {
-                    item.reader.close();
-                } catch (RuntimeException | Error closeFailure) {
-                    if (closeFailure != failure) {
-                        failure.addSuppressed(closeFailure);
-                    }
-                }
-            }
-            throw failure;
         }
     }
 

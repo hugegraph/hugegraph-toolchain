@@ -154,9 +154,8 @@ public class HDFSFileReaderTest {
         try {
             context.oldProgress().addStruct(struct).addLoadingItem("people.csv", legacy("people.csv", 2));
             InputReader reader = readers.get(0);
-            Assert.assertThrows(LoadException.class, () -> reader.validateProgress(context, struct),
+            Assert.assertThrows(LoadException.class, () -> reader.init(context, struct),
                                 e -> Assert.assertContains("--trust-legacy-hdfs-file true", e.getMessage()));
-            Assert.assertThrows(LoadException.class, () -> reader.init(context, struct));
             Assert.assertNull(context.newProgress().get(struct.id()));
         } finally {
             close(scanner, readers, context);

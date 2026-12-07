@@ -142,10 +142,12 @@ so copy a mapping mounted from a read-only Kubernetes ConfigMap to a writable vo
 Loader records both the relative path and the qualified file URI for each HDFS checkpoint. If the input
 changes to a different directory, cluster or file, the old file's checkpoint does not apply.
 
-Older HDFS checkpoints lack the qualified URI. Loader stops before loading when such a checkpoint is found.
+Older HDFS checkpoints lack the qualified URI. Loader rejects ambiguous checkpoints for enabled HDFS inputs
+before changing the graph, even if the current file range would select no readers.
 If the original mapping named one file explicitly and you have verified the file is unchanged, resume with
 `--incremental-mode true --trust-legacy-hdfs-file true`. Loader records the URI when saving resumed progress.
 For an old directory checkpoint, keep the original and restore verified progress or rebuild in a fresh graph.
+Skipping an HDFS input keeps its checkpoint for a future run.
 
 #### Graph mode during startup and cleanup
 

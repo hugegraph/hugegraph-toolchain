@@ -78,11 +78,15 @@ public class HDFSFileReader extends FileReader {
     private static boolean isCheckKerberos = false;
 
     public HDFSFileReader(HDFSSource source) {
+        this(source, false);
+    }
+
+    private HDFSFileReader(HDFSSource source, boolean isolated) {
         super(source);
         this.conf = this.loadConfiguration();
         try {
             this.enableKerberos(source);
-            this.hdfs = getFileSystem(this.conf);
+            this.hdfs = isolated ? FileSystem.newInstance(this.conf) : getFileSystem(this.conf);
         } catch (IOException e) {
             throw new LoadException("Failed to create HDFS file system", e);
         }
@@ -156,14 +160,32 @@ public class HDFSFileReader extends FileReader {
 
     @Override
     public void init(LoadContext context, InputStruct struct) throws InitException {
-        this.validateProgress(context, struct);
+        InputProgress progress = context.oldProgress().get(struct.id());
+        this.checkpointGuard.validate(progress, struct.id(), context.options().trustLegacyHdfsFile);
         super.init(context, struct);
     }
 
-    @Override
-    public void validateProgress(LoadContext context, InputStruct struct) throws InitException {
+    public static void validateCheckpoint(LoadContext context, InputStruct struct) {
         InputProgress progress = context.oldProgress().get(struct.id());
-        this.checkpointGuard.validate(progress, struct.id(), context.options().trustLegacyHdfsFile);
+        if (progress == null ||
+            (!LegacyCheckpointGuard.hasUnqualifiedItems(progress.loadedItems()) &&
+             !LegacyCheckpointGuard.hasUnqualifiedItems(progress.loadingItems()))) {
+            return;
+        }
+        if (!context.options().trustLegacyHdfsFile) {
+            throw LegacyCheckpointGuard.rejection(struct.id(), true);
+        }
+
+        HDFSSource source = (HDFSSource) struct.input();
+        String singleFileKey;
+        try (FileSystem fileSystem = new HDFSFileReader(source, true).hdfs) {
+            FileStatus status = fileSystem.getFileStatus(new Path(source.path()));
+            singleFileKey = status.isFile() ? status.getPath().getName() : null;
+        } catch (IOException | RuntimeException e) {
+            throw new LoadException("Could not verify the configured HDFS file for legacy checkpoint '%s' (%s)",
+                                    struct.id(), e.getClass().getSimpleName());
+        }
+        new LegacyCheckpointGuard(singleFileKey).validate(progress, struct.id(), true);
     }
 
     public void close() {
@@ -231,6 +253,19 @@ public class HDFSFileReader extends FileReader {
             this.singleFileKey = singleFileKey;
         }
 
+        private static boolean hasUnqualifiedItems(Map<String, InputItemProgress> items) {
+            return items.values().stream().anyMatch(item -> !(item instanceof FileItemProgress file) ||
+                                                            file.hdfsFileUri() == null);
+        }
+
+        private static LoadException rejection(String inputId, boolean suggestOptIn) {
+            String singleFileHelp = suggestOptIn ?
+                " For a verified unchanged single file, use --trust-legacy-hdfs-file true." : "";
+            return new LoadException("Legacy HDFS checkpoint for '%s' has no verified file identity. " +
+                                     "Preserve it and resume from verified path-qualified progress " +
+                                     "or recover into a fresh target.%s", inputId, singleFileHelp);
+        }
+
         private synchronized void validate(InputProgress progress, String inputId, boolean trustLegacyFile) {
             if (progress == null ||
                 (this.validated == progress && this.validatedTrustLegacyFile == trustLegacyFile)) {
@@ -252,11 +287,7 @@ public class HDFSFileReader extends FileReader {
                     continue;
                 }
                 // A directory's current listing cannot prove which files shared this basename in an old run.
-                String singleFileHelp = key.equals(this.singleFileKey) ?
-                                        " For a verified unchanged file, use --trust-legacy-hdfs-file true." : "";
-                throw new LoadException("Legacy HDFS checkpoint for '%s' has no verified file identity. " +
-                                        "Preserve it and resume from verified path-qualified progress " +
-                                        "or recover into a fresh target.%s", inputId, singleFileHelp);
+                throw rejection(inputId, key.equals(this.singleFileKey) && !trustLegacyFile);
             }
         }
     }
