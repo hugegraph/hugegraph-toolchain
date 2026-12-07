@@ -185,13 +185,19 @@ public class HDFSFileReader extends FileReader {
         HDFSSource source = (HDFSSource) struct.input();
         String singleFileKey;
         try (FileSystem fileSystem = new HDFSFileReader(source, true).hdfs) {
-            FileStatus status = fileSystem.getFileStatus(new Path(source.path()));
-            singleFileKey = status.isFile() ? status.getPath().getName() : null;
+            Path path = new Path(source.path());
+            singleFileKey = verifiedLegacyFileKey(path, fileSystem.getFileStatus(path));
         } catch (IOException | RuntimeException e) {
             throw new LoadException("Could not verify the configured HDFS file for legacy checkpoint '%s'. %s",
                                     struct.id(), checkpointVerificationHint(e));
         }
         new LegacyCheckpointGuard(singleFileKey).validate(progress, struct.id(), true);
+    }
+
+    private static String verifiedLegacyFileKey(Path path, FileStatus status) {
+        // Legacy checkpoints used the configured name, while the reader uses the resolved name.
+        String configuredName = path.getName();
+        return status.isFile() && configuredName.equals(status.getPath().getName()) ? configuredName : null;
     }
 
     private static String checkpointVerificationHint(Exception exception) {
@@ -265,7 +271,7 @@ public class HDFSFileReader extends FileReader {
                 }
             }
         }
-        this.checkpointGuard = new LegacyCheckpointGuard(status.isFile() ? path.getName() : null);
+        this.checkpointGuard = new LegacyCheckpointGuard(verifiedLegacyFileKey(path, status));
         return paths;
     }
 

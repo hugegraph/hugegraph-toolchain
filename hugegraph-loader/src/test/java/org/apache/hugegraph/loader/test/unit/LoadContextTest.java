@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FileChecksum;
+import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.MD5MD5CRC32GzipFileChecksum;
 import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.apache.hadoop.io.MD5Hash;
@@ -1082,6 +1083,41 @@ public class LoadContextTest {
         }
     }
 
+    @Test
+    public void testLegacyHdfsFileAliasRejectsBeforeGraphSetup() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, false);
+            options.trustLegacyHdfsFile = true;
+            Path mapping = Path.of(options.file);
+            Path input = mapping.resolveSibling("empty-hdfs");
+            Path alias = input.resolve("lookup.csv");
+            Files.writeString(input.resolve("private-fixture-key.csv"), "src,dst\n");
+            Files.writeString(mapping, Files.readString(mapping).replace(JsonUtil.toJson(input.toString()),
+                                                                       JsonUtil.toJson(alias.toString())));
+            Files.writeString(mapping.resolveSibling("core-site.xml"), """
+                    <configuration>
+                      <property><name>fs.defaultFS</name><value>file:///</value></property>
+                      <property><name>fs.file.impl</name><value>%s</value></property>
+                      <property><name>fs.file.impl.disable.cache</name><value>true</value></property>
+                    </configuration>
+                    """.formatted(AliasedHdfsFileSystem.class.getName()));
+            Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+            String saved = Files.readString(checkpoint);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+            Assert.assertThrows(LoadException.class, loader::load, error -> {
+                Assert.assertContains("Legacy HDFS checkpoint for 'hdfs-edges'", error.getMessage());
+                Assert.assertFalse(error.getMessage().contains("lookup.csv"));
+                Assert.assertFalse(error.getMessage().contains("private-fixture-key.csv"));
+            });
+            Assert.assertThrows(LoadException.class, loader::shutdown);
+            Assert.assertEquals(0, server.modeReads);
+            Assert.assertEquals(0, server.mutations);
+            Assert.assertEquals(saved, Files.readString(checkpoint));
+            Assert.assertFalse(Files.exists(Path.of(LoadProgress.format(options, loader.context().timestamp()))));
+        }
+    }
+
     private LoadOptions legacyDirectoryOptions(ModeServer server, boolean skip) throws IOException {
         Path fixture = this.folder.newFolder().toPath();
         Path input = Files.createDirectory(fixture.resolve("empty-hdfs"));
@@ -1156,6 +1192,16 @@ public class LoadContextTest {
                 throw new IOException("Interrupted while waiting to release the test reader", e);
             }
             return super.open(path, bufferSize);
+        }
+    }
+
+    public static class AliasedHdfsFileSystem extends HdfsTestFileSystem {
+
+        @Override
+        public FileStatus getFileStatus(org.apache.hadoop.fs.Path path) throws IOException {
+            org.apache.hadoop.fs.Path resolved = "lookup.csv".equals(path.getName()) ?
+                new org.apache.hadoop.fs.Path(path.getParent(), "private-fixture-key.csv") : path;
+            return super.getFileStatus(resolved);
         }
     }
 

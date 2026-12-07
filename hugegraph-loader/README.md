@@ -146,6 +146,7 @@ Older HDFS checkpoints lack the qualified URI. Loader rejects ambiguous checkpoi
 before changing the graph, even if the current file range would select no readers.
 If the original mapping named one file explicitly and you have verified the file is unchanged, resume with
 `--incremental-mode true --trust-legacy-hdfs-file true`. Loader records the URI when saving resumed progress.
+Legacy checkpoints also need verified progress if the explicit path resolves to a different filename.
 For an old directory checkpoint, keep the original and restore verified progress or rebuild in a fresh graph.
 Skipping an HDFS input or selecting only part of its file range keeps the other files' checkpoints for a future run.
 When resuming from saved HDFS progress, a shutdown before the readers finish and Loader retains that progress
