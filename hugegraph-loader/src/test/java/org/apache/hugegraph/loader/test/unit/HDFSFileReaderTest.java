@@ -279,6 +279,28 @@ public class HDFSFileReaderTest {
         }
     }
 
+    @Test
+    public void testRetainingUnvisitedEntriesKeepsCurrentFileStatus() {
+        InputStruct mapping = struct(new HDFSSource());
+        InputProgress previous = new InputProgress(mapping);
+        previous.addLoadedItem("selected.csv", legacy("selected.csv", 7L));
+        previous.addLoadingItem("finished.csv", legacy("finished.csv", 3L));
+        previous.addLoadedItem("unselected-done.csv", legacy("unselected-done.csv", 9L));
+        previous.addLoadingItem("unselected-partial.csv", legacy("unselected-partial.csv", 4L));
+        InputProgress current = new InputProgress(mapping);
+        current.addLoadingItem("selected.csv", legacy("selected.csv", 2L));
+        current.addLoadedItem("finished.csv", legacy("finished.csv", 8L));
+
+        current.retainUnvisitedItems(previous);
+
+        Assert.assertEquals(2L, current.loadingItem("selected.csv").offset());
+        Assert.assertNull(current.loadedItem("selected.csv"));
+        Assert.assertEquals(8L, current.loadedItem("finished.csv").offset());
+        Assert.assertNull(current.loadingItem("finished.csv"));
+        Assert.assertEquals(9L, current.loadedItem("unselected-done.csv").offset());
+        Assert.assertEquals(4L, current.loadingItem("unselected-partial.csv").offset());
+    }
+
     private void assertScannedFiles(File dir, Set<String> expected) throws Exception {
         File coreSite = this.folder.newFile();
         Files.writeString(coreSite.toPath(), "<configuration>" +

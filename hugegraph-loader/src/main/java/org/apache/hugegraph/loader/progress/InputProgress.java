@@ -56,6 +56,25 @@ public final class InputProgress {
         this.loadingItems = new ConcurrentHashMap<>();
     }
 
+    public SourceType type() {
+        return this.type;
+    }
+
+    public synchronized boolean hasItems() {
+        return !this.loadedItems.isEmpty() || !this.loadingItems.isEmpty();
+    }
+
+    public synchronized void retainUnvisitedItems(InputProgress previous) {
+        previous.loadedItems.forEach((name, item) -> this.retainIfUnvisited(this.loadedItems, name, item));
+        previous.loadingItems.forEach((name, item) -> this.retainIfUnvisited(this.loadingItems, name, item));
+    }
+
+    private void retainIfUnvisited(Map<String, InputItemProgress> items, String name, InputItemProgress item) {
+        if (!this.loadedItems.containsKey(name) && !this.loadingItems.containsKey(name)) {
+            items.put(name, item);
+        }
+    }
+
     public synchronized Map<String, InputItemProgress> loadedItems() {
         return this.loadedItems;
     }

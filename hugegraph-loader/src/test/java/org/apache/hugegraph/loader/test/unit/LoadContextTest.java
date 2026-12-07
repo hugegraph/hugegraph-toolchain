@@ -920,7 +920,6 @@ public class LoadContextTest {
             for (boolean trust : new boolean[]{false, true}) {
                 LoadOptions options = this.legacyDirectoryOptions(server, false);
                 options.trustLegacyHdfsFile = trust;
-                options.clearAllData = true;
                 options.checkVertex = true;
                 options.startFile = 5;
                 Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
@@ -954,6 +953,47 @@ public class LoadContextTest {
 
             LoadProgress saved = LoadProgress.parse(options);
             Assert.assertEquals(2L, saved.get("hdfs-edges").loadedItem("private-fixture-key.csv").offset());
+        }
+    }
+
+    @Test
+    public void testIncrementalClearRejectsEvenIfQualifiedHdfsInputIsSkipped() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, true);
+            options.clearAllData = true;
+            Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+            String saved = Files.readString(checkpoint).replace("\"offset\":2",
+                    "\"offset\":2,\"hdfs_file_uri\":\"hdfs://fixture/private-fixture-key.csv\"");
+            Files.writeString(checkpoint, saved);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+            Assert.assertThrows(LoadException.class, loader::load,
+                                error -> Assert.assertContains("Cannot use --clear-all-data", error.getMessage()));
+            Assert.assertThrows(LoadException.class, loader::shutdown);
+
+            Assert.assertEquals(0, server.mutations);
+            Assert.assertEquals(saved, Files.readString(checkpoint));
+            Assert.assertFalse(Files.exists(Path.of(LoadProgress.format(options, loader.context().timestamp()))));
+        }
+    }
+
+    @Test
+    public void testMissingTrustedHdfsFileReportsSafeDiagnostic() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, false);
+            options.trustLegacyHdfsFile = true;
+            Path input = Path.of(options.file).resolveSibling("empty-hdfs");
+            Files.delete(input);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+            Assert.assertThrows(LoadException.class, loader::load, error -> {
+                Assert.assertContains("Check that the configured file exists (FileNotFoundException)",
+                                      error.getMessage());
+                Assert.assertFalse(error.toString().contains(input.toString()));
+                Assert.assertNull(error.getCause());
+            });
+            Assert.assertThrows(LoadException.class, loader::shutdown);
+            Assert.assertEquals(0, server.mutations);
         }
     }
 

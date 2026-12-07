@@ -17,9 +17,13 @@
 
 package org.apache.hugegraph.loader.reader.hdfs;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +38,8 @@ import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileUtil;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.ipc.RemoteException;
+import org.apache.hadoop.security.AccessControlException;
 import org.apache.hadoop.security.UserGroupInformation;
 
 import org.apache.hugegraph.loader.constant.Constants;
@@ -182,10 +188,30 @@ public class HDFSFileReader extends FileReader {
             FileStatus status = fileSystem.getFileStatus(new Path(source.path()));
             singleFileKey = status.isFile() ? status.getPath().getName() : null;
         } catch (IOException | RuntimeException e) {
-            throw new LoadException("Could not verify the configured HDFS file for legacy checkpoint '%s' (%s)",
-                                    struct.id(), e.getClass().getSimpleName());
+            throw new LoadException("Could not verify the configured HDFS file for legacy checkpoint '%s'. %s",
+                                    struct.id(), checkpointVerificationHint(e));
         }
         new LegacyCheckpointGuard(singleFileKey).validate(progress, struct.id(), true);
+    }
+
+    private static String checkpointVerificationHint(Exception exception) {
+        Throwable cause = exception instanceof LoadException && exception.getCause() != null ?
+                          exception.getCause() : exception;
+        if (cause instanceof RemoteException remote) {
+            cause = remote.unwrapRemoteException(FileNotFoundException.class, AccessControlException.class);
+        }
+        String kind = cause.getClass().getSimpleName();
+        if (cause instanceof FileNotFoundException) {
+            return String.format("Check that the configured file exists (%s).", kind);
+        }
+        if (cause instanceof AccessControlException) {
+            return String.format("Check permissions for the configured file (%s).", kind);
+        }
+        if (cause instanceof ConnectException || cause instanceof SocketTimeoutException ||
+            cause instanceof UnknownHostException) {
+            return String.format("Check the HDFS endpoint and connectivity (%s).", kind);
+        }
+        return String.format("Check the configured HDFS path, connection, and permissions (%s).", kind);
     }
 
     public void close() {

@@ -259,6 +259,12 @@ public final class HugeGraphLoader {
         if (!this.options.incrementalMode) {
             return;
         }
+        if (this.options.clearAllData && this.context.oldProgress().inputProgress().values().stream()
+                                             .anyMatch(progress -> progress.type() == SourceType.HDFS &&
+                                                                   progress.hasItems())) {
+            throw new LoadException("Cannot use --clear-all-data with --incremental-mode while an HDFS checkpoint " +
+                                    "contains saved progress. Use a fresh import to clear the target graph.");
+        }
         for (InputStruct struct : this.mapping.structs()) {
             if (!struct.skip() && struct.input().type() == SourceType.HDFS) {
                 HDFSFileReader.validateCheckpoint(this.context, struct);
@@ -273,8 +279,12 @@ public final class HugeGraphLoader {
         for (InputStruct struct : this.mapping.structs()) {
             if (struct.input().type() == SourceType.HDFS) {
                 InputProgress previous = this.context.oldProgress().get(struct.id());
-                if (previous != null) {
-                    this.context.newProgress().inputProgress().putIfAbsent(struct.id(), previous);
+                if (previous != null && previous.type() == SourceType.HDFS) {
+                    InputProgress current = this.context.newProgress().inputProgress().putIfAbsent(struct.id(),
+                                                                                                   previous);
+                    if (current != null) {
+                        current.retainUnvisitedItems(previous);
+                    }
                 }
             }
         }
