@@ -142,7 +142,8 @@ public class LoadTaskService {
     private PlatformTransactionManager transactionManager;
 
 
-    private static final String DISPATCH_OWNER = UUID.randomUUID().toString();
+    private static final String DISPATCH_OWNER_PREFIX = UUID.randomUUID().toString() + ":";
+    private static final String CLEANUP_CONFIRMED_SUFFIX = ":closed";
 
     @Autowired
     private DataSource dataSource;
@@ -755,16 +756,21 @@ public class LoadTaskService {
     }
 
     private void recordQueuedDispatch(LoadTask task) {
+        String attempt = DISPATCH_OWNER_PREFIX + UUID.randomUUID();
         int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
                                  .eq("id", task.getId())
                                  .isNull("queued_dispatch_owner")
-                                 .set("queued_dispatch_owner", DISPATCH_OWNER));
+                                 .set("queued_dispatch_owner", attempt));
         Ex.check(updated == 1, "Could not record queued load task %s", task.getId());
-        task.setQueuedDispatchOwner(DISPATCH_OWNER);
+        this.attachQueuedDispatch(task, attempt);
+    }
+
+    private void attachQueuedDispatch(LoadTask task, String attempt) {
+        task.setQueuedDispatchOwner(attempt);
         task.setClaimQueuedDispatch(() -> {
             int claimed = this.mapper.update(null, Wrappers.<LoadTask>update()
                                      .eq("id", task.getId())
-                                     .eq("queued_dispatch_owner", DISPATCH_OWNER)
+                                     .eq("queued_dispatch_owner", attempt)
                                      .eq("load_status", LoadStatus.RUNNING.getValue())
                                      .set("queued_dispatch_owner", null));
             Ex.check(claimed == 1, "Could not claim queued load task %s", task.getId());
@@ -778,7 +784,7 @@ public class LoadTaskService {
         }
         List<LoadTask> queued = this.mapper.selectList(metadataQuery()
                                      .eq("load_status", LoadStatus.RUNNING.getValue())
-                                     .ne("queued_dispatch_owner", DISPATCH_OWNER));
+                                     .notLikeRight("queued_dispatch_owner", DISPATCH_OWNER_PREFIX));
         boolean finished = true;
         for (LoadTask task : queued) {
             try (TaskReservation job = this.tryReserveJob(task.getJobId())) {
@@ -805,7 +811,8 @@ public class LoadTaskService {
                                      .eq("load_status", LoadStatus.RUNNING.getValue())
                                      .set("queued_dispatch_owner", null)
                                      .set("dispatch_retryable", false)
-                                     .set("dispatch_cleanup_unconfirmed", true)
+                                     .set("dispatch_cleanup_unconfirmed",
+                                          !task.getQueuedDispatchOwner().endsWith(CLEANUP_CONFIRMED_SUFFIX))
                                      .set("load_status", LoadStatus.FAILED.getValue()));
             if (updated == 1) {
                 this.refreshJobAfterDispatchFailure(job, true);
@@ -854,6 +861,8 @@ public class LoadTaskService {
             int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
                                      .eq("id", task.getId())
                                      .eq(onlyRunning, "load_status", LoadStatus.RUNNING.getValue())
+                                     .eq(task.getQueuedDispatchOwner() != null, "queued_dispatch_owner",
+                                         task.getQueuedDispatchOwner())
                                      .set("dispatch_retryable", retryable)
                                      .set(task.getQueuedDispatchOwner() != null, "queued_dispatch_owner", null)
                                      .set(task.isCleanupFailed(), "dispatch_cleanup_unconfirmed", true)
@@ -942,12 +951,21 @@ public class LoadTaskService {
 
     private void updateAndExecute(LoadTask task, boolean retryUndispatched, RetryMode mode) {
         try {
+            boolean legacy = retryUndispatched || mode == RetryMode.LEGACY || mode == RetryMode.RESUME_PAUSED;
+            String attempt = legacy && this.retainExclusiveFileMetadata() ?
+                             DISPATCH_OWNER_PREFIX + UUID.randomUUID() : null;
             if (mode == RetryMode.FAILED_BATCH) {
-                this.persistFailedBatchRetry(task);
+                this.persistFailedBatchRetry(task, attempt);
             } else if (retryUndispatched) {
-                this.writeRetryAdmission(task);
+                this.writeRetryAdmission(task, attempt);
+            } else if (attempt != null) {
+                this.update(task, Wrappers.<LoadTask>update().eq("id", task.getId())
+                            .set("queued_dispatch_owner", attempt));
             } else {
                 this.update(task);
+            }
+            if (attempt != null) {
+                this.attachQueuedDispatch(task, attempt);
             }
         } catch (RuntimeException | Error failure) {
             this.closeUnscheduled(task, failure);
@@ -960,7 +978,7 @@ public class LoadTaskService {
         this.execute(task, retryUndispatched, mode);
     }
 
-    private void persistFailedBatchRetry(LoadTask task) {
+    private void persistFailedBatchRetry(LoadTask task, String attempt) {
         TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         transaction.executeWithoutResult(status -> {
@@ -970,16 +988,17 @@ public class LoadTaskService {
                               .set("job_status", JobStatus.LOADING.getValue())
                               .set("update_time", HubbleUtil.nowDate()));
             Ex.check(updated == 1, "load.task.retry.no-permission");
-            this.writeRetryAdmission(task);
+            this.writeRetryAdmission(task, attempt);
         });
     }
 
-    private void writeRetryAdmission(LoadTask task) {
+    private void writeRetryAdmission(LoadTask task, String attempt) {
         this.update(task, Wrappers.<LoadTask>update()
                     .eq("id", task.getId())
                     .eq("load_status", LoadStatus.FAILED.getValue())
                     .eq("dispatch_cleanup_unconfirmed", true)
-                    .set("dispatch_cleanup_unconfirmed", false));
+                    .set("dispatch_cleanup_unconfirmed", false)
+                    .set(attempt != null, "queued_dispatch_owner", attempt));
         task.setDispatchCleanupUnconfirmed(false);
     }
 
@@ -1134,6 +1153,9 @@ public class LoadTaskService {
         LoadTask task = run.task;
         try {
             this.markDispatchFailed(task, failure);
+            if (task.getQueuedDispatchOwner() != null && !task.isCleanupFailed()) {
+                this.confirmQueuedCleanup(task, failure);
+            }
             if (restorePaused && !task.isCleanupFailed()) {
                 task.setStatus(LoadStatus.PAUSED);
             }
@@ -1163,6 +1185,29 @@ public class LoadTaskService {
                     run.completed.completeExceptionally(failure);
                 }
                 this.release(run);
+            }
+        }
+    }
+
+    private void confirmQueuedCleanup(LoadTask task, Throwable dispatchFailure) {
+        String attempt = task.getQueuedDispatchOwner();
+        String closed = attempt + CLEANUP_CONFIRMED_SUFFIX;
+        TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+        transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        try {
+            transaction.executeWithoutResult(status -> {
+                int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                         .eq("id", task.getId())
+                                         .eq("queued_dispatch_owner", attempt)
+                                         .eq("load_status", LoadStatus.RUNNING.getValue())
+                                         .set("queued_dispatch_owner", closed));
+                Ex.check(updated == 1, "Could not record cleanup for load task %s", task.getId());
+            });
+            task.setQueuedDispatchOwner(closed);
+        } catch (RuntimeException e) {
+            // Still publish the outcome if the metadata store recovers on the next write.
+            if (dispatchFailure != e) {
+                dispatchFailure.addSuppressed(e);
             }
         }
     }
@@ -1552,7 +1597,8 @@ public class LoadTaskService {
 
     static void ensureDispatchCleanupConfirmed(LoadTask task) {
         Ex.check(task == null || (!Boolean.TRUE.equals(task.getDispatchCleanupUnconfirmed()) &&
-                 (task.getQueuedDispatchOwner() == null || DISPATCH_OWNER.equals(task.getQueuedDispatchOwner()))),
+                 (task.getQueuedDispatchOwner() == null ||
+                  task.getQueuedDispatchOwner().startsWith(DISPATCH_OWNER_PREFIX))),
                  "Task cleanup is incomplete; stop imports, inspect graph mode and recover before continuing");
     }
 

@@ -3028,6 +3028,8 @@ public class IngestTransactionIntegrationTest {
                          "--spring.sql.init.schema-locations=classpath:database/ingest-transaction-schema.sql",
                          "--spring.datasource.hikari.minimum-idle=0",
                          "--spring.datasource.hikari.maximum-pool-size=2")) {
+                HugeConfig config = context.getBean(HugeConfig.class);
+                Mockito.when(config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(storage.toString());
                 DataSource dataSource = context.getBean(DataSource.class);
                 JdbcTemplate jdbc = new JdbcTemplate(dataSource);
                 TestLoadTaskService tasks = context.getBean(TestLoadTaskService.class);
@@ -3062,7 +3064,10 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertThrows(ExternalException.class, () -> tasks.stop(id));
                 Assert.assertThrows(ExternalException.class, () -> tasks.pause(id));
                 Assert.assertEquals(LoadStatus.RUNNING, tasks.get(id).getStatus());
-                jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT crash_reject_failed");
+                jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT crash_retry_reject_failed");
+                int retryId = jdbc.queryForObject("SELECT id FROM load_task WHERE file_name = 'retry.csv'",
+                                                  Integer.class);
+                Assert.assertEquals(LoadStatus.RUNNING, tasks.get(retryId).getStatus());
                 tasks.updateLoadTaskProgress();
                 LoadTask recovered = tasks.get(id);
                 Assert.assertEquals("A fresh process must reconcile the rejected dispatch",
@@ -3076,8 +3081,16 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertEquals(LoadStatus.RUNNING, claimed.getStatus());
                 Assert.assertEquals(Boolean.FALSE, claimed.getDispatchCleanupUnconfirmed());
                 Assert.assertNull(claimed.getQueuedDispatchOwner());
-                Assert.assertEquals(JobStatus.LOADING, context.getBean(JobManagerService.class)
-                                                              .get(recovered.getJobId()).getJobStatus());
+                JobManagerService jobs = context.getBean(JobManagerService.class);
+                Assert.assertEquals(JobStatus.LOADING, jobs.get(recovered.getJobId()).getJobStatus());
+                LoadTask clean = tasks.get(retryId);
+                Assert.assertEquals(LoadStatus.FAILED, clean.getStatus());
+                Assert.assertEquals(Boolean.FALSE, clean.getDispatchCleanupUnconfirmed());
+                Assert.assertEquals(Boolean.FALSE, clean.getDispatchRetryable());
+                Assert.assertNull(clean.getQueuedDispatchOwner());
+                Assert.assertEquals(JobStatus.FAILED, jobs.get(clean.getJobId()).getJobStatus());
+                tasks.remove(retryId);
+                Assert.assertNull(tasks.get(retryId));
                 Assert.assertEquals(0, executor.executions());
             }
         }
@@ -3088,8 +3101,6 @@ public class IngestTransactionIntegrationTest {
             IngestTransactionIntegrationTest fixture = new IngestTransactionIntegrationTest();
             JobManagerService jobs = context.getBean(JobManagerService.class);
             FileMappingService mappings = context.getBean(FileMappingService.class);
-            HugeConfig config = context.getBean(HugeConfig.class);
-            Mockito.when(config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(storage.toString());
             JobManager job = fixture.job();
             job.setJobStatus(JobStatus.SETTING);
             jobs.save(job);
@@ -3113,7 +3124,7 @@ public class IngestTransactionIntegrationTest {
                         if (mockContext.getCount() == 1) {
                             Mockito.doThrow(new IllegalStateException("fixture cleanup failed"))
                                    .when(loader).shutdown();
-                        } else {
+                        } else if (mockContext.getCount() == 2) {
                             Mockito.when(loader.context())
                                    .thenReturn(Mockito.mock(LoadContext.class, Mockito.RETURNS_DEEP_STUBS));
                             Mockito.when(loader.load()).thenAnswer(invocation -> {
@@ -3140,6 +3151,37 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertEquals(1, claimedCalls.get());
                 // Simulate termination after native load but before its final status callback.
                 Assert.assertEquals(LoadStatus.RUNNING, tasks.get(worker.get().getId()).getStatus());
+
+                jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT crash_reject_failed");
+                JobManager retryJob = fixture.job();
+                retryJob.setJobName("retry-job");
+                retryJob.setJobStatus(JobStatus.SETTING);
+                jobs.save(retryJob);
+                fixture.vertexLabelService = context.getBean(VertexLabelService.class);
+                fixture.mappingService = mappings;
+                FileMapping retryFile = fixture.persistedNativeMapping(retryJob.getId(), "retry.csv",
+                        Files.writeString(storage.resolve("retry.csv"), "name\nretry\n"));
+                executor.rejectAt(3);
+                LoadTask first = jobs.startLegacyBatch(fixture.connection(), retryJob.getId(),
+                                                       List.of(retryFile.getId()), fixture.client()).get(0);
+                LoadTask failed = tasks.get(first.getId());
+                Assert.assertEquals(LoadStatus.FAILED, failed.getStatus());
+                Assert.assertEquals(Boolean.TRUE, failed.getDispatchRetryable());
+                Assert.assertNull(failed.getQueuedDispatchOwner());
+
+                executor.onDispatch(task -> {
+                    Assert.assertEquals(first.getId(), task.getId());
+                    Assert.assertNotNull(tasks.get(task.getId()).getQueuedDispatchOwner());
+                    jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT crash_retry_reject_failed CHECK (id <> " +
+                                 first.getId() + " OR load_status <> " + LoadStatus.FAILED.getValue() + ")");
+                });
+                executor.rejectAt(4);
+                Assert.assertThrows(org.springframework.core.task.TaskRejectedException.class,
+                                    () -> tasks.retryFailedBatch(first.getId(), "fixture-token"));
+                LoadTask retry = tasks.get(first.getId());
+                Assert.assertEquals(LoadStatus.RUNNING, retry.getStatus());
+                Assert.assertTrue(retry.getQueuedDispatchOwner().endsWith(":closed"));
+                Mockito.verify(loaders.constructed().get(3)).shutdown();
             }
         }
 

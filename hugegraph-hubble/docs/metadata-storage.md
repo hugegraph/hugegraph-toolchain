@@ -24,7 +24,8 @@ Metadata connections accept local H2 file and named memory URLs. Use a name such
 With the default local H2 file configuration, Hubble records a batch child before sending it to the executor.
 When a new Hubble process reopens the same database, it reports children that were never claimed by a worker as failed.
 If the previous process could not record a cleanup result, Hubble keeps the child and its files for investigation
-and blocks replacement or deletion. Startup does not submit another import or change the Server loading mode.
+and blocks replacement or deletion. A confirmed close remains actionable after restart even when the terminal
+status write previously failed. Startup does not submit another import or change the Server loading mode.
 A task whose worker had already claimed it may have modified the graph. Its status still requires investigation.
 
 This recovery uses H2's native exclusive file lock and an extra connection held until Hubble shuts down. It applies
