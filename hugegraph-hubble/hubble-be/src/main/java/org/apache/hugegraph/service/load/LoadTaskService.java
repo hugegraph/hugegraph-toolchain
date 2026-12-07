@@ -128,7 +128,7 @@ public class LoadTaskService {
 
 
     private Map<Integer, LoadTask> runningTaskContainer;
-    private final Map<Integer, Path> confirmedUndispatchedClosures = new ConcurrentHashMap<>();
+    private final Map<Integer, Path> confirmedArtifactClosures = new ConcurrentHashMap<>();
     private final Object admissionLock = new Object();
     private final Set<AcceptedRun> acceptedRuns = new HashSet<>();
     private boolean closing;
@@ -217,11 +217,17 @@ public class LoadTaskService {
         }
     }
 
-    private void forgetRuntimeAfterCommit(int taskId, LoadTask retained) {
+    private void forgetRuntimeAfterCommit(int taskId, LoadTask retained, boolean certifyStop) {
         Runnable forget = () -> {
-            if (retained != null) {
-                this.forgetRuntime(taskId, retained);
+            if (retained == null) {
+                return;
             }
+            if (certifyStop && this.runningTaskContainer.get(taskId) == retained &&
+                retained.isFinished() && !retained.isCleanupFailed() &&
+                (retained.getLoader() == null || retained.context().closed())) {
+                this.rememberArtifactClosure(retained);
+            }
+            this.forgetRuntime(taskId, retained);
         };
         if (TransactionSynchronizationManager.isActualTransactionActive() &&
             TransactionSynchronizationManager.isSynchronizationActive()) {
@@ -401,7 +407,7 @@ public class LoadTaskService {
                 if (this.mapper.deleteById(id) != 1) {
                     throw new InternalException("entity.delete.failed", id);
                 }
-                this.forgetRuntimeAfterCommit(id, retained);
+                this.forgetRuntimeAfterCommit(id, retained, false);
                 this.deleteTaskArtifactsAfterCommit(task);
             });
         }
@@ -460,7 +466,7 @@ public class LoadTaskService {
                     log.warn("Could not remove detached artifacts for load task {}", current.getId(), failure);
                     return;
                 }
-                this.confirmedUndispatchedClosures.remove(current.getId());
+                this.confirmedArtifactClosures.remove(current.getId());
                 if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
                     // Keep the row for job ID allocation, but stop retrying the removed path.
                     current.getOptions().file = null;
@@ -486,7 +492,7 @@ public class LoadTaskService {
                 return true;
             }
             // Proof is process-local. The initial sweep query intentionally omits options.
-            Path confirmed = this.confirmedUndispatchedClosures.get(task.getId());
+            Path confirmed = this.confirmedArtifactClosures.get(task.getId());
             return confirmed != null && (task.getOptions() == null ||
                                          confirmed.resolve(Constant.MAPPING_FILE_NAME).toString()
                                                   .equals(task.getOptions().file));
@@ -641,10 +647,7 @@ public class LoadTaskService {
             if (task.isCleanupFailed()) {
                 return false;
             }
-            Path directory = this.ownedMappingDirectory(task);
-            if (directory != null) {
-                this.confirmedUndispatchedClosures.put(task.getId(), directory);
-            }
+            this.rememberArtifactClosure(task);
             return true;
         } catch (RuntimeException | Error e) {
             // The ingest transaction is already committed. Never turn a
@@ -655,6 +658,13 @@ public class LoadTaskService {
             log.error("Failed to persist dispatch failure for load task {}",
                       task.getId(), e);
             return false;
+        }
+    }
+
+    private void rememberArtifactClosure(LoadTask task) {
+        Path directory = this.ownedMappingDirectory(task);
+        if (directory != null) {
+            this.confirmedArtifactClosures.put(task.getId(), directory);
         }
     }
 
@@ -855,7 +865,7 @@ public class LoadTaskService {
                 try {
                     // Set work mode in incrental mode, load from last breakpoint
                     task.getOptions().incrementalMode = true;
-                    this.confirmedUndispatchedClosures.remove(taskId);
+                    this.confirmedArtifactClosures.remove(taskId);
                     task.reconnect(token);
                     task.setStatus(LoadStatus.RUNNING);
                     this.updateAndExecute(task);
@@ -1007,7 +1017,7 @@ public class LoadTaskService {
                           persisted.getStatus() == LoadStatus.PAUSED),
                          "Can only stop the RUNNING or PAUSED task");
                 this.update(task);
-                this.forgetRuntimeAfterCommit(taskId, task);
+                this.forgetRuntimeAfterCommit(taskId, task, true);
                 return task;
             }
             Ex.check(status == LoadStatus.RUNNING || status == LoadStatus.PAUSED,
@@ -1037,7 +1047,7 @@ public class LoadTaskService {
             // Deletion may still roll back after native stop. Keep the real
             // terminal runtime until remove() observes transaction commit.
             if (!deleting && !task.isCleanupFailed()) {
-                this.forgetRuntime(taskId, task);
+                this.forgetRuntimeAfterCommit(taskId, task, loading);
             }
         } finally {
             task.unlock();
@@ -1067,7 +1077,7 @@ public class LoadTaskService {
                 try {
                     // Set work mode in normal mode, load from begin
                     task.getOptions().incrementalMode = false;
-                    this.confirmedUndispatchedClosures.remove(taskId);
+                    this.confirmedArtifactClosures.remove(taskId);
                     task.reconnect(token);
                     task.setStatus(LoadStatus.RUNNING);
                     task.setLastDuration(0L);
@@ -1419,7 +1429,7 @@ public class LoadTaskService {
         }
         Path directory = this.ownedMappingDirectory(task);
         Runnable cleanup = () -> {
-            this.confirmedUndispatchedClosures.remove(task.getId());
+            this.confirmedArtifactClosures.remove(task.getId());
             if (directory != null) {
                 this.deleteTaskArtifacts(directory, task.getId(), null);
             }

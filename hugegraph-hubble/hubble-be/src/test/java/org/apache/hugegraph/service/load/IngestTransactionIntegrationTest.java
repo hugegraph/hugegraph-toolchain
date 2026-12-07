@@ -404,6 +404,75 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test(timeout = 20000)
+    public void testExplicitStopCertifiesOnlyClosedNativeArtifacts() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(root.resolve("people.csv"), "name\nmarko\n");
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        LoadTask stopped = null;
+        LoadTask uncertain = null;
+        try {
+            stopped = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                        connection, this.client());
+            uncertain = this.jobService.createIngestTask(this.job().setJobName("tx-uncertain-stop"),
+                    this.nativeMapping(source, "beta"), connection, this.client());
+            Path stoppedMapping = Path.of(stopped.getOptions().file);
+            Path uncertainMapping = Path.of(uncertain.getOptions().file);
+            this.explicitlyStopNative(stopped, false);
+            this.explicitlyStopNative(uncertain, true);
+
+            Assert.assertNull(this.taskService.retainedTask(stopped.getId()));
+            Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(stopped.getId()).getStatus());
+            Assert.assertTrue(uncertain.isCleanupFailed());
+            Assert.assertTrue(Files.isRegularFile(stoppedMapping));
+            Assert.assertTrue(Files.isRegularFile(uncertainMapping));
+
+            this.jobService.removeByGraph("DEFAULT", "hugegraph");
+            this.mappingService.deleteOrphanedJobFiles();
+            Assert.assertFalse(Files.exists(stoppedMapping.getParent()));
+            Assert.assertNull(this.taskService.get(stopped.getId()).getOptions().file);
+            Assert.assertTrue(Files.isRegularFile(uncertainMapping));
+        } finally {
+            this.closeLoader(stopped);
+            if (uncertain != null && !uncertain.isFinished()) {
+                this.closeLoader(uncertain);
+            }
+            server.stop(0);
+        }
+    }
+
+    private void explicitlyStopNative(LoadTask task, boolean failClose) throws Exception {
+        HugeGraphLoader original = task.getLoader();
+        LoadContext context = original.context();
+        if (failClose) {
+            HugeGraphLoader failing = Mockito.spy(original);
+            Mockito.doThrow(new IllegalStateException("Unconfirmed stop cleanup")).when(failing).shutdown();
+            task.setLoader(failing);
+        }
+        ExecutorService request = Executors.newSingleThreadExecutor();
+        try {
+            Future<LoadTask> stop = request.submit(() -> this.taskService.stop(task.getId()));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (!context.stopped() && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
+            }
+            Assert.assertTrue(context.stopped());
+            task.run();
+            this.executor.complete(task);
+            Assert.assertSame(task, stop.get(5L, TimeUnit.SECONDS));
+        } finally {
+            if (!task.isFinished()) {
+                context.stopLoading();
+                task.run();
+                this.executor.complete(task);
+            }
+            request.shutdownNow();
+            Assert.assertTrue(request.awaitTermination(5L, TimeUnit.SECONDS));
+            original.shutdown();
+        }
+    }
+
     private HttpServer nativeIngestServer(GraphConnection connection, Path uploadRoot) throws Exception {
         Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(uploadRoot.toString());
         this.taskService.useNativeStart(true);
