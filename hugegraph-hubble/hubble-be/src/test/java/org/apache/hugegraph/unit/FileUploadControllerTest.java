@@ -36,6 +36,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.mock.web.MockMultipartFile;
 
@@ -426,6 +427,60 @@ public class FileUploadControllerTest {
         try (var children = Files.list(directory)) {
             Assert.assertEquals(List.of(merged.path()), children.toList());
         }
+    }
+
+    @Test
+    public void testSinglePartLinksExistingBytesThroughRollbackAndCommit() throws Exception {
+        Path directory = this.folder.newFolder("single-part").toPath();
+        Path part = Files.writeString(directory.resolve("data.csv-0"), "contents");
+        Path output = directory.resolve("data.csv");
+        Path marker = directory.resolve("..upload-parts");
+        FileMappingService service = new FileMappingService();
+
+        var first = service.tryMergePartFiles(directory.toString(), "data.csv", 1, size -> {
+            Assert.assertEquals(8L, size);
+            Assert.assertFalse(Files.exists(output));
+            Assert.assertFalse(Files.exists(marker));
+        });
+        Assert.assertTrue(Files.isSameFile(first.path(), part));
+        Assert.assertTrue(Files.isRegularFile(marker));
+
+        service.finishMergedUpload(first, false);
+
+        Assert.assertEquals("contents", Files.readString(part));
+        Assert.assertFalse(Files.exists(output));
+        Assert.assertFalse(Files.exists(marker));
+
+        var retry = service.tryMergePartFiles(directory.toString(), "data.csv", 1,
+                                             size -> Assert.assertEquals(8L, size));
+        service.finishMergedUpload(retry, true);
+
+        Assert.assertEquals("contents", Files.readString(output));
+        Assert.assertFalse(Files.exists(part));
+        Assert.assertFalse(Files.exists(marker));
+    }
+
+    @Test
+    public void testSinglePartCopiesWhenHardLinksAreUnsupported() throws Exception {
+        Path directory = this.folder.newFolder("single-part-copy").toPath();
+        Path part = Files.writeString(directory.resolve("data.csv-0"), "contents");
+        Path output = directory.resolve("data.csv");
+        FileMappingService service = new FileMappingService();
+        try (MockedStatic<Files> files = Mockito.mockStatic(Files.class, call -> {
+            if (call.getMethod().getName().equals("createLink")) {
+                throw new UnsupportedOperationException();
+            }
+            return call.callRealMethod();
+        })) {
+            var merged = service.tryMergePartFiles(directory.toString(), "data.csv", 1,
+                                                  size -> Assert.assertEquals(8L, size));
+            files.verify(() -> Files.createLink(output, part));
+            Assert.assertFalse(Files.isSameFile(part, output));
+            Assert.assertEquals("contents", Files.readString(part));
+            service.finishMergedUpload(merged, true);
+        }
+        Assert.assertEquals("contents", Files.readString(output));
+        Assert.assertFalse(Files.exists(part));
     }
 
     @Test

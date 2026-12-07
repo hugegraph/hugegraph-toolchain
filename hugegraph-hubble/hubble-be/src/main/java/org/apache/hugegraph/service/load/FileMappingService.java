@@ -22,10 +22,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -308,18 +310,38 @@ public class FileMappingService {
 
             // An interrupted attempt can only leave output inside this mapping's directory.
             Files.deleteIfExists(merged);
-            this.checkUsableSpace(directory, size);
-            Path marker = directory.resolve(PART_CLEANUP_MARKER);
-            if (Files.notExists(marker, LinkOption.NOFOLLOW_LINKS)) {
-                Files.createFile(marker);
+            boolean linked = total == 1 && tryLinkUploadPart(merged, parts.get(0).path());
+            try {
+                if (linked) {
+                    if (Files.size(merged) != size) {
+                        throw new IOException("An upload part changed during merge");
+                    }
+                } else {
+                    this.checkUsableSpace(directory, size);
+                }
+                Path marker = directory.resolve(PART_CLEANUP_MARKER);
+                if (Files.notExists(marker, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.createFile(marker);
+                }
+            } catch (IOException failure) {
+                if (linked) {
+                    this.deleteTemporaryUpload(merged);
+                }
+                throw failure;
             }
-            try (OutputStream output = Files.newOutputStream(merged)) {
+            if (linked) {
+                return new MergedUpload(merged, size);
+            }
+            try (OutputStream output = Files.newOutputStream(merged, StandardOpenOption.CREATE_NEW,
+                                                             StandardOpenOption.WRITE)) {
                 for (UploadPart part : parts) {
                     long written = Files.copy(part.path(), output);
                     if (written != part.size()) {
                         throw new IOException("An upload part changed during merge");
                     }
                 }
+            } catch (FileAlreadyExistsException failure) {
+                throw failure;
             } catch (IOException failure) {
                 this.deleteTemporaryUpload(merged);
                 throw failure;
@@ -328,6 +350,19 @@ public class FileMappingService {
         } catch (IOException | ArithmeticException e) {
             log.error("Failed to merge upload parts in {}", directory, e);
             throw new InternalException("load.upload.merge-file.failed", e);
+        }
+    }
+
+    private static boolean tryLinkUploadPart(Path merged, Path part) throws IOException {
+        try {
+            Files.createLink(merged, part);
+            return true;
+        } catch (FileAlreadyExistsException failure) {
+            throw failure;
+        } catch (UnsupportedOperationException | IOException failure) {
+            // A checked copy remains available on filesystems without hard links.
+            log.debug("Could not link upload part {} while merging", part, failure);
+            return false;
         }
     }
 
