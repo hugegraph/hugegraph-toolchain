@@ -141,7 +141,8 @@ public final class TaskManager {
             while (this.submissions != 0) {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) {
-                    LoadException failure = new LoadException("Batch submitters did not finish within shutdown timeout");
+                    LoadException failure =
+                            new LoadException("Batch submitters did not finish within shutdown timeout");
                     this.context.failLoading(failure);
                     throw failure;
                 }
