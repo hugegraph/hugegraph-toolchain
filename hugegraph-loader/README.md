@@ -149,8 +149,11 @@ If the original mapping named one file explicitly and you have verified the file
 Legacy checkpoints also need verified progress if the explicit path resolves to a different filename.
 For an old directory checkpoint, keep the original and restore verified progress or rebuild in a fresh graph.
 Skipping an HDFS input or selecting only part of its file range keeps the other files' checkpoints for a future run.
-When resuming from saved HDFS progress, a shutdown before the readers finish and Loader retains that progress
-leaves the previous checkpoint active. A later incremental run may reread data processed since that checkpoint.
+If shutdown interrupts an incremental import with saved HDFS progress, Loader keeps the previous HDFS entries.
+For local files, it can save the contiguous prefix whose writes were acknowledged before shutdown. A later run
+may reread the rest of the file, including rows acknowledged after an earlier row failed. The previous checkpoint
+stays active for imports with `--max-read-lines` and for any local input that `--check-vertex` loads in both
+the vertex pass and the edge pass.
 To clear the target graph, start a fresh import. Loader rejects graph clearing in incremental mode while an HDFS
 checkpoint contains saved progress.
 

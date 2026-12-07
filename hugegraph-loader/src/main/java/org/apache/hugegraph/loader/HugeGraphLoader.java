@@ -27,9 +27,12 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -71,7 +74,11 @@ import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
+import org.apache.hugegraph.loader.progress.AcknowledgedFileProgress;
+import org.apache.hugegraph.loader.progress.FileItemProgress;
+import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.reader.file.FileReader;
 import org.apache.hugegraph.loader.reader.hdfs.HDFSFileReader;
 import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.InputSource;
@@ -93,9 +100,11 @@ public final class HugeGraphLoader {
     private final TaskManager manager;
     private final LoadOptions options;
     private final Thread shutdownHook;
+    private final Queue<AcknowledgedFileProgress> acknowledgedFiles = new ConcurrentLinkedQueue<>();
     private volatile boolean loadStarted;
     private volatile boolean hdfsProgressRetained;
     private final boolean saveProgress;
+    private boolean trackAcknowledgedFiles;
 
     public static class InputTaskItem {
 
@@ -221,6 +230,10 @@ public final class HugeGraphLoader {
 
         try {
             this.validateHdfsCheckpoints();
+            this.trackAcknowledgedFiles = this.saveProgress && this.options.incrementalMode &&
+                                           !this.options.dryRun && !this.options.failureMode &&
+                                           this.options.maxReadLines == Constants.NO_LIMIT &&
+                                           this.hasSavedHdfsProgress();
             // check graph exists
             this.checkGraphExists();
             // set GraphMode
@@ -804,6 +817,7 @@ public final class HugeGraphLoader {
         LoadMetrics metrics = this.context.summary().metrics(struct);
         metrics.startInFlight();
 
+        AcknowledgedFileProgress acknowledged = this.acknowledgedFile(struct);
         ParseTaskBuilder taskBuilder = new ParseTaskBuilder(this.context, struct);
         final int batchSize = this.context.options().batchSize;
         List<Line> lines = new ArrayList<>(batchSize);
@@ -813,6 +827,7 @@ public final class HugeGraphLoader {
             if (this.context.stopped()) {
                 break;
             }
+            boolean eof = false;
             try {
                 // Read next line from data source
                 if (reader.hasNext()) {
@@ -825,8 +840,12 @@ public final class HugeGraphLoader {
                     }
                 } else {
                     finished = true;
+                    eof = true;
                 }
             } catch (ReadException e) {
+                if (acknowledged != null) {
+                    acknowledged.markUnconfirmed();
+                }
                 metrics.increaseReadFailure();
                 this.handleReadFailure(struct, e);
             }
@@ -840,9 +859,17 @@ public final class HugeGraphLoader {
                 (lines.size() > 0 &&
                  System.currentTimeMillis() > batchStartTime + 5000) ||
                 finished) {
-                List<ParseTask> tasks = taskBuilder.build(lines);
+                List<CompletableFuture<Boolean>> receipts = acknowledged == null ? null : new ArrayList<>();
+                List<ParseTask> tasks = acknowledged == null ? taskBuilder.build(lines) :
+                                        taskBuilder.build(lines, acknowledged::markUnconfirmed);
                 for (ParseTask task : tasks) {
-                    this.executeParseTask(struct, task.mapping(), task);
+                    this.executeParseTask(struct, task.mapping(), task, receipts);
+                }
+                if (acknowledged != null) {
+                    FileItemProgress cursor = ((FileReader) reader).snapshotCursor();
+                    if (cursor != null) {
+                        acknowledged.track(cursor, eof, receipts);
+                    }
                 }
                 // Confirm offset to avoid lost records
                 reader.confirmOffset();
@@ -862,11 +889,25 @@ public final class HugeGraphLoader {
         LOG.info("Finish loading '{}'", struct);
     }
 
+    private AcknowledgedFileProgress acknowledgedFile(InputStruct struct) {
+        if (!this.trackAcknowledgedFiles || struct.input().type() != SourceType.FILE) {
+            return null;
+        }
+        InputStruct original = this.mapping.struct(struct.id());
+        // A flat checkpoint cannot identify which pass consumed a mixed mapping.
+        if (this.options.checkVertex && !original.vertices().isEmpty() && !original.edges().isEmpty()) {
+            return null;
+        }
+        AcknowledgedFileProgress acknowledged = new AcknowledgedFileProgress(struct);
+        this.acknowledgedFiles.add(acknowledged);
+        return acknowledged;
+    }
+
     /**
      * Execute parse task sync
      */
     private void executeParseTask(InputStruct struct, ElementMapping mapping,
-                                  ParseTaskBuilder.ParseTask task) {
+                                  ParseTask task, List<CompletableFuture<Boolean>> receipts) {
         long start = System.currentTimeMillis();
         // Sync parse
         List<List<Record>> batches = task.get();
@@ -878,7 +919,11 @@ public final class HugeGraphLoader {
         }
         // Async load
         for (List<Record> batch : batches) {
-            this.manager.submitBatch(struct, mapping, batch);
+            if (receipts == null) {
+                this.manager.submitBatch(struct, mapping, batch);
+            } else {
+                receipts.add(this.manager.submitBatchWithReceipt(struct, mapping, batch));
+            }
         }
     }
 
@@ -989,11 +1034,13 @@ public final class HugeGraphLoader {
             try {
                 // Keep dependencies alive if cancellation could not terminate the workers.
                 if (tasksStopped) {
+                    Supplier<LoadProgress> partialProgress = !writeProgress && this.saveProgress ?
+                                                            this::acknowledgedProgress : null;
                     try {
                         this.context.unsetLoadingMode();
                     } catch (Throwable resetFailure) {
                         try {
-                            this.context.close(writeProgress);
+                            this.context.close(writeProgress, partialProgress);
                         } catch (Throwable closeFailure) {
                             if (closeFailure instanceof Error && !(resetFailure instanceof Error)) {
                                 suppressCleanupFailure(closeFailure, resetFailure);
@@ -1003,7 +1050,7 @@ public final class HugeGraphLoader {
                         }
                         throw resetFailure;
                     }
-                    this.context.close(writeProgress);
+                    this.context.close(writeProgress, partialProgress);
                 }
             } finally {
                 if (interrupted) {
@@ -1011,6 +1058,14 @@ public final class HugeGraphLoader {
                 }
             }
         }
+    }
+
+    private LoadProgress acknowledgedProgress() {
+        List<AcknowledgedFileProgress.Entry> entries = this.acknowledgedFiles.stream()
+                .map(AcknowledgedFileProgress::snapshot)
+                .filter(Objects::nonNull)
+                .toList();
+        return this.context.oldProgress().snapshotWithAcknowledgedFiles(entries);
     }
 
     private static void suppressCleanupFailure(Throwable primary, Throwable secondary) {

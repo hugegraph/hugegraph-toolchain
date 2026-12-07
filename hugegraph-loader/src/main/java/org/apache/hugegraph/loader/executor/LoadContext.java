@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.progress.LoadProgress;
@@ -302,6 +303,10 @@ public final class LoadContext implements Cloneable {
     }
 
     public void close(boolean saveProgress) {
+        this.close(saveProgress, null);
+    }
+
+    public void close(boolean saveProgress, Supplier<LoadProgress> partialProgress) {
         if (this.closed) {
             return;
         }
@@ -327,14 +332,22 @@ public final class LoadContext implements Cloneable {
             this.throwIfFailed();
             this.newProgress.plusVertexLoaded(this.summary.vertexLoaded());
             this.newProgress.plusEdgeLoaded(this.summary.edgeLoaded());
-            if (this.client != null && saveProgress) {
+            if (this.client != null && (saveProgress || partialProgress != null)) {
                 try {
-                    this.newProgress.write(this);
+                    if (saveProgress) {
+                        this.newProgress.write(this);
+                        LOG.info("Write load progress successfully");
+                    } else {
+                        LoadProgress snapshot = partialProgress.get();
+                        if (snapshot != null) {
+                            snapshot.writeAtomically(this);
+                            LOG.info("Write acknowledged file progress successfully");
+                        }
+                    }
                 } catch (IOException e) {
                     this.occurredError();
                     throw new LoadException("Failed to write load progress", e);
                 }
-                LOG.info("Write load progress successfully");
             }
         } catch (RuntimeException e) {
             this.occurredError();

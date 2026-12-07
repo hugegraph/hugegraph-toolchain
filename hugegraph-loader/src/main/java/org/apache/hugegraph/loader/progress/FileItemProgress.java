@@ -58,7 +58,7 @@ public class FileItemProgress extends InputItemProgress {
         return this.hdfsFileUri;
     }
 
-    FileItemProgress withOffset(long offset) {
+    public FileItemProgress withOffset(long offset) {
         return new FileItemProgress(this.name, this.timestamp, this.checkSum, offset, this.hdfsFileUri);
     }
 

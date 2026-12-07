@@ -19,7 +19,10 @@ package org.apache.hugegraph.loader.progress;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -38,6 +41,7 @@ import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.reader.Readable;
 import org.apache.hugegraph.loader.reader.file.FileReader;
 import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.source.SourceType;
 import org.apache.hugegraph.util.E;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -119,6 +123,61 @@ public final class LoadProgress {
         }
         E.checkArgumentNotNull(progress, "Invalid mapping '%s'", struct);
         progress.markLoaded(readable, finish);
+    }
+
+    public LoadProgress snapshotWithAcknowledgedFiles(List<AcknowledgedFileProgress.Entry> entries) {
+        if (entries.isEmpty()) {
+            return null;
+        }
+
+        LoadProgress snapshot = new LoadProgress();
+        snapshot.vertexLoaded = this.vertexLoaded;
+        snapshot.edgeLoaded = this.edgeLoaded;
+        snapshot.inputProgress.putAll(this.inputProgress);
+        boolean changed = false;
+        for (AcknowledgedFileProgress.Entry entry : entries) {
+            String id = entry.struct().id();
+            InputProgress previous = snapshot.inputProgress.get(id);
+            if (previous != null && previous.type() != SourceType.FILE) {
+                continue;
+            }
+            FileItemProgress cursor = entry.cursor();
+            String name = cursor.name();
+            InputItemProgress loaded = previous == null ? null : previous.loadedItem(name);
+            InputItemProgress loading = previous == null ? null : previous.loadingItem(name);
+            if (cursor.equals(loaded) || (cursor.equals(loading) && loading.offset() >= cursor.offset() &&
+                                          !entry.eof())) {
+                continue;
+            }
+            if (previous == null) {
+                previous = snapshot.addStruct(entry.struct());
+            } else if (previous == this.inputProgress.get(id)) {
+                previous = new InputProgress(SourceType.FILE, new LinkedHashMap<>(previous.loadedItems()),
+                                             new LinkedHashMap<>(previous.loadingItems()));
+                snapshot.inputProgress.put(id, previous);
+            }
+            previous.loadedItems().remove(name);
+            previous.loadingItems().remove(name);
+            if (entry.eof()) {
+                previous.addLoadedItem(name, cursor);
+            } else {
+                previous.addLoadingItem(name, cursor);
+            }
+            changed = true;
+        }
+        return changed ? snapshot : null;
+    }
+
+    public void writeAtomically(LoadContext context) throws IOException {
+        Path target = Path.of(format(context.options(), context.timestamp()));
+        Files.createDirectories(target.getParent());
+        Path temp = Files.createTempFile(target.getParent(), ".load-progress-", ".tmp");
+        try {
+            Files.writeString(temp, JsonUtil.toJson(this), Constants.CHARSET);
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
     }
 
     public void write(LoadContext context) throws IOException {

@@ -31,6 +31,7 @@ import org.apache.hugegraph.loader.exception.InitException;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.mapping.InputStruct;
+import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.InputItemProgress;
 import org.apache.hugegraph.loader.reader.AbstractReader;
 import org.apache.hugegraph.loader.reader.InputReader;
@@ -128,6 +129,14 @@ public abstract class FileReader extends AbstractReader {
     public void init(LoadContext context, InputStruct struct)
             throws InitException {
         this.progress(context, struct);
+    }
+
+    public FileItemProgress snapshotCursor() {
+        if (this.readableName == null ||
+            !(this.newProgress.loadingItem(this.readableName) instanceof FileItemProgress position)) {
+            return null;
+        }
+        return position.withOffset(this.fetcher.offset());
     }
 
     @Override
@@ -245,7 +254,9 @@ public abstract class FileReader extends AbstractReader {
         InputItemProgress loading = this.oldProgress.matchLoadingItem(input);
         if (loading != null) {
             // The file has been loaded half before and it is not changed
-            this.newProgress.addLoadingItem(readable.name(), loading);
+            input.offset(loading.offset());
+            input.confirmOffset();
+            this.newProgress.addLoadingItem(readable.name(), input);
             return LoadStatus.LOADED_HALF;
         } else {
             this.newProgress.addLoadingItem(readable.name(), input);

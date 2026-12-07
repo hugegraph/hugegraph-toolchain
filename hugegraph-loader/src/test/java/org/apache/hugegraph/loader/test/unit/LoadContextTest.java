@@ -21,6 +21,7 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.StringWriter;
@@ -29,11 +30,13 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -42,6 +45,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.CRC32;
+import java.util.zip.GZIPInputStream;
 
 import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FileChecksum;
@@ -67,6 +72,7 @@ import org.apache.hugegraph.loader.failure.FailWriter;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
+import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
@@ -977,6 +983,107 @@ public class LoadContextTest {
         this.assertCheckpointWhileHdfsReadIsBlocked(false);
     }
 
+    @Test
+    public void testShutdownRetainsAcknowledgedLocalVerticesAndPreviousHdfsEdges() throws Exception {
+        this.assertMixedSourceShutdown(false);
+    }
+
+    @Test
+    public void testShutdownDoesNotSkipRejectedLocalVertexBeforeAcknowledgedVertex() throws Exception {
+        this.assertMixedSourceShutdown(true);
+    }
+
+    private void assertMixedSourceShutdown(boolean rejectEarlierVertex) throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.qualifiedHdfsDirectoryOptions(server, true);
+            options.checkVertex = true;
+            options.batchSize = 1;
+            options.retryTimes = 0;
+            Path mappingFile = Path.of(options.file);
+            Path input = mappingFile.resolveSibling("empty-hdfs");
+            Files.writeString(input.resolve("blocked.csv"), "src,dst\n");
+            Path vertices = Files.createDirectory(mappingFile.resolveSibling("local-vertices"));
+            Path first = Files.writeString(vertices.resolve("first.csv"), rejectEarlierVertex ?
+                                           "id\nv1\nv2\nv3\n" : "id\nv1\nv2\n");
+            String vertexMapping = """
+                    {"id":"local-vertices","input":{"type":"FILE","path":%s,"header":["id"]},
+                     "vertices":[{"label":"person","id":"id"}]},
+                    """.formatted(JsonUtil.toJson(vertices.toString()));
+            Files.writeString(mappingFile, Files.readString(mappingFile)
+                                                .replace("\"structs\":[", "\"structs\":[\n" + vertexMapping));
+            LoadMapping mapping = LoadMapping.of(options.file);
+            LoadProgress previous = new LoadProgress();
+            FileItemProgress edge = new FileItemProgress("previous.csv", 123L, "fixture", 2L,
+                                                        input.resolve("previous.csv").toUri().toString());
+            previous.addStruct(mapping.struct("hdfs-edges")).addLoadingItem(edge.name(), edge);
+            if (rejectEarlierVertex) {
+                CRC32 crc = new CRC32();
+                crc.update(Files.readAllBytes(first));
+                FileItemProgress vertex = new FileItemProgress("first.csv", first.toFile().lastModified(),
+                                                              String.valueOf(crc.getValue()), 1L);
+                previous.addStruct(mapping.struct("local-vertices")).addLoadingItem(vertex.name(), vertex);
+                server.rejectedVertexId = "v2";
+            }
+            Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+            String previousCheckpoint = JsonUtil.toJson(previous);
+            Files.writeString(checkpoint, previousCheckpoint);
+
+            HugeGraphLoader loader = new HugeGraphLoader(options, mapping);
+            ExecutorService loading = Executors.newSingleThreadExecutor();
+            ExecutorService shutdown = Executors.newSingleThreadExecutor();
+            HdfsTestFileSystem.readerOpened = new CountDownLatch(1);
+            HdfsTestFileSystem.releaseReader = new CountDownLatch(1);
+            try {
+                Future<Boolean> load = loading.submit(loader::load);
+                Assert.assertTrue(HdfsTestFileSystem.readerOpened.await(10, TimeUnit.SECONDS));
+                List<String> acknowledged = rejectEarlierVertex ? List.of("v1", "v3") : List.of("v1", "v2");
+                Assert.assertEquals(acknowledged, server.insertedVertexIds.stream().sorted().toList());
+                if (rejectEarlierVertex) {
+                    Assert.assertEquals(List.of("v2", "v2"), server.rejectedVertexIds);
+                }
+                shutdown.submit(loader::shutdown).get(10, TimeUnit.SECONDS);
+
+                Assert.assertTrue(loader.context().closed());
+                Assert.assertFalse(load.isDone());
+                Path replacement = Path.of(LoadProgress.format(options, loader.context().timestamp()));
+                Assert.assertTrue(Files.exists(replacement));
+                LoadProgress saved = LoadProgress.read(replacement.toFile());
+                if (rejectEarlierVertex) {
+                    Assert.assertEquals(2L, saved.get("local-vertices").loadingItem("first.csv").offset());
+                    Assert.assertNull(saved.get("local-vertices").loadedItem("first.csv"));
+                } else {
+                    Assert.assertEquals(3L, saved.get("local-vertices").loadedItem("first.csv").offset());
+                }
+                Assert.assertEquals(JsonUtil.toJson(edge),
+                                    JsonUtil.toJson(saved.get("hdfs-edges").loadingItem(edge.name())));
+                Assert.assertEquals(previousCheckpoint, Files.readString(checkpoint));
+
+                HdfsTestFileSystem.releaseReader.countDown();
+                Assert.assertEquals(!rejectEarlierVertex, load.get(10, TimeUnit.SECONDS).booleanValue());
+            } finally {
+                HdfsTestFileSystem.releaseReader.countDown();
+                shutdown.shutdownNow();
+                loading.shutdownNow();
+                loader.shutdown();
+            }
+
+            if (rejectEarlierVertex) {
+                server.rejectedVertexId = null;
+            } else {
+                Files.writeString(vertices.resolve("second.csv"), "id\nv3\n");
+            }
+            HugeGraphLoader resume = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            try {
+                Assert.assertTrue(resume.load());
+            } finally {
+                resume.shutdown();
+            }
+            List<String> expected = rejectEarlierVertex ? List.of("v1", "v2", "v3", "v3") :
+                                                          List.of("v1", "v2", "v3");
+            Assert.assertEquals(expected, server.insertedVertexIds.stream().sorted().toList());
+        }
+    }
+
     private void assertCheckpointWhileHdfsReadIsBlocked(boolean hasPreviousProgress) throws Exception {
         try (ModeServer server = new ModeServer()) {
             LoadOptions options = this.qualifiedHdfsDirectoryOptions(server, true);
@@ -1539,6 +1646,9 @@ public class LoadContextTest {
     private static class ModeServer implements AutoCloseable {
 
         private final HttpServer server;
+        private final List<String> insertedVertexIds = Collections.synchronizedList(new ArrayList<>());
+        private final List<String> rejectedVertexIds = Collections.synchronizedList(new ArrayList<>());
+        private volatile String rejectedVertexId;
         private volatile GraphMode mode = GraphMode.LOADING;
         private volatile String failure;
         private volatile String readFailure;
@@ -1629,6 +1739,27 @@ public class LoadContextTest {
                     response = "{\"name\":\"knows\",\"links\":[{\"person\":\"person\"}],\"frequency\":\"SINGLE\"}";
                 } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/vertexlabels/person")) {
                     response = "{\"name\":\"person\",\"id_strategy\":\"CUSTOMIZE_STRING\"}";
+                } else if (exchange.getRequestMethod().equals("POST") &&
+                           path.equals("/graphspaces/DEFAULT/graphs/hugegraph/graph/vertices/batch")) {
+                    InputStream request = exchange.getRequestBody();
+                    boolean gzip = "gzip".equalsIgnoreCase(exchange.getRequestHeaders().getFirst("Content-Encoding"));
+                    try (InputStream input = gzip ? new GZIPInputStream(request) : request) {
+                        String json = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+                        List<?> vertices = JsonUtil.fromJson(json, List.class);
+                        List<String> ids = vertices.stream().map(vertex -> (String) ((Map<?, ?>) vertex).get("id"))
+                                                   .toList();
+                        String rejected = this.rejectedVertexId;
+                        if (rejected != null && ids.contains(rejected)) {
+                            this.rejectedVertexIds.add(rejected);
+                            response = "{\"exception\":\"java.lang.IllegalArgumentException\"," +
+                                       "\"message\":\"fixture rejected a vertex\"}";
+                            status = 400;
+                        } else {
+                            this.insertedVertexIds.addAll(ids);
+                            response = JsonUtil.toJson(ids);
+                            status = 201;
+                        }
+                    }
                 } else {
                     status = 404;
                     response = "{}";
