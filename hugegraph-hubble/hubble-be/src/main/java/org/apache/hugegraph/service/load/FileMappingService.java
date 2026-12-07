@@ -403,6 +403,7 @@ public class FileMappingService {
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
     public void deleteOrphanedJobFiles() {
         this.cleanupMappings(this.listOrphanedJobFiles());
+        this.taskService.cleanupDetachedTaskArtifacts();
     }
 
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
@@ -429,6 +430,10 @@ public class FileMappingService {
 
     private void deletePathIfExists(File path, int mappingId) {
         File safePath = this.requirePathUnderUploadRoot(path);
+        Path uploadRoot = this.uploadRootPath();
+        if (safePath.toPath().equals(uploadRoot)) {
+            throw new InternalException("load.upload.file.path.outside-root", safePath, uploadRoot);
+        }
         if (!safePath.exists()) {
             log.info("Skip deleting path {} for mapping {} because it no " +
                      "longer exists", safePath, mappingId);
@@ -499,8 +504,7 @@ public class FileMappingService {
     }
 
     private File requirePathUnderUploadRoot(File file) {
-        Path uploadRootPath = this.normalizePath(new File(
-                this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
+        Path uploadRootPath = this.uploadRootPath();
         Path targetPath = this.normalizePath(file);
         if (!targetPath.startsWith(uploadRootPath) ||
             LoadTaskArtifacts.isReservedSource(uploadRootPath, targetPath)) {
@@ -508,6 +512,10 @@ public class FileMappingService {
                                         targetPath, uploadRootPath);
         }
         return targetPath.toFile();
+    }
+
+    private Path uploadRootPath() {
+        return this.normalizePath(new File(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
     }
 
     private Path normalizePath(File file) {

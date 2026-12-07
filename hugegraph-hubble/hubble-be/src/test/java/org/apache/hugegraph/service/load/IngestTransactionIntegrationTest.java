@@ -273,6 +273,46 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test
+    public void testGraphRemovalRetriesOwnedArtifactsAfterTaskFinishesWithoutDeletingUploadRoot()
+            throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(root.resolve("people.csv"), "name\nmarko\n");
+        Path sentinel = Files.writeString(root.resolve("keep.txt"), "unrelated");
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        LoadTask active = null;
+        LoadTask otherTask = null;
+        try {
+            active = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                      connection, this.client());
+            connection.setGraph("elsewhere");
+            JobManager other = this.job().setGraph("elsewhere");
+            FileMapping otherMapping = this.nativeMapping(source, "beta").setGraph("elsewhere");
+            otherTask = this.jobService.createIngestTask(other, otherMapping, connection, this.client());
+            Path activeMapping = Path.of(active.getOptions().file);
+            Path otherFile = Path.of(otherTask.getOptions().file);
+
+            this.jobService.removeByGraph("DEFAULT", "hugegraph");
+            this.mappingService.deleteOrphanedJobFiles();
+            Assert.assertNull(this.jobService.get(active.getJobId()));
+            Assert.assertTrue(Files.isRegularFile(activeMapping));
+            Assert.assertTrue(Files.isRegularFile(otherFile));
+
+            this.finishFixture(active, LoadStatus.SUCCEED);
+            this.mappingService.deleteOrphanedJobFiles();
+            Assert.assertFalse(Files.exists(activeMapping.getParent()));
+            Assert.assertNull(this.taskService.get(active.getId()).getOptions().file);
+            Assert.assertTrue(Files.isRegularFile(otherFile));
+            Assert.assertEquals("unrelated", Files.readString(sentinel));
+            this.finishFixture(otherTask, LoadStatus.SUCCEED);
+        } finally {
+            this.closeLoader(active);
+            this.closeLoader(otherTask);
+            server.stop(0);
+        }
+    }
+
     private HttpServer nativeIngestServer(GraphConnection connection, Path uploadRoot) throws Exception {
         Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(uploadRoot.toString());
         this.taskService.useNativeStart(true);

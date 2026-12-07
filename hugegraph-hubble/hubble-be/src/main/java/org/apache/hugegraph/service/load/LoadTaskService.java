@@ -78,6 +78,7 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -137,6 +138,11 @@ public class LoadTaskService {
 
     TaskReservation reserveJob(int id) {
         return this.reserve(Collections.singletonList(this.jobControls.get(id).writeLock()));
+    }
+
+    private TaskReservation tryReserveJobForDetachedArtifacts(int id) {
+        Lock lock = this.jobControls.get(id).writeLock();
+        return lock.tryLock() ? new TaskReservation(Collections.singletonList(lock)) : null;
     }
 
     TaskReservation reserveUpload(int id) {
@@ -397,6 +403,85 @@ public class LoadTaskService {
                 this.forgetRuntimeAfterCommit(id, retained);
                 this.deleteTaskArtifactsAfterCommit(task);
             });
+        }
+    }
+
+    void cleanupDetachedTaskArtifacts() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            return;
+        }
+        Set<LoadStatus> terminal = Set.of(LoadStatus.SUCCEED, LoadStatus.FAILED, LoadStatus.STOPPED);
+        List<LoadTask> candidates = this.mapper.selectList(Wrappers.<LoadTask>query()
+                .select("id", "job_id", "load_status")
+                .isNotNull("job_id")
+                .in("load_status", LoadStatus.SUCCEED.getValue(),
+                    LoadStatus.FAILED.getValue(), LoadStatus.STOPPED.getValue())
+                .like("options", LoadTaskArtifacts.ROOT_DIRECTORY)
+                .notExists("SELECT 1 FROM job_manager WHERE job_manager.id = load_task.job_id")
+                .orderByAsc("id"));
+        for (LoadTask candidate : candidates) {
+            try {
+                if (this.canCleanDetachedArtifacts(candidate)) {
+                    this.cleanDetachedTaskArtifacts(candidate, terminal);
+                }
+            } catch (RuntimeException failure) {
+                // A malformed options payload must not prevent cleaning later tasks.
+                log.warn("Could not sweep detached load task {} ({})",
+                         candidate.getId(), failure.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private void cleanDetachedTaskArtifacts(LoadTask candidate, Set<LoadStatus> terminal) {
+        try (TaskReservation job = this.tryReserveJobForDetachedArtifacts(candidate.getJobId())) {
+            if (job == null) {
+                return;
+            }
+            Lock task = this.taskControls.get(candidate.getId());
+            if (!task.tryLock()) {
+                return;
+            }
+            try {
+                LoadTask current = this.get(candidate.getId());
+                if (current == null || !Objects.equals(current.getJobId(), candidate.getJobId()) ||
+                    !terminal.contains(current.getStatus()) ||
+                    this.jobManagerMapper.selectById(current.getJobId()) != null ||
+                    !this.canCleanDetachedArtifacts(current)) {
+                    return;
+                }
+                Path directory = this.ownedMappingDirectory(current);
+                if (directory == null || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    return;
+                }
+                try {
+                    LoadTaskArtifacts.deletePresentDirectory(directory);
+                } catch (IOException failure) {
+                    log.warn("Could not remove detached artifacts for load task {}", current.getId(), failure);
+                    return;
+                }
+                if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    // Keep the row for job ID allocation, but stop retrying the removed path.
+                    current.getOptions().file = null;
+                    this.update(current);
+                }
+            } finally {
+                task.unlock();
+            }
+        }
+    }
+
+    private boolean canCleanDetachedArtifacts(LoadTask task) {
+        synchronized (this.admissionLock) {
+            if (this.closing || this.acceptedRuns.stream().anyMatch(run ->
+                    Objects.equals(run.task.getId(), task.getId()))) {
+                return false;
+            }
+            LoadTask retained = this.runningTaskContainer.get(task.getId());
+            if (retained != null) {
+                return retained.isFinished() && !retained.isCleanupFailed();
+            }
+            // A failed or stopped row alone does not certify native cleanup after a restart.
+            return task.getStatus() == LoadStatus.SUCCEED;
         }
     }
 
