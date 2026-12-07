@@ -477,8 +477,7 @@ public class GraphSpaceUserServiceTest {
         Mockito.when(this.auth.listSpaceMember("team"))
                .thenReturn(Collections.emptyList());
         Mockito.when(this.auth.getUser("alice")).thenReturn(user);
-        Mockito.when(this.belongService.list(
-                             this.client, "team", null, "alice"))
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
                .thenReturn(Collections.emptyList());
         Mockito.when(this.auth.listSpaceAdmin("team"))
                .thenReturn(Collections.emptyList());
@@ -561,8 +560,7 @@ public class GraphSpaceUserServiceTest {
                .thenReturn(Collections.emptyList())
                .thenReturn(Collections.singletonList("alice"));
         Mockito.when(this.auth.getUser("alice")).thenReturn(user);
-        Mockito.when(this.belongService.list(
-                             this.client, "team", null, "alice"))
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
                .thenReturn(Collections.emptyList());
         Mockito.when(this.auth.listSpaceAdmin("team"))
                .thenReturn(Collections.emptyList());
@@ -591,8 +589,7 @@ public class GraphSpaceUserServiceTest {
                .thenReturn(Collections.emptyList())
                .thenReturn(Collections.singletonList("alice"));
         Mockito.when(this.auth.getUser("alice")).thenReturn(user);
-        Mockito.when(this.belongService.list(
-                             this.client, "team", null, "alice"))
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
                .thenReturn(Collections.emptyList());
         Mockito.when(this.auth.listSpaceAdmin("team"))
                .thenReturn(Collections.emptyList())
@@ -628,10 +625,8 @@ public class GraphSpaceUserServiceTest {
         Mockito.when(this.auth.listSpaceMember("team"))
                .thenReturn(Collections.singletonList("alice"));
         Mockito.when(this.auth.getUser("alice")).thenReturn(user);
-        Mockito.when(this.belongService.list(
-                             this.client, "team", null, "alice"))
-               .thenReturn(Collections.singletonList(custom))
-               .thenReturn(Collections.emptyList());
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
+               .thenReturn(List.of(custom));
         Mockito.when(this.graphSpace.checkDefaultRole(
                              "team", "alice", "analyst"))
                .thenReturn(true, false);
@@ -653,7 +648,7 @@ public class GraphSpaceUserServiceTest {
                                     "GS_READ_WRITE"));
 
         Mockito.verify(this.belongService)
-               .add(this.client, "team", "role-1", "alice");
+               .restorePresetAssignment(this.client, "team", "alice", "role-1");
         Mockito.verify(this.graphSpace, Mockito.times(2))
                .setDefaultRole("team", "alice", "analyst");
         Mockito.verify(this.auth).addSpaceAdmin("alice", "team");
@@ -677,11 +672,8 @@ public class GraphSpaceUserServiceTest {
         Mockito.when(this.auth.listSpaceMember("team"))
                .thenReturn(Collections.singletonList("alice"));
         Mockito.when(this.auth.getUser("alice")).thenReturn(user);
-        Mockito.when(this.belongService.list(
-                             this.client, "team", null, "alice"))
-               .thenReturn(java.util.Arrays.asList(first, second))
-               .thenReturn(Collections.emptyList())
-               .thenReturn(Collections.emptyList());
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
+               .thenReturn(List.of(first, second));
         Mockito.when(this.graphSpace.checkDefaultRole(
                              "team", "alice", "analyst"))
                .thenReturn(false);
@@ -695,7 +687,7 @@ public class GraphSpaceUserServiceTest {
                .thenThrow(new RuntimeException("role failed"));
         Mockito.doThrow(new RuntimeException("first restore failed"))
                .when(this.belongService)
-               .add(this.client, "team", "role-1", "alice");
+               .restorePresetAssignment(this.client, "team", "alice", "role-1");
 
         Assert.assertThrows(RuntimeException.class,
                             () -> this.service.applySpacePreset(
@@ -704,9 +696,9 @@ public class GraphSpaceUserServiceTest {
                                     "GS_READ_ONLY"));
 
         Mockito.verify(this.belongService)
-               .add(this.client, "team", "role-1", "alice");
+               .restorePresetAssignment(this.client, "team", "alice", "role-1");
         Mockito.verify(this.belongService)
-               .add(this.client, "team", "role-2", "alice");
+               .restorePresetAssignment(this.client, "team", "alice", "role-2");
     }
 
     @Test
@@ -716,8 +708,7 @@ public class GraphSpaceUserServiceTest {
                .thenReturn(Collections.emptyList())
                .thenReturn(Collections.singletonList("alice"));
         Mockito.when(this.auth.getUser("alice")).thenReturn(user);
-        Mockito.when(this.belongService.list(
-                             this.client, "team", null, "alice"))
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
                .thenReturn(Collections.emptyList());
         Mockito.when(this.graphSpace.checkDefaultRole(
                              "team", "alice", "analyst"))
@@ -770,6 +761,76 @@ public class GraphSpaceUserServiceTest {
                .deleteDefaultRole("team", "alice", "observer");
         Mockito.verify(this.auth).delSpaceAdmin("alice", "team");
         Mockito.verify(this.auth).delSpaceMember("alice", "team");
+    }
+
+    @Test
+    public void testDirectPresetStopsBeforeWritesWhenScopedRoleDetailsAreUnavailable() throws Exception {
+        MockMvc mvc = this.roleMutationMvc();
+        AuthManager scoped = Mockito.mock(AuthManager.class);
+        Mockito.when(this.client.auth("team")).thenReturn(scoped);
+        Belong grant = assignment("local", "team", "u-1", "reader");
+        Mockito.when(scoped.listBelongsByUser("u-1", -1)).thenReturn(List.of(grant));
+        Mockito.when(scoped.getGraphSpaceGroup("reader"))
+               .thenThrow(new ExternalException(503, "Role details unavailable"));
+
+        directPreset(mvc).andExpect(status().isBadGateway());
+
+        Mockito.verify(scoped).getGraphSpaceGroup("reader");
+        Mockito.verify(scoped, Mockito.never()).deleteBelong(Mockito.any());
+        Mockito.verify(this.auth, Mockito.never()).listBelongsByUser(Mockito.any(), Mockito.anyInt());
+        Mockito.verify(this.auth, Mockito.never()).addSpaceMember(Mockito.anyString(), Mockito.anyString());
+        Mockito.verify(this.graphSpace, Mockito.never())
+               .setDefaultRole(Mockito.anyString(), Mockito.anyString(), Mockito.anyString());
+    }
+
+    @Test
+    public void testDirectPresetRollsBackNewMembershipWhenAssignmentCaptureFails() throws Exception {
+        MockMvc mvc = this.roleMutationMvc();
+        AuthManager scoped = Mockito.mock(AuthManager.class);
+        Mockito.when(this.client.auth("team")).thenReturn(scoped);
+        Mockito.when(this.auth.listSpaceMember("team")).thenReturn(List.of(), List.of("alice"));
+        Mockito.when(scoped.listBelongsByUser("u-1", -1))
+               .thenReturn(List.of(assignment("local", "team", "u-1", "reader")));
+        Mockito.when(scoped.getGraphSpaceGroup("reader"))
+               .thenThrow(new ExternalException(503, "Role details unavailable"));
+
+        directPreset(mvc).andExpect(status().isBadGateway());
+
+        InOrder order = Mockito.inOrder(this.auth, scoped);
+        order.verify(this.auth).addSpaceMember("alice", "team");
+        order.verify(scoped).getGraphSpaceGroup("reader");
+        order.verify(this.auth).delSpaceMember("alice", "team");
+        Mockito.verify(scoped, Mockito.never()).deleteBelong(Mockito.any());
+        Mockito.verify(this.graphSpace, Mockito.never())
+               .setDefaultRole(Mockito.anyString(), Mockito.anyString(), Mockito.anyString());
+    }
+
+    @Test
+    public void testDirectPresetDeletesInTheTargetSpace() throws Exception {
+        MockMvc mvc = this.roleMutationMvc();
+        AuthManager scoped = Mockito.mock(AuthManager.class);
+        Mockito.when(this.client.auth("team")).thenReturn(scoped);
+        Belong grant = assignment("local", "team", "u-1", "reader");
+        Mockito.when(scoped.listBelongsByUser("u-1", -1)).thenReturn(List.of(grant));
+        Group group = new Group();
+        group.setId("reader");
+        group.name("~hubble_role:v1:dGVhbQ:00000000000000000000000000000000");
+        Mockito.when(scoped.getGraphSpaceGroup("reader")).thenReturn(group);
+        Mockito.when(scoped.getBelong("local")).thenReturn(grant);
+
+        directPreset(mvc).andExpect(status().isOk());
+
+        InOrder order = Mockito.inOrder(scoped, this.graphSpace);
+        order.verify(scoped).deleteBelong("local");
+        order.verify(this.graphSpace).setDefaultRole("team", "alice", "observer");
+        Mockito.verify(this.auth, Mockito.never()).deleteBelong(Mockito.any());
+    }
+
+    private static ResultActions directPreset(MockMvc mvc) throws Exception {
+        String payload = JsonUtil.toJson(Map.of("permission_preset", "GS_READ_ONLY",
+                "user_id", "u-1", "username", "alice"));
+        return mvc.perform(put("/api/v1.3/graphspaces/team/auth/users/u-1/preset")
+                          .contentType(MediaType.APPLICATION_JSON).content(payload));
     }
 
     @Test

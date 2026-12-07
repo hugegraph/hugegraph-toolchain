@@ -251,7 +251,7 @@ public class GraphSpaceUserService extends AuthService {
             boolean member = client.auth().listSpaceMember(graphSpace)
                                    .contains(accountName);
             List<BelongEntity> assignments = this.belongService.capturePresetAssignments(client, graphSpace, userId);
-            SpacePresetState snapshot = this.capturePresetState(client, graphSpace, userId, accountName, member,
+            SpacePresetState snapshot = this.capturePresetState(client, graphSpace, accountName, member,
                                                                assignments);
             previous.put(graphSpace, snapshot);
         }
@@ -271,8 +271,7 @@ public class GraphSpaceUserService extends AuthService {
         } catch (RuntimeException error) {
             for (int i = started.size() - 1; i >= 0; i--) {
                 String graphSpace = started.get(i);
-                this.restorePresetState(client, graphSpace, userId, accountName, previous.get(graphSpace), error,
-                                        true);
+                this.restorePresetState(client, graphSpace, userId, accountName, previous.get(graphSpace), error);
             }
             throw error;
         }
@@ -353,14 +352,16 @@ public class GraphSpaceUserService extends AuthService {
                             "Account id '%s' belongs to '%s', not '%s'",
                             userId, account.name(), username);
             resolvedUserId = account.id().toString();
-            previous = this.capturePresetState(client, graphSpace, resolvedUserId, username, wasMember,
-                                               checkedAssignments);
-            if (checkedAssignments != null) {
-                this.belongService.deletePresetAssignments(client, graphSpace, checkedAssignments);
-            } else {
-                previous.customRoles.forEach(belong ->
-                        this.belongService.deleteById(client, graphSpace, belong.getId()));
+            List<BelongEntity> assignments = checkedAssignments;
+            if (assignments == null) {
+                assignments = this.belongService.capturePresetAssignments(client, graphSpace, resolvedUserId);
             }
+            SpacePresetState snapshot = this.capturePresetState(client, graphSpace, username, wasMember, assignments);
+            if (checkedAssignments == null) {
+                this.belongService.requireUnchangedPresetAssignments(client, graphSpace, resolvedUserId, assignments);
+            }
+            previous = snapshot;
+            this.belongService.deletePresetAssignments(client, graphSpace, assignments);
             if (previous.analyst) {
                 client.graphSpace().deleteDefaultRole(
                         graphSpace, username, "analyst");
@@ -387,8 +388,7 @@ public class GraphSpaceUserService extends AuthService {
                 this.rollbackNewMember(client, graphSpace, username,
                                        wasMember, e);
             } else {
-                this.restorePresetState(client, graphSpace, resolvedUserId, username, previous, e,
-                                        checkedAssignments != null);
+                this.restorePresetState(client, graphSpace, resolvedUserId, username, previous, e);
             }
             throw e;
         }
@@ -406,45 +406,28 @@ public class GraphSpaceUserService extends AuthService {
         }
     }
 
-    private SpacePresetState capturePresetState(HugeClient client, String graphSpace, String userId,
-                                                String username, boolean member,
-                                                List<BelongEntity> checkedAssignments) {
-        List<BelongEntity> customRoles = checkedAssignments != null ? checkedAssignments :
-                                        this.belongService.list(client, graphSpace, null, userId);
+    private SpacePresetState capturePresetState(HugeClient client, String graphSpace, String username,
+                                                boolean member, List<BelongEntity> assignments) {
         boolean analyst = client.graphSpace().checkDefaultRole(
                 graphSpace, username, "analyst");
         boolean observer = client.graphSpace().checkDefaultRole(
                 graphSpace, username, "observer");
         boolean admin = client.auth().listSpaceAdmin(graphSpace)
                               .contains(username);
-        return new SpacePresetState(customRoles, member, admin,
+        return new SpacePresetState(assignments, member, admin,
                                     analyst, observer);
     }
 
     private void restorePresetState(HugeClient client, String graphSpace,
                                     String userId, String username,
                                     SpacePresetState previous,
-                                    RuntimeException failure, boolean scoped) {
+                                    RuntimeException failure) {
         if (previous.member) {
             this.rollbackNewMember(client, graphSpace, username, true, failure);
         }
-        previous.customRoles.forEach(belong -> {
-            this.tryRestore(() -> {
-                if (scoped) {
-                    this.belongService.restorePresetAssignment(client, graphSpace, userId, belong.getRoleId());
-                    return;
-                }
-                Set<String> currentRoles = this.belongService.list(
-                        client, graphSpace, null, userId).stream()
-                        .map(BelongEntity::getRoleId)
-                        .collect(Collectors.toSet());
-                if (!currentRoles.contains(belong.getRoleId())) {
-                    this.belongService.add(client, graphSpace,
-                                           belong.getRoleId(), userId);
-                }
-            }, graphSpace, userId,
-                            "custom role " + belong.getRoleId(), failure);
-        });
+        previous.customRoles.forEach(belong -> this.tryRestore(() ->
+                this.belongService.restorePresetAssignment(client, graphSpace, userId, belong.getRoleId()),
+                graphSpace, userId, "custom role " + belong.getRoleId(), failure));
         this.tryRestore(() -> this.restoreDefaultRole(
                 client, graphSpace, username, "analyst", previous.analyst),
                         graphSpace, userId, "analyst role", failure);
