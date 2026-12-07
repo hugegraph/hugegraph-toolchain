@@ -238,9 +238,7 @@ public class LoadTaskController extends BaseController {
                 }
                 if (failedBatch == FailedBatchAction.RETRY && Boolean.TRUE.equals(task.getDispatchRetryable()) &&
                     task.getStatus() == LoadStatus.FAILED) {
-                    LoadTask retried = action.get();
-                    this.jobService.transitionStatus(job, JobStatus.LOADING);
-                    return retried;
+                    return this.service.retryFailedBatch(taskId, this.getToken());
                 }
             }
             Ex.check(job.getJobStatus() == JobStatus.LOADING, denied);

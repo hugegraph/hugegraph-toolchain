@@ -427,6 +427,99 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test
+    public void testFailedBatchRetryCommitsParentAndChildBeforeDispatch() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping mapping = this.persistedNativeMapping(job.getId(), "retry.csv",
+                writeOrphanCleanupSource(uploadRoot, "retry"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
+               .andExpect(status().isOk());
+            LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
+            Assert.assertEquals(Boolean.TRUE, child.getDispatchRetryable());
+
+            this.jdbc.execute("ALTER TABLE job_manager ADD CONSTRAINT reject_parent_loading CHECK (id <> " +
+                              job.getId() + " OR job_status <> " + JobStatus.LOADING.getValue() + ")");
+            try {
+                Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                        .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                        .param("task_id", child.getId().toString())));
+                Assert.assertEquals(1, this.executor.executions());
+                Mockito.verify(loaders.constructed().get(1)).shutdown();
+                Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(child.getId()).getStatus());
+                Assert.assertEquals(Boolean.TRUE, this.taskService.get(child.getId()).getDispatchRetryable());
+                Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
+            } finally {
+                this.jdbc.execute("ALTER TABLE job_manager DROP CONSTRAINT reject_parent_loading");
+            }
+
+            this.executor.onDispatch(task -> {
+                Assert.assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                TransactionTemplate observer = new TransactionTemplate(this.transactionManager);
+                observer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                observer.executeWithoutResult(status -> {
+                    Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+                    Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(task.getId()).getStatus());
+                });
+            });
+            mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                       .param("task_id", child.getId().toString())).andExpect(status().isOk());
+            Assert.assertEquals(2, this.executor.executions());
+        }
+    }
+
+    @Test
+    public void testRejectedFailedBatchRetryRepairsFailureMarkerAfterDatabaseRecovers() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping mapping = this.persistedNativeMapping(job.getId(), "retry.csv",
+                writeOrphanCleanupSource(uploadRoot, "retry"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
+               .andExpect(status().isOk());
+            LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
+            Assert.assertEquals(Boolean.TRUE, child.getDispatchRetryable());
+
+            this.executor.rejectAt(2);
+            try {
+                // Reject publishing FAILED only after the retry reaches the executor.
+                this.executor.onDispatch(task -> this.jdbc.execute("ALTER TABLE load_task " +
+                        "ADD CONSTRAINT reject_retry_failure_write CHECK (load_status <> " +
+                        LoadStatus.FAILED.getValue() + ") NOCHECK"));
+                Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                        .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                        .param("task_id", child.getId().toString())));
+                Assert.assertEquals(2, this.executor.executions());
+                Mockito.verify(loaders.constructed().get(1)).shutdown();
+                Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(child.getId()).getStatus());
+                mvc.perform(get(endpoint + "/" + child.getId())).andExpect(status().isOk())
+                   .andExpect(jsonPath("$.status").value("FAILED"));
+            } finally {
+                this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT IF EXISTS reject_retry_failure_write");
+                this.executor.onDispatch(task -> {});
+            }
+
+            this.taskService.retryDispatchFailure();
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(child.getId()).getStatus());
+            Assert.assertEquals(Boolean.TRUE, this.taskService.get(child.getId()).getDispatchRetryable());
+            Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
+            mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                       .param("task_id", child.getId().toString())).andExpect(status().isOk());
+            Assert.assertEquals(3, this.executor.executions());
+        }
+    }
+
     private void assertLegacyRetryAfterAllDispatchesRejected(boolean disable) throws Exception {
         JobManager job = this.saveLegacyJob();
         Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
