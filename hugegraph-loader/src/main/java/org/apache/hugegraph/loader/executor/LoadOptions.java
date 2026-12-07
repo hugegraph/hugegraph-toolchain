@@ -231,14 +231,12 @@ public final class LoadOptions implements Cloneable {
 
     @Parameter(names = {"--max-parse-errors"}, arity = 1,
                validateWith = {PositiveValidator.class},
-               description = "The maximum number of lines that parse error " +
-                             "before exiting")
+               description = "Maximum parse errors before exiting. Kafka stops at the first rejected record.")
     public int maxParseErrors = 1;
 
     @Parameter(names = {"--max-insert-errors"}, arity = 1,
                validateWith = {PositiveValidator.class},
-               description = "The maximum number of lines that insert error " +
-                             "before exiting")
+               description = "Maximum insert errors before exiting. Kafka stops if a write remains failed.")
     public int maxInsertErrors = 500;
 
     @Parameter(names = {"--timeout"}, arity = 1,

@@ -124,6 +124,10 @@ window uncommitted. Error limits such as `--max-parse-errors` and `--max-insert-
 skip rejected Kafka records. Fix the record or mapping before restarting. If you choose to skip
 data, verify the impact before changing the consumer group's offsets.
 
+A Kafka tombstone has a null value. Loader does not translate tombstones into graph deletions.
+It reports the topic, partition and offset and leaves the window uncommitted. Use an input
+stream without tombstones if you need to import subsequent records.
+
 For a partition with no committed offset, Loader saves its first position before reading. The
 `from_beginning` setting selects the earliest retained record or the end of the partition. If
 Kafka retention removes an existing committed position, Loader stops and reports the failed read.

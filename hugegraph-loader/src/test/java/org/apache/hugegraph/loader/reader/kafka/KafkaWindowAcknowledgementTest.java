@@ -122,6 +122,22 @@ public class KafkaWindowAcknowledgementTest {
     }
 
     @Test
+    public void testReportsTombstonePositionWithoutCommittingWindow() {
+        AssignmentConsumer consumer = new AssignmentConsumer();
+        try (KafkaReader reader = new KafkaReader(source(), consumer)) {
+            consumer.assignAndNotify(Set.of(FIRST));
+            addRecord(consumer, FIRST, 7L);
+            consumer.addRecord(new ConsumerRecord<>(FIRST.topic(), FIRST.partition(), 8L, "record-key", null));
+
+            Throwable failure = Assert.assertThrows(LoadException.class, () -> reader.readWindow(2));
+
+            Assert.assertTrue(failure.getMessage().contains("topic 'input', partition 0, offset 8"));
+            Assert.assertFalse(failure.getMessage().contains("record-key"));
+            Assert.assertEquals(7L, consumer.committed(Set.of(FIRST)).get(FIRST).offset());
+        }
+    }
+
+    @Test
     public void testCommitsOnlyRecordsDeliveredWithinReadLimit() {
         AssignmentConsumer consumer = new AssignmentConsumer();
         try (KafkaReader reader = new KafkaReader(source(), consumer)) {

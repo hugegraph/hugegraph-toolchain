@@ -136,7 +136,9 @@ public class KafkaReader extends AbstractReader {
                 break;
             }
             if (record.value() == null) {
-                throw new LoadException("Kafka tombstones cannot be confirmed by Loader");
+                throw new LoadException("Unsupported Kafka tombstone at topic '%s', partition %s, offset %s. " +
+                                        "This window was not committed",
+                                        record.topic(), record.partition(), record.offset());
             }
             Line line = this.parser.parse(this.source.header(), record.value());
             if (line == null) {
