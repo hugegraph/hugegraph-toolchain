@@ -737,6 +737,50 @@ public class IngestTransactionIntegrationTest {
     }
 
     @Test
+    public void testPausedLegacyChildCanResumeAfterExecutorRejection() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping mapping = this.persistedNativeMapping(job.getId(), "resume.csv",
+                writeOrphanCleanupSource(uploadRoot, "resume"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
+               .andExpect(status().isOk());
+            LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
+            String taskId = child.getId().toString();
+            this.stopOnNativeSignal(this.taskService.retainedTask(child.getId()));
+            mvc.perform(post(endpoint + "/pause").param("task_id", taskId)).andExpect(status().isOk());
+            Assert.assertEquals(LoadStatus.PAUSED, this.taskService.get(child.getId()).getStatus());
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+            this.executor.rejectAt(2);
+            Assert.assertThrows(ServletException.class,
+                    () -> mvc.perform(post(endpoint + "/resume").param("task_id", taskId)
+                                     .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")),
+                    failure -> Assert.assertTrue(failure.getCause() instanceof
+                                                 org.springframework.core.task.TaskRejectedException));
+            Assert.assertEquals(2, this.executor.executions());
+            Mockito.verify(loaders.constructed().get(1)).shutdown();
+            Assert.assertNull(this.taskService.retainedTask(child.getId()));
+            LoadTask paused = this.taskService.get(child.getId());
+            Assert.assertEquals(LoadStatus.PAUSED, paused.getStatus());
+            Assert.assertEquals(Boolean.FALSE, paused.getDispatchRetryable());
+            Assert.assertEquals(Boolean.FALSE, paused.getDispatchCleanupUnconfirmed());
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+            mvc.perform(post(endpoint + "/resume").param("task_id", taskId)
+                       .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token"))
+               .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(child.getId()));
+            Assert.assertEquals(3, this.executor.executions());
+            Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(child.getId()).getStatus());
+            this.stopOnNativeSignal(this.taskService.retainedTask(child.getId()));
+            mvc.perform(post(endpoint + "/stop").param("task_id", taskId)).andExpect(status().isOk());
+        }
+    }
+
+    @Test
     public void testStoppedLegacyChildCanRetryAfterExecutorRejection() throws Exception {
         this.assertStoppedLegacyChildRetryAfterRejection(false);
     }
