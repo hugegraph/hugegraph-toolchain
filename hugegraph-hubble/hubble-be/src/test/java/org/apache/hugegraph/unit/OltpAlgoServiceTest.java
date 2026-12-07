@@ -235,8 +235,12 @@ public class OltpAlgoServiceTest {
         Assert.assertEquals(1, graphView.getEdges().size());
         Assert.assertTrue(graphView.getEdges().contains(knows));
         Mockito.verify(gremlin).gremlin("g.V('marko','vadas').limit(1000)");
-        Mockito.verify(gremlin).gremlin(
-                "g.V('marko','vadas').bothE().local(limit(1000)).dedup()");
+        Mockito.verify(gremlin).execute(Mockito.argThat(request ->
+                request.gremlin.equals("g.V('marko','vadas').bothE()" +
+                                       ".where(outV().hasId(P.within(oltp_vertex_ids)))" +
+                                       ".where(inV().hasId(P.within(oltp_vertex_ids)))" +
+                                       ".range(0,1000)") &&
+                List.of("marko", "vadas").equals(request.bindings.get("oltp_vertex_ids"))));
     }
 
     @Test
@@ -336,7 +340,7 @@ public class OltpAlgoServiceTest {
         Edge bc = edge("bc", b, c);
         Edge cd = edge("cd", c, d);
         HugeClient client = this.clientWithResults(this.resultSet(ab),
-                                                   this.resultSet(ab, bc, cd),
+                                                   this.resultSet(ab, bc),
                                                    this.resultSet(cd));
 
         Map<String, Edge> edges = this.supplementalEdges(service, client, a, b, c, d);
@@ -366,6 +370,34 @@ public class OltpAlgoServiceTest {
 
         Assert.assertEquals(Set.of("ab", "ac", "cd", "de", "ff"), edges.keySet());
         Mockito.verify(client.gremlin(), Mockito.times(2)).execute(Mockito.any());
+    }
+
+    @Test
+    public void testSupplementalEdgesReadLaterPagesAfterRejectedEdges() throws Exception {
+        OltpAlgoService service = this.serviceWithConfig(6, 3, 1);
+        Vertex a = vertex("a");
+        Vertex b = vertex("b");
+        Vertex c = vertex("c");
+        Vertex d = vertex("d");
+        Vertex e = vertex("e");
+        Vertex f = vertex("f");
+        Edge ab = edge("ab", a, b);
+        Edge cd = edge("cd", c, d);
+        HugeClient client = this.clientWithGremlin();
+        GremlinManager gremlin = client.gremlin();
+        Mockito.when(gremlin.execute(Mockito.any())).thenAnswer(invocation -> {
+            GremlinRequest request = invocation.getArgument(0);
+            if (request.gremlin.endsWith(".range(3,6)")) {
+                return this.resultSet(edge("ae", a, e), edge("bf", b, f), edge("ef", e, f));
+            }
+            return this.resultSet(ab, cd, ab);
+        });
+
+        Map<String, Edge> edges = this.supplementalEdges(service, client, a, b, c, d, e, f);
+
+        Assert.assertEquals(Set.of("ab", "cd", "ef"), edges.keySet());
+        Mockito.verify(gremlin).gremlin(Mockito.endsWith(".range(0,3)"));
+        Mockito.verify(gremlin).gremlin(Mockito.endsWith(".range(3,6)"));
     }
 
     @Test
@@ -424,6 +456,40 @@ public class OltpAlgoServiceTest {
         Assert.assertEquals(4, graph.getVertices().size());
         Assert.assertEquals(List.of(cd), List.copyOf(graph.getEdges()));
         Mockito.verify(client.gremlin(), Mockito.never()).gremlin(Mockito.contains("bothE"));
+    }
+
+    @Test
+    public void testPathListInfersEdgesOnlyBetweenVerticesInIdPaths() throws Exception {
+        OltpAlgoService service = this.serviceWithConfig(10, 5, 5);
+        Vertex a = vertex("a");
+        Vertex b = vertex("b");
+        Vertex c = vertex("c");
+        Vertex d = vertex("d");
+        Edge ab = edge("ab", a, b);
+        Edge cd = edge("cd", c, d);
+        HugeClient client = this.clientWithGremlin();
+        GremlinManager gremlin = client.gremlin();
+        Mockito.when(gremlin.execute(Mockito.any())).thenAnswer(invocation -> {
+            GremlinRequest request = invocation.getArgument(0);
+            if (!request.gremlin.contains("bothE")) {
+                return this.resultSet(b);
+            }
+            if (request.gremlin.startsWith("g.V('a','b')") &&
+                List.of("a", "b").equals(request.bindings.get("oltp_vertex_ids"))) {
+                return this.resultSet(ab);
+            }
+            return this.resultSet(ab, edge("bc", b, c));
+        });
+        List<Path> paths = List.of(new Path(List.of(a, c, cd, d)), new Path(List.of("a", "b")));
+        Method method = OltpAlgoService.class.getDeclaredMethod("buildPathGraphView",
+                                                               HugeClient.class, List.class);
+        method.setAccessible(true);
+
+        GraphView graph = (GraphView) method.invoke(service, client, paths);
+
+        Assert.assertEquals(4, graph.getVertices().size());
+        Assert.assertEquals(Set.of(ab, cd), Set.copyOf(graph.getEdges()));
+        Mockito.verify(gremlin).gremlin("g.V('b').limit(1000)");
     }
 
     @SuppressWarnings("unchecked")
