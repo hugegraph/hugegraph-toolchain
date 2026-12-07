@@ -33,6 +33,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -107,7 +108,7 @@ public class FileUploadController extends BaseController {
                         // Aliases for one physical file share its existing native lock.
                         ReadWriteLock lock = this.uploadingTokenLocks().entrySet().stream()
                                 .filter(entry -> this.service.matchesFileToken(jobId, fileName, entry.getKey()))
-                                .map(Map.Entry::getValue).findFirst().orElseGet(ReentrantReadWriteLock::new);
+                                .map(Map.Entry::getValue).findFirst().orElseGet(UploadLock::new);
                         ReadWriteLock previous = this.uploadingTokenLocks().putIfAbsent(token, lock);
                         Ex.check(previous == null, "load.upload.file.token.existed");
                         reservations.put(token, lock);
@@ -160,9 +161,14 @@ public class FileUploadController extends BaseController {
                     return this.deletedUploadResult(file);
                 }
                 // Do not recreate directories for a revoked token waiting on its lock.
-                String legacyPath = this.generateFilePath(graphSpace, graph, jobId, fileName);
                 UploadReservation reserved;
                 synchronized (this.service) {
+                    FileUploadResult recovered = this.recoverUpload(graphSpace, graph, jobId, fileName,
+                                                                    file.getSize(), token, lock);
+                    if (recovered != null) {
+                        return recovered;
+                    }
+                    String legacyPath = this.generateFilePath(graphSpace, graph, jobId, fileName);
                     reserved = this.reserveUploadQuota(graphSpace, graph, jobId,
                                                        fileName, legacyPath, fileSize,
                                                        total, index, file.getSize());
@@ -184,11 +190,9 @@ public class FileUploadController extends BaseController {
                     }
                     Ex.check(mapping != null, "load.file-mapping.not-exist.name",
                              fileName);
-                    if (mapping.getFileStatus() == FileMappingStatus.COMPLETED) {
-                        result.setId(mapping.getId());
-                        this.service.removeUploadingTokens(jobId, fileName);
-                        return result;
-                    }
+                    Ex.check(Objects.equals(mapping.getId(), reserved.mapping().getId()) &&
+                             mapping.getFileStatus() == FileMappingStatus.UPLOADING,
+                             "load.upload.file.existed", fileName);
                     mapping.setUpdateTime(HubbleUtil.nowDate());
                     int mappingId = mapping.getId();
                     MergedUpload merged = this.service.tryMergePartFiles(filePath, fileName, total, size -> {
@@ -201,7 +205,7 @@ public class FileUploadController extends BaseController {
                         this.service.update(mapping);
                         return result;
                     }
-                    this.finalizeUpload(mapping, merged);
+                    this.finalizeUpload(mapping, merged, token, lock);
                     result.setId(mapping.getId());
                     // Remove uploading file token
                     this.service.removeUploadingTokens(jobId, fileName);
@@ -222,7 +226,7 @@ public class FileUploadController extends BaseController {
         return result;
     }
 
-    private void finalizeUpload(FileMapping mapping, MergedUpload merged) {
+    private void finalizeUpload(FileMapping mapping, MergedUpload merged, String token, ReadWriteLock lock) {
         try {
             mapping.setPath(merged.path().toString());
             this.service.extractColumns(mapping);
@@ -237,18 +241,76 @@ public class FileUploadController extends BaseController {
         try {
             this.jobService.completeUpload(mapping);
         } catch (RuntimeException failure) {
+            PendingCompletion pending = new PendingCompletion(token, mapping.getId(), merged);
+            FileMapping persisted = null;
             try {
-                // An unconfirmed commit must keep both the upload and its source parts.
-                FileMapping persisted = this.service.get(mapping.getId());
-                if (persisted != null && persisted.getFileStatus() == FileMappingStatus.UPLOADING) {
-                    this.service.finishMergedUpload(merged, false);
-                }
+                persisted = this.service.get(mapping.getGraphSpace(), mapping.getGraph(),
+                                             mapping.getJobId(), pending.mappingId());
             } catch (RuntimeException readFailure) {
-                failure.addSuppressed(readFailure);
+                if (readFailure != failure) {
+                    failure.addSuppressed(readFailure);
+                }
+            }
+            if (pending.committed(persisted)) {
+                this.service.finishMergedUpload(merged, true);
+                return;
+            }
+            if (pending.uploading(persisted)) {
+                this.service.finishMergedUpload(merged, false);
+                throw failure;
+            }
+            // Both the output and its source parts belong to this unresolved attempt.
+            if (lock instanceof UploadLock uploadLock) {
+                uploadLock.pending = pending;
             }
             throw failure;
         }
         this.service.finishMergedUpload(merged, true);
+    }
+
+    private FileUploadResult recoverUpload(String graphSpace, String graph, int jobId,
+                                           String fileName, long partSize, String token, ReadWriteLock lock) {
+        if (!(lock instanceof UploadLock uploadLock) || uploadLock.pending == null) {
+            return null;
+        }
+        // Several tokens can share the native lock. Only the original token can recover this attempt.
+        PendingCompletion pending = uploadLock.pending;
+        Ex.check(token.equals(pending.token()), "load.upload.file.existed", fileName);
+        FileMapping persisted = this.service.get(graphSpace, graph, jobId, pending.mappingId());
+        if (pending.committed(persisted)) {
+            this.service.finishMergedUpload(pending.merged(), true);
+            this.service.removeUploadingTokens(jobId, fileName);
+            return FileUploadResult.builder().id(pending.mappingId()).name(fileName).size(partSize)
+                                   .status(FileUploadResult.Status.SUCCESS).build();
+        }
+        Ex.check(pending.uploading(persisted), "load.upload.merge-file.failed");
+        this.service.finishMergedUpload(pending.merged(), false);
+        uploadLock.pending = null;
+        return null;
+    }
+
+    private static class UploadLock extends ReentrantReadWriteLock {
+
+        private PendingCompletion pending;
+    }
+
+    private record PendingCompletion(String token, Integer mappingId, MergedUpload merged) {
+
+        boolean committed(FileMapping persisted) {
+            return this.hasStatus(persisted, FileMappingStatus.COMPLETED) &&
+                   this.merged.path().toString().equals(persisted.getPath()) &&
+                   this.merged.size() == persisted.getTotalSize();
+        }
+
+        boolean uploading(FileMapping persisted) {
+            return this.hasStatus(persisted, FileMappingStatus.UPLOADING) &&
+                   this.merged.path().getParent().toString().equals(persisted.getPath());
+        }
+
+        private boolean hasStatus(FileMapping persisted, FileMappingStatus status) {
+            return persisted != null && Objects.equals(this.mappingId, persisted.getId()) &&
+                   persisted.getFileStatus() == status;
+        }
     }
 
     @DeleteMapping

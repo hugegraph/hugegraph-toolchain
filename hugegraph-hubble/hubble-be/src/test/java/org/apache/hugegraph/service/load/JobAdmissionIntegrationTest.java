@@ -1047,6 +1047,139 @@ public class JobAdmissionIntegrationTest {
     }
 
     @Test
+    public void testCommitAcknowledgementLossReturnsConfirmedUpload() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "commit-ack.csv";
+        String token = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        AtomicInteger commits = this.loseCommitAcknowledgement(controller);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        ResultActions response = this.multipartUpload(mvc, job, this.file(name), token, 1, 0);
+        FileMapping mapping = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        response.andExpect(jsonPath("$.status").value("SUCCESS"))
+                .andExpect(jsonPath("$.id").value(mapping.getId().intValue()));
+
+        this.assertCommittedUpload(job, mapping, token, commits);
+    }
+
+    @Test
+    public void testOnlyOriginalTokenRecoversUploadAfterCommitCannotBeRead() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "commit-retry.csv";
+        String token = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        String alias = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        AtomicInteger commits = this.loseCommitAcknowledgement(controller);
+        this.loseFirstCommitConfirmation(controller, job);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        Throwable first = Assert.assertThrows(ServletException.class, () ->
+                this.multipartUpload(mvc, job, this.file(name), token, 1, 0));
+        Assert.assertTrue(first.getCause().getMessage().contains("Commit acknowledgement lost"));
+        Assert.assertEquals(1, first.getCause().getSuppressed().length);
+        FileMapping mapping = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(FileMappingStatus.COMPLETED, mapping.getFileStatus());
+        Assert.assertTrue(Files.isRegularFile(Path.of(mapping.getPath()).resolveSibling(name + "-0")));
+        Assert.assertThrows(ServletException.class,
+                            () -> this.multipartUpload(mvc, job, this.file(name), alias, 1, 0));
+
+        var retry = new MockMultipartFile("file", name, "text/csv", "never written".getBytes()) {
+            @Override
+            public void transferTo(File destination) {
+                throw new AssertionError("Recovering the upload must not write the request again");
+            }
+        };
+        this.multipartUpload(mvc, job, retry, token, 1, 0)
+            .andExpect(jsonPath("$.status").value("SUCCESS"))
+            .andExpect(jsonPath("$.id").value(mapping.getId().intValue()));
+        this.assertCommittedUpload(job, mapping, token, commits);
+        Assert.assertFalse(this.mappings.getUploadingTokenLocks().containsKey(alias));
+    }
+
+    @Test
+    public void testOriginalTokenRetriesSameMappingWhenCommitRolledBack() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "commit-rollback.csv";
+        String token = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+
+        JobManagerService completing = Mockito.mock(JobManagerService.class,
+                org.mockito.AdditionalAnswers.delegatesTo(this.jobs));
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicInteger commits = new AtomicInteger();
+        Mockito.doAnswer(call -> {
+            FileMapping mapping = call.getArgument(0);
+            if (attempts.getAndIncrement() == 0) {
+                new TransactionTemplate(this.transactionManager).executeWithoutResult(status -> {
+                    this.jobs.completeUpload(mapping);
+                    status.setRollbackOnly();
+                });
+                throw new IllegalStateException("Upload transaction rolled back");
+            }
+            this.jobs.completeUpload(mapping);
+            commits.incrementAndGet();
+            return null;
+        }).when(completing).completeUpload(Mockito.any(FileMapping.class));
+        ReflectionTestUtils.setField(controller, "jobService", completing);
+        this.loseFirstCommitConfirmation(controller, job);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        Assert.assertThrows(ServletException.class,
+                            () -> this.multipartUpload(mvc, job, this.file(name), token, 1, 0));
+        FileMapping uploading = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(FileMappingStatus.UPLOADING, uploading.getFileStatus());
+        Assert.assertEquals(0L, this.jobs.get(job.getId()).getJobSize());
+        Path directory = Path.of(uploading.getPath());
+        Assert.assertTrue(Files.isRegularFile(directory.resolve(name + "-0")));
+        Assert.assertTrue(Files.isRegularFile(directory.resolve(name)));
+
+        this.multipartUpload(mvc, job, this.file(name), token, 1, 0)
+            .andExpect(jsonPath("$.status").value("SUCCESS"))
+            .andExpect(jsonPath("$.id").value(uploading.getId().intValue()));
+        this.assertCommittedUpload(job, this.mappings.get(uploading.getId()), token, commits);
+    }
+
+    private void loseFirstCommitConfirmation(FileUploadController controller, JobManager job) {
+        FileMappingService reads = Mockito.mock(FileMappingService.class,
+                org.mockito.AdditionalAnswers.delegatesTo(this.mappings));
+        AtomicInteger lookup = new AtomicInteger();
+        Mockito.doAnswer(call -> {
+            if (lookup.getAndIncrement() == 0) {
+                throw new IllegalStateException("Commit confirmation temporarily unavailable");
+            }
+            return this.mappings.get("DEFAULT", "hugegraph", job.getId(), call.<Integer>getArgument(3));
+        }).when(reads).get(Mockito.eq("DEFAULT"), Mockito.eq("hugegraph"), Mockito.eq(job.getId()), Mockito.anyInt());
+        ReflectionTestUtils.setField(controller, "service", reads);
+    }
+
+    private AtomicInteger loseCommitAcknowledgement(FileUploadController controller) {
+        JobManagerService completing = Mockito.mock(JobManagerService.class,
+                org.mockito.AdditionalAnswers.delegatesTo(this.jobs));
+        AtomicInteger commits = new AtomicInteger();
+        Mockito.doAnswer(call -> {
+            this.jobs.completeUpload(call.getArgument(0));
+            commits.incrementAndGet();
+            throw new IllegalStateException("Commit acknowledgement lost");
+        }).when(completing).completeUpload(Mockito.any(FileMapping.class));
+        ReflectionTestUtils.setField(controller, "jobService", completing);
+        return commits;
+    }
+
+    private void assertCommittedUpload(JobManager job, FileMapping mapping, String token,
+                                       AtomicInteger commits) throws IOException {
+        Assert.assertEquals(FileMappingStatus.COMPLETED, mapping.getFileStatus());
+        Path output = Path.of(mapping.getPath());
+        Assert.assertEquals("name\nperson\n", Files.readString(output));
+        Assert.assertEquals(Files.size(output), this.jobs.get(job.getId()).getJobSize());
+        Assert.assertEquals(1, commits.get());
+        Assert.assertEquals(1, this.mappings.listByJob(job.getId()).size());
+        Assert.assertFalse(Files.exists(output.resolveSibling(mapping.getName() + "-0")));
+        Assert.assertFalse(Files.exists(output.resolveSibling("..upload-parts")));
+        Assert.assertFalse(this.mappings.getUploadingTokenLocks().containsKey(token));
+    }
+
+    @Test
     public void testTokenDeleteRollbackKeepsPartialUploadAndItsToken() {
         JobManager job = this.seedJob();
         FileUploadController controller = this.uploadController();
