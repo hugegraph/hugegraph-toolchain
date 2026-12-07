@@ -377,7 +377,7 @@ public class OltpAlgoServiceTest {
 
     @Test
     public void testSupplementalEdgesReadLaterPagesAfterRejectedEdges() throws Exception {
-        OltpAlgoService service = this.serviceWithConfig(6, 3, 1);
+        OltpAlgoService service = this.serviceWithConfig(6, 3, 2);
         Vertex a = vertex("a");
         Vertex b = vertex("b");
         Vertex c = vertex("c");
@@ -391,7 +391,7 @@ public class OltpAlgoServiceTest {
         Mockito.when(gremlin.execute(Mockito.any())).thenAnswer(invocation -> {
             GremlinRequest request = invocation.getArgument(0);
             if (request.gremlin.endsWith(".range(3,6)")) {
-                return this.resultSet(edge("ae", a, e), edge("bf", b, f), edge("ef", e, f));
+                return this.resultSet(ab, cd, edge("ef", e, f));
             }
             return this.resultSet(ab, cd, ab);
         });
@@ -419,6 +419,37 @@ public class OltpAlgoServiceTest {
 
         Assert.assertEquals(Set.of("ac", "bd"), edges.keySet());
         Mockito.verify(client.gremlin()).execute(Mockito.any());
+    }
+
+    @Test
+    public void testSupplementalEdgesRestartWithOnlyUnsaturatedVertices() throws Exception {
+        OltpAlgoService service = this.serviceWithConfig(3, 3, 1);
+        Vertex a = vertex("a");
+        Vertex b = vertex("b");
+        Vertex c = vertex("c");
+        Edge first = edge("ab-1", a, b);
+        HugeClient client = this.clientWithGremlin();
+        GremlinManager gremlin = client.gremlin();
+        Mockito.when(gremlin.execute(Mockito.any())).thenAnswer(invocation -> {
+            GremlinRequest request = invocation.getArgument(0);
+            if (request.gremlin.startsWith("g.V('a','b','c')") &&
+                request.gremlin.endsWith(".range(0,3)")) {
+                return this.resultSet(first, edge("ab-2", a, b), edge("ab-3", a, b));
+            }
+            if (request.gremlin.endsWith(".range(3,6)")) {
+                return this.resultSet(edge("ab-4", a, b), edge("ab-5", a, b), edge("ab-6", a, b));
+            }
+            return this.resultSet();
+        });
+
+        Map<String, Edge> edges = this.supplementalEdges(service, client, a, b, c);
+
+        Assert.assertEquals(Set.of("ab-1"), edges.keySet());
+        Mockito.verify(gremlin).execute(Mockito.argThat(request ->
+                request.gremlin.startsWith("g.V('c')") &&
+                request.gremlin.endsWith(".range(0,3)") &&
+                List.of("c").equals(request.bindings.get("oltp_text_ids"))));
+        Mockito.verify(gremlin, Mockito.times(2)).execute(Mockito.any());
     }
 
     @Test

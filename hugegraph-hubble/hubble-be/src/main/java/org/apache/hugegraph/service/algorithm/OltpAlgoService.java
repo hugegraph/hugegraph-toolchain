@@ -1325,58 +1325,43 @@ public class OltpAlgoService {
         }
         int batchSize = this.config.get(HubbleOptions.GREMLIN_BATCH_QUERY_IDS);
         int degreeLimit = this.config.get(HubbleOptions.GREMLIN_VERTEX_DEGREE_LIMIT);
-        List<Object> textIds = new ArrayList<>();
-        List<Object> numericIds = new ArrayList<>();
-        for (Object id : vertexIds) {
-            if (id instanceof Number) {
-                numericIds.add(id);
-            } else {
-                textIds.add(id);
-            }
-        }
         Map<Object, Integer> degrees = new HashMap<>();
         for (Edge edge : edges.values()) {
             degrees.merge(edge.sourceId(), 1, Integer::sum);
             degrees.merge(edge.targetId(), 1, Integer::sum);
         }
+        Set<Object> eligibleIds = new LinkedHashSet<>(vertexIds);
+        eligibleIds.removeIf(id -> degrees.getOrDefault(id, 0) >= degreeLimit);
         for (List<Object> batch : Iterables.partition(vertexIds, batchSize)) {
-            List<String> escapedIds = batch.stream()
-                    .map(GremlinUtil::escapeId)
-                    .collect(Collectors.toList());
-            String ids = StringUtils.join(escapedIds, ",");
-            // HugeGraph's hasId compares text and numeric ID lists differently.
-            String traversal = String.format("g.V(%s).bothE()" +
-                    ".or(where(outV().hasId(P.within(oltp_text_ids)))," +
-                    "where(outV().hasId(P.within(oltp_numeric_ids))))" +
-                    ".or(where(inV().hasId(P.within(oltp_text_ids)))," +
-                    "where(inV().hasId(P.within(oltp_numeric_ids))))", ids);
             long offset = 0;
-            // A full page may contain rejected candidates. Advance while an endpoint
-            // from this batch can still accept an edge.
-            while (batch.stream().anyMatch(id -> degrees.getOrDefault(id, 0) < degreeLimit)) {
-                String gremlin = traversal + String.format(".range(%d,%d)", offset,
-                                                           offset + edgeLimit);
-                ResultSet resultSet = client.gremlin().gremlin(gremlin)
-                                            .binding("oltp_text_ids", textIds)
-                                            .binding("oltp_numeric_ids", numericIds)
-                                            .execute();
+            while (true) {
+                List<Object> frontier = batch.stream().filter(eligibleIds::contains).toList();
+                if (frontier.isEmpty()) {
+                    break;
+                }
+                int eligibleCount = eligibleIds.size();
+                ResultSet resultSet = this.querySupplementalEdges(client, frontier, eligibleIds,
+                                                                  offset, edgeLimit);
                 for (Iterator<Result> iter = resultSet.iterator(); iter.hasNext();) {
                     Edge edge = iter.next().getEdge();
                     Object source = edge.sourceId();
                     Object target = edge.targetId();
                     if (edges.containsKey(edge.id()) ||
-                        !vertexIds.contains(source) || !vertexIds.contains(target)) {
+                        !eligibleIds.contains(source) || !eligibleIds.contains(target)) {
                         continue;
                     }
                     // GraphView counts both ends of a self-loop toward the vertex degree.
                     int sourceCost = Objects.equals(source, target) ? 2 : 1;
-                    if (degrees.getOrDefault(source, 0) + sourceCost > degreeLimit ||
-                        degrees.getOrDefault(target, 0) >= degreeLimit) {
+                    if (degrees.getOrDefault(source, 0) + sourceCost > degreeLimit) {
                         continue;
                     }
                     edges.put(edge.id(), edge);
-                    degrees.merge(source, 1, Integer::sum);
-                    degrees.merge(target, 1, Integer::sum);
+                    if (degrees.merge(source, 1, Integer::sum) == degreeLimit) {
+                        eligibleIds.remove(source);
+                    }
+                    if (degrees.merge(target, 1, Integer::sum) == degreeLimit) {
+                        eligibleIds.remove(target);
+                    }
                     if (edges.size() == edgeLimit) {
                         return;
                     }
@@ -1384,9 +1369,37 @@ public class OltpAlgoService {
                 if (resultSet.size() < edgeLimit) {
                     break;
                 }
-                offset += edgeLimit;
+                // Removing saturated vertices changes the candidate stream. Restart rather
+                // than applying an offset that could skip still-eligible edges.
+                offset = eligibleIds.size() == eligibleCount ? offset + edgeLimit : 0;
             }
         }
+    }
+
+    private ResultSet querySupplementalEdges(HugeClient client, List<Object> frontier,
+                                             Set<Object> eligibleIds, long offset, int pageSize) {
+        List<Object> textIds = new ArrayList<>();
+        List<Object> numericIds = new ArrayList<>();
+        for (Object id : eligibleIds) {
+            if (id instanceof Number) {
+                numericIds.add(id);
+            } else {
+                textIds.add(id);
+            }
+        }
+        List<String> escapedIds = frontier.stream().map(GremlinUtil::escapeId).toList();
+        String ids = StringUtils.join(escapedIds, ",");
+        // HugeGraph's hasId compares text and numeric ID lists differently.
+        String gremlin = String.format("g.V(%s).bothE()" +
+                ".or(where(outV().hasId(P.within(oltp_text_ids)))," +
+                "where(outV().hasId(P.within(oltp_numeric_ids))))" +
+                ".or(where(inV().hasId(P.within(oltp_text_ids)))," +
+                "where(inV().hasId(P.within(oltp_numeric_ids))))" +
+                ".range(%d,%d)", ids, offset, offset + pageSize);
+        return client.gremlin().gremlin(gremlin)
+                     .binding("oltp_text_ids", textIds)
+                     .binding("oltp_numeric_ids", numericIds)
+                     .execute();
     }
 
     private Map<Object, Vertex> verticesOfEdge(Map<String, Edge> edges,
