@@ -164,8 +164,8 @@ public class FileUploadController extends BaseController {
                 FileMapping reservedMapping;
                 synchronized (this.service) {
                     reservedMapping = this.reserveUploadQuota(graphSpace, graph, jobId,
-                                                              fileName, filePath,
-                                                              sourceFileSize);
+                                                              fileName, filePath, sourceFileSize,
+                                                              index, file.getSize());
                 }
                 result = this.service.uploadFile(file, fileName, index, filePath);
                 if (result.getStatus() == FileUploadResult.Status.FAILURE) {
@@ -186,29 +186,16 @@ public class FileUploadController extends BaseController {
                         return result;
                     }
                     mapping.setUpdateTime(HubbleUtil.nowDate());
-                    // Determine whether all the parts have been uploaded, then merge them
-                    boolean merged = this.service.tryMergePartFiles(filePath, total);
-                    if (!merged) {
+                    int mappingId = mapping.getId();
+                    long actualFileSize = this.service.tryMergePartFiles(filePath, fileName, total, size -> {
+                        JobManager currentJob = this.jobService.get(graphSpace, graph, jobId);
+                        Ex.check(currentJob != null, "job-manager.not-exist.id", jobId);
+                        long reservedUploadingSize = this.sumReservedUploadingSize(jobId, mappingId);
+                        this.checkFileSizeLimit(size, currentJob.getJobSize(), reservedUploadingSize);
+                    });
+                    if (actualFileSize < 0L) {
                         this.service.update(mapping);
                         return result;
-                    }
-                    JobManager currentJob = this.jobService.get(graphSpace, graph,
-                                                                 jobId);
-                    long actualFileSize;
-                    try {
-                        actualFileSize = this.resolveUploadedFileSize(
-                                mapping.getPath());
-                        Ex.check(currentJob != null, "job-manager.not-exist.id",
-                                 jobId);
-                        long reservedUploadingSize =
-                                this.sumReservedUploadingSize(jobId,
-                                                              mapping.getId());
-                        this.checkFileSizeLimit(actualFileSize,
-                                                currentJob.getJobSize(),
-                                                reservedUploadingSize);
-                    } catch (RuntimeException e) {
-                        this.cleanupFailedUpload(mapping, token);
-                        throw e;
                     }
                     // Read column names and values then fill it
                     this.service.extractColumns(mapping);
@@ -378,7 +365,8 @@ public class FileUploadController extends BaseController {
     private FileMapping reserveUploadQuota(String graphSpace, String graph,
                                            int jobId,
                                            String fileName, String filePath,
-                                           Long sourceFileSize) {
+                                           Long sourceFileSize, int index,
+                                           long chunkSize) {
         JobManager currentJob = this.jobService.get(graphSpace, graph, jobId);
         Ex.check(currentJob != null, "job-manager.not-exist.id", jobId);
 
@@ -388,15 +376,16 @@ public class FileUploadController extends BaseController {
                  mapping.getFileStatus() == FileMappingStatus.UPLOADING,
                  "load.upload.file.existed", fileName);
 
-        long reservedFileSize = this.resolveReservedFileSize(mapping,
-                                                             sourceFileSize);
+        Path directory = this.service.requirePathUnderUploadRoot(filePath).toPath();
+        long projected = this.service.projectedPartSize(directory, fileName, index, chunkSize);
+        long reservedFileSize = Math.max(projected,
+                                         this.resolveReservedFileSize(mapping, sourceFileSize));
         Integer mappingId = mapping == null ? null : mapping.getId();
         long reservedUploadingSize = this.sumReservedUploadingSize(jobId,
                                                                    mappingId);
         this.checkFileSizeLimit(reservedFileSize, currentJob.getJobSize(),
                                 reservedUploadingSize);
 
-        Path directory = this.service.requirePathUnderUploadRoot(filePath).toPath();
         // Later chunks reuse the directory already reserved by this UPLOADING mapping.
         boolean needsReservation = mapping == null || !filePath.equals(mapping.getPath()) ||
                                    !Files.isDirectory(directory);
@@ -487,10 +476,6 @@ public class FileUploadController extends BaseController {
         return null;
     }
 
-    private void checkFileSizeLimit(long fileSize, long currentJobSize) {
-        this.checkFileSizeLimit(fileSize, currentJobSize, 0L);
-    }
-
     private void checkFileSizeLimit(long fileSize, long currentJobSize,
                                     long reservedUploadingSize) {
         Ex.check(fileSize > 0L, "load.upload.file.cannot-be-empty");
@@ -503,34 +488,20 @@ public class FileUploadController extends BaseController {
 
         long totalFileSizeLimit = this.config.get(
                                   HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT);
-        long totalReservedSize = this.safeAdd(this.safeAdd(fileSize,
-                                                           currentJobSize),
-                                              reservedUploadingSize);
-        Ex.check(totalReservedSize <= totalFileSizeLimit,
+        Ex.check(currentJobSize >= 0L && currentJobSize <= totalFileSizeLimit &&
+                 fileSize <= totalFileSizeLimit - currentJobSize &&
+                 reservedUploadingSize <= totalFileSizeLimit - currentJobSize - fileSize,
                  "load.upload.file.exceed-total-size",
                  FileUtils.byteCountToDisplaySize(totalFileSizeLimit));
-    }
-
-    private long resolveUploadedFileSize(String filePath) {
-        File uploadedFile = this.service.requirePathUnderUploadRoot(filePath);
-        if (!uploadedFile.exists() || !uploadedFile.isFile()) {
-            throw new InternalException("The uploaded file '%s' is not ready " +
-                                        "for quota validation",
-                                        filePath);
-        }
-        return FileUtils.sizeOf(uploadedFile);
-    }
-
-    private void cleanupFailedUpload(FileMapping mapping, String token) {
-        this.service.removeUploadingTokens(mapping.getJobId(), mapping.getName());
-        this.service.cleanupMappings(Collections.singletonList(mapping));
     }
 
     private long resolveReservedFileSize(FileMapping mapping,
                                          Long sourceFileSize) {
         long reservedFileSize = mapping == null ? 0L : mapping.getTotalSize();
         if (sourceFileSize != null) {
-            return Math.max(reservedFileSize, sourceFileSize);
+            long requested = Math.max(reservedFileSize, sourceFileSize);
+            Ex.check(requested > 0L, "load.upload.file.cannot-be-empty");
+            return requested;
         }
         Ex.check(reservedFileSize > 0L,
                  "load.upload.file.size.missing-before-reserve");

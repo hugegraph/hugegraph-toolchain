@@ -19,18 +19,19 @@
 package org.apache.hugegraph.service.load;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
@@ -38,11 +39,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReadWriteLock;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
 import org.apache.commons.io.FileUtils;
-import org.apache.commons.io.IOUtils;
-import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -204,126 +204,173 @@ public class FileMappingService {
         return suffix.toString();
     }
 
+    public long projectedPartSize(Path directory, String fileName,
+                                  int index, long chunkSize) {
+        if (Files.notExists(directory) || Files.isRegularFile(directory)) {
+            return chunkSize;
+        }
+        try {
+            long projected = chunkSize;
+            for (UploadPart part : this.readParts(directory, fileName)) {
+                if (part.index() != index) {
+                    projected = Math.addExact(projected, part.size());
+                }
+            }
+            return projected;
+        } catch (IOException | ArithmeticException e) {
+            throw new InternalException("load.upload.merge-file.failed", e);
+        }
+    }
+
     public FileUploadResult uploadFile(MultipartFile srcFile, String fileName,
                                        int index, String dirPath) {
         FileUploadResult result = new FileUploadResult();
-        // Current part saved path
-        String partName = fileName;
-        result.setName(partName);
+        result.setName(fileName);
         result.setSize(srcFile.getSize());
 
-        File destFile = new File(dirPath, partName + "-" + index);
-        // File all parts saved path
-        File dir = new File(dirPath);
-        if (!dir.exists()) {
-            dir.mkdirs();
-        }
-        if (destFile.exists()) {
-            destFile.delete();
-        }
-
-        log.debug("Uploading file {} length {}", partName, srcFile.getSize());
+        Path directory = Path.of(dirPath);
+        Path destFile = directory.resolve(fileName + "-" + index);
+        Path pendingPart = null;
         try {
-            // transferTo should accept absolute path
-            srcFile.transferTo(destFile.getAbsoluteFile());
+            this.checkUsableSpace(directory, srcFile.getSize());
+            pendingPart = Files.createTempFile(directory, ".part-", ".tmp");
+            srcFile.transferTo(pendingPart.toFile().getAbsoluteFile());
+            if (Files.size(pendingPart) != srcFile.getSize()) {
+                throw new IOException("The uploaded part size changed during transfer");
+            }
+            Files.move(pendingPart, destFile, StandardCopyOption.ATOMIC_MOVE,
+                       StandardCopyOption.REPLACE_EXISTING);
             result.setStatus(FileUploadResult.Status.SUCCESS);
-            log.debug("Uploaded file part {}-{}", partName, index);
         } catch (Exception e) {
-            log.error("Failed to save upload file and insert " +
-                      "file mapping record", e);
+            log.error("Failed to save upload file part {}-{}", fileName, index, e);
             result.setStatus(FileUploadResult.Status.FAILURE);
             result.setCause(e.getMessage());
+        } finally {
+            this.deleteTemporaryUpload(pendingPart);
         }
         return result;
     }
 
-    public boolean tryMergePartFiles(String dirPath, int total) {
-        File dir = new File(dirPath);
-        File[] partFiles = dir.listFiles();
-        if (partFiles == null) {
-            throw new InternalException("The part files can't be null");
-        }
-        if (partFiles.length != total) {
-            return false;
-        }
+    // The caller holds the upload file lock. A negative size means the upload is incomplete.
+    public long tryMergePartFiles(String dirPath, String fileName, int total,
+                                  LongConsumer validateSize) {
+        Path directory = Path.of(dirPath);
+        Path temporary = null;
+        boolean cleanup = true;
+        try {
+            List<UploadPart> parts = this.readParts(directory, fileName);
+            if (parts.size() != total) {
+                return -1L;
+            }
+            parts.sort(Comparator.comparingInt(UploadPart::index));
+            long size = 0L;
+            for (int i = 0; i < total; i++) {
+                UploadPart part = parts.get(i);
+                if (part.index() != i) {
+                    throw new InternalException("load.upload.merge-file.failed");
+                }
+                size = Math.addExact(size, part.size());
+            }
+            validateSize.accept(size);
 
-        File newFile = new File(dir.getPath() + ".all");
-        File destFile = new File(dir.getPath());
-        if (newFile.exists()) {
-            try {
-                FileUtils.forceDelete(newFile);
-            } catch (IOException e) {
-                log.error("Failed to delete stale merged upload file {}",
-                          newFile, e);
-                throw new InternalException("load.upload.delete-temp-dir.failed",
-                                            e);
+            if (total > 1) {
+                this.checkUsableSpace(directory, size);
             }
-        }
-        if (partFiles.length == 1) {
-            this.checkPartFileIndex(partFiles[0], 0);
-            try {
-                // Rename file to dest file
-                FileUtils.moveFile(partFiles[0], newFile);
-            } catch (IOException e) {
-                log.error("Failed to rename file from {} to {}",
-                          partFiles[0], newFile, e);
-                throw new InternalException("load.upload.move-file.failed", e);
-            }
-        } else {
-            Arrays.sort(partFiles, (o1, o2) -> {
-                String file1Idx = StringUtils.substringAfterLast(o1.getName(),
-                                                                 "-");
-                String file2Idx = StringUtils.substringAfterLast(o2.getName(),
-                                                                 "-");
-                Integer idx1 = Integer.valueOf(file1Idx);
-                Integer idx2 = Integer.valueOf(file2Idx);
-                return idx1.compareTo(idx2);
-            });
-            try (OutputStream os = new FileOutputStream(newFile, false)) {
-                for (int i = 0; i < partFiles.length; i++) {
-                    File partFile = partFiles[i];
-                    this.checkPartFileIndex(partFile, i);
-                    try (InputStream is = new FileInputStream(partFile)) {
-                        IOUtils.copy(is, os);
-                    } catch (IOException e) {
-                        log.error("Failed to copy file stream from {} to {}",
-                                  partFile, newFile, e);
-                        throw new InternalException(
-                                  "load.upload.merge-file.failed", e);
+            temporary = Files.createTempDirectory(directory.getParent(), "..upload-");
+            Path merged = temporary.resolve("merged");
+            if (total > 1) {
+                try (OutputStream output = Files.newOutputStream(merged)) {
+                    for (UploadPart part : parts) {
+                        long written = Files.copy(part.path(), output);
+                        if (written != part.size()) {
+                            throw new IOException("An upload part changed during merge");
+                        }
                     }
                 }
-            } catch (IOException e) {
-                log.error("Failed to copy all file-parts stream to {}",
-                          newFile, e);
-                throw new InternalException("load.upload.merge-file.failed", e);
+            }
+            Path savedParts = temporary.resolve("parts");
+            // Keep the original files until the merged result is in place.
+            Files.move(directory, savedParts, StandardCopyOption.ATOMIC_MOVE);
+            try {
+                Path source = total == 1 ?
+                              savedParts.resolve(parts.get(0).path().getFileName()) : merged;
+                Files.move(source, directory, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException failure) {
+                try {
+                    Files.move(savedParts, directory, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException restoreFailure) {
+                    cleanup = false;
+                    this.deleteTemporaryUpload(merged);
+                    log.error("Failed to restore upload parts from {}", savedParts, restoreFailure);
+                    failure.addSuppressed(restoreFailure);
+                }
+                throw failure;
+            }
+            return size;
+        } catch (IOException | ArithmeticException e) {
+            log.error("Failed to merge upload parts in {}", directory, e);
+            throw new InternalException("load.upload.merge-file.failed", e);
+        } finally {
+            if (cleanup) {
+                this.deleteTemporaryUpload(temporary);
             }
         }
-        // Delete origin directory
-        try {
-            FileUtils.forceDelete(dir);
-        } catch (IOException e) {
-            log.error("Failed to force delete file {}", dir, e);
-            throw new InternalException("load.upload.delete-temp-dir.failed", e);
-        }
-        // Rename file to dest file
-        if (!newFile.renameTo(destFile)) {
-            throw new InternalException("load.upload.rename-file.failed");
-        }
-        return true;
     }
 
-    private void checkPartFileIndex(File partFile, int expectedIndex) {
-        String fileIdx = StringUtils.substringAfterLast(partFile.getName(),
-                                                        "-");
-        try {
-            int actualIndex = Integer.parseInt(fileIdx);
-            if (actualIndex == expectedIndex) {
-                return;
+    private List<UploadPart> readParts(Path directory, String fileName)
+            throws IOException {
+        String prefix = fileName + "-";
+        List<UploadPart> parts = new ArrayList<>();
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(directory)) {
+            for (Path file : files) {
+                String name = file.getFileName().toString();
+                if (!name.startsWith(prefix)) {
+                    continue;
+                }
+                String suffix = name.substring(prefix.length());
+                int index;
+                try {
+                    index = Integer.parseInt(suffix);
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                if (index < 0 || !suffix.equals(Integer.toString(index))) {
+                    continue;
+                }
+                BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class,
+                                                                  LinkOption.NOFOLLOW_LINKS);
+                if (!attrs.isRegularFile()) {
+                    throw new IOException("An upload part is not a regular file");
+                }
+                parts.add(new UploadPart(file, index, attrs.size()));
             }
-        } catch (NumberFormatException ignored) {
-            // Fall through to a uniform error below.
         }
-        throw new InternalException("load.upload.merge-file.failed");
+        return parts;
+    }
+
+    private void checkUsableSpace(Path directory, long needed) throws IOException {
+        // Advisory only. Concurrent disk writers and servlet multipart spooling are outside this check.
+        if (Files.getFileStore(directory).getUsableSpace() < needed) {
+            throw new IOException("Not enough disk space to stage the upload");
+        }
+    }
+
+    private void deleteTemporaryUpload(Path path) {
+        if (path == null) {
+            return;
+        }
+        try {
+            if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                FileUtils.deleteDirectory(path.toFile());
+            } else {
+                Files.deleteIfExists(path);
+            }
+        } catch (IOException e) {
+            log.warn("Failed to remove temporary upload {}", path, e);
+        }
+    }
+
+    private record UploadPart(Path path, int index, long size) {
     }
 
     public void extractColumns(FileMapping mapping) {

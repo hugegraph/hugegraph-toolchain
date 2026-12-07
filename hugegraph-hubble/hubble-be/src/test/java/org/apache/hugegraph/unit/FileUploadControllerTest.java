@@ -19,6 +19,7 @@
 package org.apache.hugegraph.unit;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -42,6 +43,7 @@ import org.apache.hugegraph.controller.load.FileUploadController;
 import org.apache.hugegraph.entity.enums.FileMappingStatus;
 import org.apache.hugegraph.entity.enums.JobStatus;
 import org.apache.hugegraph.entity.load.FileMapping;
+import org.apache.hugegraph.entity.load.FileUploadResult;
 import org.apache.hugegraph.entity.load.JobManager;
 import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.exception.InternalException;
@@ -281,7 +283,8 @@ public class FileUploadControllerTest {
         Assert.assertThrows(InternalException.class, () ->
                 this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
                                         "data.csv", outsidePath.toString(), 10L));
-        Assert.assertTrue(service.tryMergePartFiles(uploadPath.toString(), 3));
+        Assert.assertEquals(15L, service.tryMergePartFiles(uploadPath.toString(), "data.csv", 3,
+                                                         size -> Assert.assertEquals(15L, size)));
         Assert.assertEquals("part0part1part2", Files.readString(uploadPath));
 
         // Increasing the declared size and a concurrently increased job size are still checked.
@@ -358,6 +361,59 @@ public class FileUploadControllerTest {
     }
 
     @Test
+    public void testFailedReplacementKeepsPreviousPartAndRemovesPartialWrite() throws Exception {
+        Path directory = this.folder.newFolder("failed-replacement").toPath();
+        Path oldPart = Files.writeString(directory.resolve("data.csv-0"), "old");
+        MockMultipartFile interrupted = new MockMultipartFile("file", "data.csv", "text/csv",
+                                                               "new".getBytes()) {
+            @Override
+            public void transferTo(File destination) throws IOException {
+                Files.writeString(destination.toPath(), "n");
+                throw new IOException("Interrupted upload");
+            }
+        };
+        FileMappingService service = new FileMappingService();
+        FileUploadResult result = service.uploadFile(interrupted, "data.csv", 0, directory.toString());
+
+        Assert.assertEquals(FileUploadResult.Status.FAILURE, result.getStatus());
+        Assert.assertEquals("old", Files.readString(oldPart));
+        try (var children = Files.list(directory)) {
+            Assert.assertEquals(List.of(oldPart), children.toList());
+        }
+        MockMultipartFile retry = new MockMultipartFile("file", "data.csv", "text/csv", "new".getBytes());
+        Assert.assertEquals(FileUploadResult.Status.SUCCESS,
+                            service.uploadFile(retry, "data.csv", 0, directory.toString()).getStatus());
+        Assert.assertEquals("new", Files.readString(oldPart));
+    }
+
+    @Test
+    public void testMergeValidatesActualPartsBeforePublishingAndCanRetry() throws Exception {
+        Path parent = this.folder.newFolder("merge-quota").toPath();
+        Path directory = Files.createDirectory(parent.resolve("data.csv"));
+        Path first = Files.writeString(directory.resolve("data.csv-0"), "first");
+        Path second = Files.writeString(directory.resolve("data.csv-1"), "second");
+        FileMappingService service = new FileMappingService();
+
+        Assert.assertThrows(ExternalException.class, () ->
+                service.tryMergePartFiles(directory.toString(), "data.csv", 2, size -> {
+                    Assert.assertEquals(11L, size);
+                    Assert.assertTrue(Files.isRegularFile(first));
+                    Assert.assertTrue(Files.isRegularFile(second));
+                    throw new ExternalException("load.upload.file.exceed-single-size");
+                }));
+        try (var children = Files.list(parent)) {
+            Assert.assertEquals(List.of(directory), children.toList());
+        }
+
+        Assert.assertEquals(11L, service.tryMergePartFiles(directory.toString(), "data.csv", 2,
+                                                          size -> Assert.assertEquals(11L, size)));
+        Assert.assertEquals("firstsecond", Files.readString(directory));
+        try (var children = Files.list(parent)) {
+            Assert.assertEquals(List.of(directory), children.toList());
+        }
+    }
+
+    @Test
     public void testRestoreMovedUploadRestoresFileAndRemovesDirectory()
            throws Exception {
         Path uploadRoot = Files.createTempDirectory("hubble-upload-restore");
@@ -407,7 +463,7 @@ public class FileUploadControllerTest {
     }
 
     @Test
-    public void testTryMergePartFilesReplacesStaleAllFile() throws Exception {
+    public void testTryMergePartFilesIgnoresStaleLegacyOutput() throws Exception {
         Path parent = Files.createTempDirectory("hubble-merge");
         File dest = parent.resolve("data.csv").toFile();
         File all = parent.resolve("data.csv.all").toFile();
@@ -419,7 +475,8 @@ public class FileUploadControllerTest {
                         "new".getBytes());
 
             FileMappingService service = new FileMappingService();
-            Assert.assertTrue(service.tryMergePartFiles(partDir.toString(), 1));
+            Assert.assertEquals(3L, service.tryMergePartFiles(partDir.toString(), "data.csv", 1,
+                                                            size -> Assert.assertEquals(3L, size)));
 
             Assert.assertEquals("new",
                                 new String(Files.readAllBytes(dest.toPath())));
@@ -554,12 +611,13 @@ public class FileUploadControllerTest {
                                            throws Exception {
         Method method = FileUploadController.class.getDeclaredMethod(
                         "reserveUploadQuota", String.class, String.class,
-                        int.class, String.class, String.class, Long.class);
+                        int.class, String.class, String.class, Long.class,
+                        int.class, long.class);
         method.setAccessible(true);
         try {
             return (FileMapping) method.invoke(controller, graphSpace, graph,
                                                jobId, fileName, filePath,
-                                               sourceFileSize);
+                                               sourceFileSize, -1, 0L);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             if (cause instanceof Exception) {

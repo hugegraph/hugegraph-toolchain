@@ -18,6 +18,9 @@
 
 package org.apache.hugegraph.service.load;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -49,17 +52,27 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.junit4.SpringRunner;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import org.apache.hugegraph.common.Constant;
 import org.apache.hugegraph.config.HugeConfig;
 import org.apache.hugegraph.controller.ingest.IngestController;
+import org.apache.hugegraph.controller.load.FileUploadController;
+import org.apache.hugegraph.handler.ExceptionAdvisor;
+import org.apache.hugegraph.handler.MessageSourceHandler;
+import org.apache.hugegraph.handler.ResponseAdvisor;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.test.util.ReflectionTestUtils;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.GraphConnection;
@@ -81,6 +94,8 @@ import org.apache.hugegraph.service.schema.EdgeLabelService;
 import org.apache.hugegraph.service.schema.VertexLabelService;
 import org.apache.hugegraph.testutil.Assert;
 import org.apache.hugegraph.testutil.NativeCleanupTestSupport;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 @RunWith(SpringRunner.class)
 @SpringBootTest(classes = IngestTransactionIntegrationTest.TestConfiguration.class,
@@ -897,6 +912,92 @@ public class IngestTransactionIntegrationTest {
         }).when(context).stopLoading();
         task.setLoader(loader);
         return loader;
+    }
+
+    @Test
+    public void testMultipartUploadReservesActualBytesBeforeWriting() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(root.toString());
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_FORMAT_LIST)).thenReturn(List.of("csv"));
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_SINGLE_FILE_SIZE_LIMIT)).thenReturn(12L);
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(15L);
+
+        JobManager job = this.job();
+        job.setJobStatus(JobStatus.UPLOADING);
+        job.setJobSize(0L);
+        this.jobService.save(job);
+        FileUploadController controller = new FileUploadController() {
+            @Override
+            protected HugeClient requireGraphSpaceWrite(String graphSpace) {
+                return null;
+            }
+        };
+        ReflectionTestUtils.setField(controller, "jobService", this.jobService);
+        ReflectionTestUtils.setField(controller, "service", this.mappingService);
+        ReflectionTestUtils.setField(controller, "config", this.config);
+        ExceptionAdvisor advisor = new ExceptionAdvisor();
+        MessageSourceHandler messages = Mockito.mock(MessageSourceHandler.class);
+        Mockito.when(messages.getMessage(Mockito.anyString(), Mockito.anyString()))
+               .thenAnswer(call -> call.getArgument(0));
+        ReflectionTestUtils.setField(advisor, "messageSourceHandler", messages);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+                                     .setControllerAdvice(advisor, new ResponseAdvisor()).build();
+        String endpoint = Constant.API_VERSION + "graphspaces/DEFAULT/graphs/hugegraph/job-manager/" +
+                          job.getId() + "/upload-file";
+
+        String people = "people.csv";
+        String other = "other.csv";
+        String peopleToken = this.uploadToken(mvc, endpoint, people);
+        String retryToken = this.uploadToken(mvc, endpoint, people);
+        String otherToken = this.uploadToken(mvc, endpoint, other);
+        this.uploadPart(mvc, endpoint, other, otherToken, "name\n", 5L, 2, 0)
+            .andExpect(status().isOk());
+        this.uploadPart(mvc, endpoint, people, peopleToken, "name\n", 2L, 3, 0)
+            .andExpect(status().isOk());
+        FileMapping pending = this.mappingService.get("DEFAULT", "hugegraph", job.getId(), people);
+        Path parts = Path.of(pending.getPath());
+        Assert.assertEquals(5L, pending.getTotalSize());
+
+        this.uploadPart(mvc, endpoint, people, retryToken, "alexandria", 2L, 3, 1)
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.message").value("load.upload.file.exceed-single-size"));
+        this.uploadPart(mvc, endpoint, people, retryToken, "longer,", 2L, 3, 1)
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.message").value("load.upload.file.exceed-total-size"));
+        Assert.assertFalse(Files.exists(parts.resolve("people.csv-1")));
+        Assert.assertEquals("name\n", Files.readString(parts.resolve("people.csv-0")));
+
+        this.uploadPart(mvc, endpoint, people, retryToken, "amy\n", 2L, 3, 1)
+            .andExpect(status().isOk());
+        Assert.assertEquals(9L, this.mappingService.get("DEFAULT", "hugegraph",
+                                                         job.getId(), people).getTotalSize());
+        this.uploadPart(mvc, endpoint, people, retryToken, "name\n", 2L, 3, 0)
+            .andExpect(status().isOk());
+        this.uploadPart(mvc, endpoint, people, peopleToken, "x", 2L, 3, 2)
+            .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(pending.getId()));
+
+        FileMapping completed = this.mappingService.get("DEFAULT", "hugegraph", job.getId(), people);
+        Assert.assertEquals(FileMappingStatus.COMPLETED, completed.getFileStatus());
+        Assert.assertEquals(10L, completed.getTotalSize());
+        Assert.assertEquals("name\namy\nx", Files.readString(Path.of(completed.getPath())));
+        Assert.assertEquals(10L, this.jobService.get("DEFAULT", "hugegraph", job.getId()).getJobSize());
+        Assert.assertFalse(Files.exists(parts));
+    }
+
+    private String uploadToken(MockMvc mvc, String endpoint, String fileName) throws Exception {
+        String response = mvc.perform(get(endpoint + "/token").param("names", fileName))
+                             .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        return new ObjectMapper().readTree(response).get(fileName).asText();
+    }
+
+    private ResultActions uploadPart(
+            MockMvc mvc, String endpoint, String name, String token,
+            String part, long declared, int total, int index) throws Exception {
+        return mvc.perform(multipart(endpoint)
+                           .file(new MockMultipartFile("file", name, "text/csv",
+                                                       part.getBytes(StandardCharsets.UTF_8)))
+                           .param("name", name).param("token", token).param("size", Long.toString(declared))
+                           .param("total", Integer.toString(total)).param("index", Integer.toString(index)));
     }
 
     private MockMvc ingestEndpoint() {

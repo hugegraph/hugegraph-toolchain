@@ -580,8 +580,12 @@ cleanup also invalidates the affected upload before deleting its files, without 
 Clear-all takes the job admission gate before reading its mapping list, so it includes uploads already in progress.
 For partial uploads, different names that the configured filesystem resolves to the same directory are rejected
 before writing data. Native filesystem identity is used; distinct case-sensitive filenames remain allowed.
-Token issuance waits for same-file failed-upload cleanup before returning a replacement token.
-Token issuance does not create upload directories; a failed mapping reservation removes only its new empty directory.
+Token issuance does not create upload directories. A failed mapping reservation removes only its new empty directory.
+Hubble counts staged chunks towards the configured file and job limits before writing each chunk. Replacing a chunk
+counts its new size in place of the old one. The merge checks the actual parts again before allocating output space.
+A failed part write or merge keeps previously written parts available for retry. Hubble checks current free disk space
+for staging and merge output. Available space can change during a write. The servlet writes multipart temporary files
+before Hubble applies these job limits.
 Mappings needed by running, paused, failed or stopped tasks remain attached. Cleanup failures before a task INSERT
 or after transaction rollback keep their runtime handle and prevent parent-job deletion even if no task row remains.
 Retry/resume refuse to replace unfinished or cleanup-failed runtimes. After native cleanup, they wait for the previous
