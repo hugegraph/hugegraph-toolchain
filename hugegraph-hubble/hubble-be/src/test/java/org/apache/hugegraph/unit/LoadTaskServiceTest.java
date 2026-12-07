@@ -592,7 +592,11 @@ public class LoadTaskServiceTest {
                 task.setFinished(true);
                 return null;
             }).when(context).stopLoading();
-            Mockito.when(mapper.updateById(task)).thenReturn(1);
+            Mockito.when(mapper.update(Mockito.same(task), Mockito.any())).thenAnswer(invocation -> {
+                com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<?> write = invocation.getArgument(1);
+                Assert.assertTrue(write.getSqlSet().contains("dispatch_cleanup_unconfirmed"));
+                return 1;
+            });
             ConcurrentHashMap<Integer, LoadTask> running = new ConcurrentHashMap<>();
             running.put(9, task);
             this.setField(service, "mapper", mapper);

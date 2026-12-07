@@ -2592,8 +2592,9 @@ public class IngestTransactionIntegrationTest {
     @DirtiesContext
     public void testPauseAndStopPersistUnconfirmedCleanupBeforeCallback() {
         for (boolean pause : new boolean[]{true, false}) {
-            LoadTask task = this.jobService.createIngestTask(this.job(), this.mapping(),
-                                                            this.connection(), this.client());
+            JobManager job = this.job();
+            job.setJobName(pause ? "pause-cleanup" : "stop-cleanup");
+            LoadTask task = this.jobService.createIngestTask(job, this.mapping(), this.connection(), this.client());
             HugeGraphLoader loader = Mockito.mock(HugeGraphLoader.class);
             LoadContext context = Mockito.mock(LoadContext.class, Mockito.RETURNS_DEEP_STUBS);
             Mockito.when(loader.context()).thenReturn(context);
