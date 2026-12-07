@@ -100,6 +100,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import com.google.common.util.concurrent.Striped;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -885,6 +886,10 @@ public class LoadTaskService {
             // native resources are closed, no shutdown responsibility remains.
             return;
         }
+        this.retainUnconfirmedCleanup(task, failure);
+    }
+
+    private void retainUnconfirmedCleanup(LoadTask task, Throwable failure) {
         task.setStatus(LoadStatus.FAILED);
         if (task.getId() != null) {
             this.runningTaskContainer.compute(task.getId(), (id, current) ->
@@ -1355,11 +1360,24 @@ public class LoadTaskService {
                                  .set("dispatch_retryable", false));
         Ex.check(updated == 1, denied);
         task.setDispatchRetryable(false);
-        task.reconnect(token, mapping, failure -> {
-            if (!(failure instanceof Error)) {
-                this.restoreDispatchRetry(task, failure);
+        AtomicBoolean cleanupConfirmed = new AtomicBoolean();
+        try {
+            task.reconnect(token, mapping, failure -> {
+                cleanupConfirmed.set(true);
+                if (!(failure instanceof Error)) {
+                    this.restoreDispatchRetry(task, failure);
+                }
+            });
+        } catch (Throwable failure) {
+            if (!cleanupConfirmed.get()) {
+                // A constructor can fail before publishing the Loader reference.
+                task.setCleanupFailed(true);
+                task.setCleanupFailure(failure);
+                task.setFinished(true);
+                this.retainUnconfirmedCleanup(task, failure);
             }
-        });
+            throw failure;
+        }
         return true;
     }
 

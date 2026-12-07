@@ -805,6 +805,59 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test
+    public void testLegacyRetryRejectsUnconfirmedClientShutdownWhileSiblingRuns() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping rejected = this.persistedNativeMapping(job.getId(), "rejected.csv",
+                writeOrphanCleanupSource(uploadRoot, "rejected"));
+        FileMapping sibling = this.persistedNativeMapping(job.getId(), "sibling.csv",
+                writeOrphanCleanupSource(uploadRoot, "sibling"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+        try (MockedConstruction<HugeGraphLoader> ignored = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            mvc.perform(post(endpoint + "/start")
+                       .param("file_mapping_ids", rejected.getId().toString(), sibling.getId().toString()))
+               .andExpect(status().isOk());
+        }
+        LoadTask child = this.taskService.taskListByJob(job.getId()).stream()
+                             .filter(task -> rejected.getId().equals(task.getFileId())).findFirst().orElseThrow();
+        Assert.assertEquals(Boolean.TRUE, child.getDispatchRetryable());
+        Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+        try (MockedConstruction<RestClient> clients = Mockito.mockConstruction(RestClient.class,
+                (client, ignored) -> {
+                    Mockito.when(client.getVersions(Mockito.anyString()))
+                           .thenThrow(new IllegalStateException("fixture handshake failed"));
+                    Mockito.doThrow(new IllegalStateException("fixture REST close failed")).when(client).close();
+                })) {
+            Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", child.getId().toString())));
+            Mockito.verify(clients.constructed().get(0)).close();
+        }
+        Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+        Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", child.getId().toString())));
+            Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/resume")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", child.getId().toString())));
+            Assert.assertTrue(loaders.constructed().isEmpty());
+            Assert.assertEquals(2, this.executor.executions());
+        }
+        LoadTask running = this.taskService.taskListByJob(job.getId()).stream()
+                               .filter(task -> sibling.getId().equals(task.getFileId())).findFirst().orElseThrow();
+        this.stopOnNativeSignal(this.taskService.retainedTask(running.getId()));
+        mvc.perform(post(endpoint + "/stop").param("task_id", running.getId().toString()))
+           .andExpect(status().isOk());
+    }
+
     private void assertLegacyRetryAfterAllDispatchesRejected(boolean disable) throws Exception {
         JobManager job = this.saveLegacyJob();
         Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
