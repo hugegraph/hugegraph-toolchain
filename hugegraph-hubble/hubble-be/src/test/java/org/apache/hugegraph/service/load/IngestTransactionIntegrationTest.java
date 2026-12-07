@@ -21,6 +21,8 @@ package org.apache.hugegraph.service.load;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -46,6 +48,7 @@ import javax.sql.DataSource;
 import jakarta.servlet.ServletException;
 
 import com.google.common.util.concurrent.Striped;
+import com.sun.net.httpserver.HttpServer;
 import com.zaxxer.hikari.HikariDataSource;
 
 import org.junit.After;
@@ -81,6 +84,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import org.apache.hugegraph.client.RestClient;
 import org.apache.hugegraph.common.Constant;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.GraphConnection;
@@ -560,7 +564,7 @@ public class IngestTransactionIntegrationTest {
 
         try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
                 (loader, construction) -> {
-                    Assert.assertEquals(3, construction.arguments().size());
+                    Assert.assertEquals(4, construction.arguments().size());
                     Assert.assertTrue(construction.arguments().get(1) instanceof LoadMapping);
                     Assert.assertEquals(Boolean.FALSE, construction.arguments().get(2));
                 })) {
@@ -569,6 +573,110 @@ public class IngestTransactionIntegrationTest {
             Assert.assertEquals(2, this.executor.executions());
             Assert.assertEquals(1, loaders.constructed().size());
             Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+        }
+    }
+
+    @Test
+    public void testFailedBatchRetryKeepsEligibilityAfterServerHandshakeFails() throws Exception {
+        this.assertFailedBatchRetryAfterServerHandshakeFails(false, false);
+    }
+
+    @Test
+    public void testFailedBatchRetryKeepsEligibilityAfterIndirectHandshakeFails() throws Exception {
+        this.assertFailedBatchRetryAfterServerHandshakeFails(true, false);
+    }
+
+    @Test
+    public void testFailedBatchRetryRequiresConfirmedRestClientClose() throws Exception {
+        this.assertFailedBatchRetryAfterServerHandshakeFails(false, true);
+    }
+
+    private void assertFailedBatchRetryAfterServerHandshakeFails(boolean direct, boolean cleanupFails)
+                                                                 throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping mapping = this.persistedNativeMapping(job.getId(), "retry.csv",
+                writeOrphanCleanupSource(uploadRoot, "retry"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+        try (MockedConstruction<HugeGraphLoader> ignored = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
+               .andExpect(status().isOk());
+        }
+
+        LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        AtomicBoolean rejectHandshake = new AtomicBoolean(true);
+        AtomicInteger attempts = new AtomicInteger();
+        server.createContext("/versions", exchange -> {
+            int attempt = attempts.incrementAndGet();
+            boolean rejected = rejectHandshake.get() && (!direct || attempt > 2);
+            String response = rejected ? "{\"message\":\"Authentication failed\"}" :
+                    "{\"versions\":{\"core\":\"1.8.0\",\"api\":\"0.74\"}}";
+            byte[] body = response.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(rejected ? 401 : 200, body.length);
+            try (var stream = exchange.getResponseBody()) {
+                stream.write(body);
+            }
+        });
+        server.start();
+        try {
+            Assert.assertEquals(Boolean.TRUE, child.getDispatchRetryable());
+            child.getOptions().host = "127.0.0.1";
+            child.getOptions().port = server.getAddress().getPort();
+            child.getOptions().pdPeers = null;
+            child.getOptions().direct = direct;
+            this.taskService.update(child);
+
+            if (cleanupFails) {
+                IllegalStateException handshakeFailure = new IllegalStateException("fixture handshake failed");
+                IllegalStateException closeFailure = new IllegalStateException("fixture REST close failed");
+                try (MockedConstruction<RestClient> clients = Mockito.mockConstruction(RestClient.class,
+                        (client, ignored) -> {
+                            Mockito.when(client.getVersions(Mockito.anyString()))
+                                   .thenThrow(handshakeFailure);
+                            Mockito.doThrow(closeFailure).when(client).close();
+                        })) {
+                    Throwable failure = Assert.assertThrows(ServletException.class,
+                            () -> mvc.perform(post(endpoint + "/retry")
+                                     .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                                     .param("task_id", child.getId().toString())));
+                    Assert.assertSame(handshakeFailure, failure.getCause());
+                    Assert.assertArrayEquals(new Throwable[]{closeFailure}, handshakeFailure.getSuppressed());
+                    Mockito.verify(clients.constructed().get(0)).close();
+                }
+                Assert.assertEquals(1, this.executor.executions());
+                Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+                return;
+            }
+
+            Throwable failure = Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", child.getId().toString())));
+            Assert.assertTrue(failure.getCause() instanceof LoadException);
+            Assert.assertEquals(direct ? 3 : 1, attempts.get());
+            Assert.assertEquals(1, this.executor.executions());
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(child.getId()).getStatus());
+            Assert.assertEquals(Boolean.TRUE, this.taskService.get(child.getId()).getDispatchRetryable());
+
+            rejectHandshake.set(false);
+            mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                       .param("task_id", child.getId().toString())).andExpect(status().isOk());
+            Assert.assertEquals(direct ? 7 : 3, attempts.get());
+            Assert.assertEquals(2, this.executor.executions());
+            Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+        } finally {
+            LoadTask retained = this.taskService.retainedTask(child.getId());
+            try {
+                if (retained != null && retained.getLoader() != null) {
+                    retained.getLoader().shutdown();
+                }
+            } finally {
+                server.stop(0);
+            }
         }
     }
 
@@ -1263,6 +1371,7 @@ public class IngestTransactionIntegrationTest {
             }
             this.assertTableCounts(1, 1, 1);
             Assert.assertEquals(1, this.executor.executions());
+            Assert.assertEquals(LoadStatus.RUNNING, this.taskService.taskListByJob(job.getId()).get(0).getStatus());
         } finally {
             releaseDispatch.countDown();
             requests.shutdownNow();

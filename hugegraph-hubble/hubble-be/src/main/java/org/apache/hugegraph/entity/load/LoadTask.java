@@ -22,6 +22,7 @@ import java.util.Date;
 import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import org.apache.hugegraph.annotation.MergeProperty;
 import org.apache.hugegraph.entity.GraphConnection;
@@ -332,10 +333,11 @@ public class LoadTask implements Runnable {
     }
 
     public void reconnect(String token) {
-        this.reconnect(token, null);
+        this.reconnect(token, null, null);
     }
 
-    public void reconnect(String token, LoadMapping mapping) {
+    public void reconnect(String token, LoadMapping mapping,
+                          Consumer<Throwable> onClosedInitializationFailure) {
         Ex.check(token != null && !token.isEmpty(),
                  "A current authentication token is required to resume loading");
         Ex.check(this.options != null, "Load options shouldn't be null");
@@ -348,7 +350,8 @@ public class LoadTask implements Runnable {
             if (mapping == null) {
                 this.loader = new HugeGraphLoader(runtimeOptions, false);
             } else {
-                HugeGraphLoader prepared = new HugeGraphLoader(runtimeOptions, mapping, false);
+                HugeGraphLoader prepared = new HugeGraphLoader(runtimeOptions, mapping, false,
+                                                                onClosedInitializationFailure);
                 // Match the Loader overload that reads its own mapping.
                 GlobalExecutorManager.setBatchThreadCount(runtimeOptions.batchInsertThreads);
                 GlobalExecutorManager.setSingleThreadCount(runtimeOptions.singleInsertThreads);

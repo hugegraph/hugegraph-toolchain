@@ -18,6 +18,7 @@
 package org.apache.hugegraph.driver;
 
 import java.io.Closeable;
+import java.util.function.Consumer;
 
 import lombok.Getter;
 
@@ -85,6 +86,10 @@ public class HugeClient implements Closeable {
     private VermeerManager vermeerManager;
 
     public HugeClient(HugeClientBuilder builder) {
+        this(builder, null);
+    }
+
+    HugeClient(HugeClientBuilder builder, Consumer<Throwable> onClosedInitializationFailure) {
         this.borrowedClient = false;
         this.graphSpaceName = builder.graphSpace();
         this.graphName = builder.graph();
@@ -112,8 +117,29 @@ public class HugeClient implements Closeable {
         try {
             this.initManagers(this.client, builder.graphSpace(), builder.graph());
         } catch (Throwable e) {
-            // TODO: catch some exception(like IO/Network related) rather than throw Throwable
-            this.client.close();
+            try {
+                this.client.close();
+            } catch (Throwable closeFailure) {
+                if (onClosedInitializationFailure == null || closeFailure instanceof Error) {
+                    if (e != closeFailure) {
+                        closeFailure.addSuppressed(e);
+                    }
+                    throw closeFailure;
+                }
+                if (e != closeFailure) {
+                    e.addSuppressed(closeFailure);
+                }
+                throw e;
+            }
+            if (onClosedInitializationFailure != null) {
+                try {
+                    onClosedInitializationFailure.accept(e);
+                } catch (Throwable observerFailure) {
+                    if (e != observerFailure) {
+                        e.addSuppressed(observerFailure);
+                    }
+                }
+            }
             throw e;
         }
     }

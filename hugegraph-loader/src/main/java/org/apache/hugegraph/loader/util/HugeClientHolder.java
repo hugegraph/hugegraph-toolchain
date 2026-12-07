@@ -19,6 +19,7 @@ package org.apache.hugegraph.loader.util;
 
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.function.Consumer;
 
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -51,7 +52,10 @@ public final class HugeClientHolder {
      * @return a HugeClient instance
      */
     public static HugeClient create(LoadOptions options, boolean useDirect) {
+        return create(options, null);
+    }
 
+    public static HugeClient create(LoadOptions options, Consumer<Throwable> onClosedInitializationFailure) {
         // if (useDirect && options.direct) {
         //     HugeClientBuilder builder = HugeClient.builder(options.pdPeers,
         //                                                    options.graphSpace,
@@ -108,7 +112,8 @@ public final class HugeClientHolder {
                                "hugegraph" : options.trustStoreToken;
                 builder.configSSL(trustFile, token);
             }
-            return builder.build();
+            return onClosedInitializationFailure == null ? builder.build() :
+                   builder.build(onClosedInitializationFailure);
         } catch (IllegalStateException e) {
             String message = e.getMessage();
             if (message != null && message.startsWith("The version")) {

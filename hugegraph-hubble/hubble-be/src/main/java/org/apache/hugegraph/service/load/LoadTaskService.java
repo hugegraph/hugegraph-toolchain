@@ -1282,7 +1282,11 @@ public class LoadTaskService {
                                  .set("dispatch_retryable", false));
         Ex.check(updated == 1, denied);
         task.setDispatchRetryable(false);
-        task.reconnect(token, mapping);
+        task.reconnect(token, mapping, failure -> {
+            if (!(failure instanceof Error)) {
+                this.restoreDispatchRetry(task, failure);
+            }
+        });
         return true;
     }
 

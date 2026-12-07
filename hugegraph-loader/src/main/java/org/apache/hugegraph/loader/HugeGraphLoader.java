@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -157,8 +158,14 @@ public final class HugeGraphLoader {
     }
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
+        this(options, mapping, saveProgress, null);
+    }
+
+    public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress,
+                           Consumer<Throwable> onClosedInitializationFailure) {
         this.saveProgress = saveProgress;
-        this.context = new LoadContext(options);
+        this.context = onClosedInitializationFailure == null ? new LoadContext(options) :
+                       new LoadContext(options, onClosedInitializationFailure);
         this.options = options;
         this.mapping = mapping;
         this.manager = new TaskManager(this.context);
