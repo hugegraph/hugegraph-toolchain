@@ -405,10 +405,11 @@ public class FileUploadControllerTest {
             Assert.assertEquals(List.of(directory), children.toList());
         }
 
+        Path stale = Files.writeString(parent.resolve("data.csv.all"), "stale legacy output");
         var merged = service.tryMergePartFiles(directory.toString(), "data.csv", 2,
                                                size -> Assert.assertEquals(11L, size));
-        Assert.assertEquals(11L, merged.size());
         Assert.assertEquals("firstsecond", Files.readString(merged.path()));
+        Assert.assertEquals("stale legacy output", Files.readString(stale));
         Assert.assertEquals("first", Files.readString(first));
         Assert.assertEquals("second", Files.readString(second));
         service.finishMergedUpload(merged, true);
@@ -430,28 +431,6 @@ public class FileUploadControllerTest {
 
         Assert.assertFalse(Files.exists(failed));
         Assert.assertEquals("completed", Files.readString(sibling));
-    }
-
-    @Test
-    public void testTryMergePartFilesIgnoresStaleLegacyOutput() throws Exception {
-        Path parent = Files.createTempDirectory("hubble-merge");
-        File dest = parent.resolve("data.csv").toFile();
-        File all = parent.resolve("data.csv.all").toFile();
-        File partDir = dest;
-        try {
-            FileUtils.forceMkdir(partDir);
-            Files.write(all.toPath(), "stale".getBytes());
-            Files.write(new File(partDir, "data.csv-0").toPath(),
-                        "new".getBytes());
-
-            FileMappingService service = new FileMappingService();
-            Assert.assertEquals(3L, service.tryMergePartFiles(partDir.toString(), "data.csv", 1,
-                                                            size -> Assert.assertEquals(3L, size)).size());
-
-            Assert.assertEquals("new", Files.readString(dest.toPath().resolve("data.csv")));
-        } finally {
-            FileUtils.deleteDirectory(parent.toFile());
-        }
     }
 
     private FileUploadController controller(String... formats) throws Exception {

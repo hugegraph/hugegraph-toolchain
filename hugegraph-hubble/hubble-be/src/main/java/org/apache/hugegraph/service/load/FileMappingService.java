@@ -509,7 +509,10 @@ public class FileMappingService {
                 return;
             }
 
-            try (LoadTaskService.TaskReservation reservation = this.taskService.reserveJob(mapping.getJobId())) {
+            try (LoadTaskService.TaskReservation reservation = this.taskService.tryReserveJob(mapping.getJobId())) {
+                if (reservation == null) {
+                    return;
+                }
                 FileMapping current = this.get(mapping.getId());
                 if (current == null || current.getFileStatus() != FileMappingStatus.COMPLETED ||
                     !mapping.getJobId().equals(current.getJobId()) || !mapping.getPath().equals(current.getPath())) {

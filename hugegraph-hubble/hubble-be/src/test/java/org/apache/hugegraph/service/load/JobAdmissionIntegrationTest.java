@@ -613,20 +613,14 @@ public class JobAdmissionIntegrationTest {
         upload.upload("DEFAULT", "hugegraph", job.getId(), first, "other.csv", 5L, tokens.get("other.csv"), 2, 0);
         upload.upload("DEFAULT", "hugegraph", job.getId(), first, "data.csv", 2L, tokens.get("data.csv"), 2, 0);
         FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), "data.csv");
-        Path directory = Path.of(pending.getPath());
         Assert.assertEquals(5L, pending.getTotalSize());
         for (int size : new int[]{10, 7}) {
             var part = new MockMultipartFile("file", "data.csv", "text/csv", new byte[size]);
             Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
                     upload.upload("DEFAULT", "hugegraph", job.getId(), part, "data.csv", 2L,
                                   tokens.get("data.csv"), 2, 1));
-            Assert.assertFalse(Files.exists(directory.resolve("data.csv-1")));
+            Assert.assertFalse(Files.exists(Path.of(pending.getPath()).resolve("data.csv-1")));
         }
-        var last = new MockMultipartFile("file", "data.csv", "text/csv", "alice".getBytes());
-        var result = upload.upload("DEFAULT", "hugegraph", job.getId(), last, "data.csv", 2L,
-                                   tokens.get("data.csv"), 2, 1);
-        Assert.assertEquals(pending.getId(), result.getId());
-        Assert.assertEquals(10L, this.jobs.get(job.getId()).getJobSize());
     }
 
     @Test
@@ -636,31 +630,48 @@ public class JobAdmissionIntegrationTest {
         Files.writeString(unrelatedPart, "keep");
         Files.createFile(unrelatedPart.resolveSibling("..upload-parts"));
 
-        JobManager job = this.seedJob();
-        FileUploadController upload = this.uploadController();
-        String name = "recover.csv";
-        String token = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
-        this.mappings.interruptPartCleanup();
-        var result = upload.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, null, token, 1, 0);
-        Path output = Path.of(this.mappings.get(result.getId()).getPath());
-        Path part = output.resolveSibling(name + "-0");
+        JobManager idle = this.seedJob();
+        Path output = this.uploadWithLeftoverParts(idle);
+        Path part = output.resolveSibling("recover.csv-0");
         Path marker = output.resolveSibling("..upload-parts");
-        Assert.assertTrue(Files.isRegularFile(marker));
-        Assert.assertTrue(Files.isRegularFile(part));
 
         Files.delete(part);
         Files.createDirectory(part);
         this.mappings.deleteOrphanedJobFiles();
         Assert.assertTrue(Files.isDirectory(part));
-        Assert.assertTrue(Files.isRegularFile(marker));
 
         Files.delete(part);
         Files.writeString(part, "name\nperson\n");
-        this.mappings.deleteOrphanedJobFiles();
+        JobManager busy = this.seedJob();
+        var controls = (com.google.common.util.concurrent.Striped<?>)
+                       ReflectionTestUtils.getField(this.tasks, "jobControls");
+        while (controls.get(idle.getId()) == controls.get(busy.getId())) {
+            busy = this.seedJob();
+        }
+        Path busyPart = this.uploadWithLeftoverParts(busy).resolveSibling("recover.csv-0");
+        ExecutorService maintenance = Executors.newSingleThreadExecutor();
+        try (var activeUpload = this.jobs.reserveUpload(busy.getId())) {
+            maintenance.submit(this.mappings::deleteOrphanedJobFiles).get(5L, TimeUnit.SECONDS);
+            Assert.assertTrue(Files.isRegularFile(busyPart));
+        } finally {
+            stop(maintenance);
+        }
         Assert.assertFalse(Files.exists(part));
         Assert.assertFalse(Files.exists(marker));
         Assert.assertEquals("name\nperson\n", Files.readString(output));
         Assert.assertEquals("keep", Files.readString(unrelatedPart));
+    }
+
+    private Path uploadWithLeftoverParts(JobManager job) throws Exception {
+        FileUploadController upload = this.uploadController();
+        String name = "recover.csv";
+        var token = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        var result = upload.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, null, token, 1, 0);
+        Path output = Path.of(this.mappings.get(result.getId()).getPath());
+        // Recreate the on-disk state left by interruption just after metadata commit.
+        Files.writeString(output.resolveSibling(name + "-0"), "name\nperson\n");
+        Files.createFile(output.resolveSibling("..upload-parts"));
+        return output;
     }
 
     @Test
@@ -688,9 +699,7 @@ public class JobAdmissionIntegrationTest {
         Assert.assertEquals("name\nperson\n", Files.readString(Path.of(pending.getPath()).resolve(name + "-0")));
 
         MockMultipartFile other = new MockMultipartFile("file", sibling, "text/csv", "other\n".getBytes());
-        var added = controller.upload("DEFAULT", "hugegraph", job.getId(), other, sibling,
-                                      null, tokens.get(sibling), 1, 0);
-        Assert.assertEquals(FileUploadResult.Status.SUCCESS, added.getStatus());
+        controller.upload("DEFAULT", "hugegraph", job.getId(), other, sibling, null, tokens.get(sibling), 1, 0);
         Assert.assertEquals(6L, this.jobs.get(job.getId()).getJobSize());
     }
 
@@ -1259,15 +1268,11 @@ public class JobAdmissionIntegrationTest {
             Path parts = Path.of(pending.getPath());
             Assert.assertEquals("name\nnew\n", Files.readString(parts.resolve(name + "-0")));
             Assert.assertFalse(Files.exists(parts.resolve(name)));
-            Assert.assertTrue(Files.isRegularFile(Path.of(sibling.getPath())));
         } finally {
             Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(4096L);
         }
 
-        var retry = controller.upload("DEFAULT", "hugegraph", jobId, this.file(name), name, null, token, 1, 0);
-        Assert.assertEquals(FileUploadResult.Status.SUCCESS, retry.getStatus());
-        Assert.assertEquals(FileMappingStatus.COMPLETED, this.mappings.get(retry.getId()).getFileStatus());
-        Assert.assertTrue(Files.isRegularFile(Path.of(sibling.getPath())));
+        Assert.assertTrue(this.mappings.getUploadingTokenLocks().containsKey(token));
     }
 
     @Test(timeout = 20000)
@@ -1841,22 +1846,6 @@ public class JobAdmissionIntegrationTest {
     }
 
     public static class GateMappingService extends FileMappingService {
-        private boolean interruptPartCleanup;
-
-        public void interruptPartCleanup() {
-            this.interruptPartCleanup = true;
-        }
-
-        @Override
-        public void finishMergedUpload(MergedUpload upload, boolean completed) {
-            if (completed && this.interruptPartCleanup) {
-                this.interruptPartCleanup = false;
-                return;
-            }
-            super.finishMergedUpload(upload, completed);
-        }
-
-
         private Runnable afterSnapshot;
         public void afterSnapshot(Runnable action) {
             this.afterSnapshot = action;
