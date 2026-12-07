@@ -78,7 +78,7 @@ public class KafkaReader extends AbstractReader {
     private long assignmentVersion;
 
     public KafkaReader(KafkaSource source) {
-        this(source, createKafkaConsumer(source));
+        this(source, new KafkaConsumer<>(consumerProperties(source)));
     }
 
     KafkaReader(KafkaSource source, Consumer<String, String> dataConsumer) {
@@ -95,8 +95,8 @@ public class KafkaReader extends AbstractReader {
             @Override
             public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
                 KafkaReader.this.assignmentVersion++;
-                if (!source.isFromBeginning() && !partitions.isEmpty()) {
-                    KafkaReader.this.anchorLatestOffsets(partitions);
+                if (!partitions.isEmpty()) {
+                    KafkaReader.this.anchorStartOffsets(partitions);
                 }
             }
         });
@@ -221,21 +221,21 @@ public class KafkaReader extends AbstractReader {
         return count;
     }
 
-    private static KafkaConsumer<String, String> createKafkaConsumer(KafkaSource source) {
+    static Properties consumerProperties(KafkaSource source) {
         Properties props = new Properties();
         props.put("bootstrap.servers", source.getBootstrapServer());
         props.put("max.poll.records", source.getBatchSize());
         props.put("group.id", source.getGroup());
         props.put("enable.auto.commit", "false");
         props.put("session.timeout.ms", String.valueOf(Constants.KAFKA_SESSION_TIMEOUT));
-        // Latest starts are anchored during assignment. An expired committed offset must fail.
-        props.put("auto.offset.reset", source.isFromBeginning() ? Constants.KAFKA_EARLIEST_OFFSET : "none");
+        // Assignment anchors new starts. An expired committed offset must fail.
+        props.put("auto.offset.reset", "none");
         props.put("key.deserializer", StringDeserializer.class.getName());
         props.put("value.deserializer", StringDeserializer.class.getName());
-        return new KafkaConsumer<>(props);
+        return props;
     }
 
-    private void anchorLatestOffsets(Collection<TopicPartition> partitions) {
+    private void anchorStartOffsets(Collection<TopicPartition> partitions) {
         Set<TopicPartition> assigned = Set.copyOf(this.dataConsumer.assignment());
         long version = this.assignmentVersion;
         int generation = this.dataConsumer.groupMetadata().generationId();
@@ -246,14 +246,16 @@ public class KafkaReader extends AbstractReader {
             return;
         }
 
-        Map<TopicPartition, Long> ends = this.dataConsumer.endOffsets(missing, OFFSET_TIMEOUT);
+        Map<TopicPartition, Long> offsets = this.source.isFromBeginning() ?
+                                            this.dataConsumer.beginningOffsets(missing, OFFSET_TIMEOUT) :
+                                            this.dataConsumer.endOffsets(missing, OFFSET_TIMEOUT);
         Map<TopicPartition, OffsetAndMetadata> starts = new HashMap<>();
         for (TopicPartition partition : missing) {
-            Long end = ends.get(partition);
-            if (end == null || end < 0L) {
-                throw new LoadException("Kafka did not return a valid latest start offset");
+            Long offset = offsets.get(partition);
+            if (offset == null || offset < 0L) {
+                throw new LoadException("Kafka did not return a valid start offset");
             }
-            starts.put(partition, new OffsetAndMetadata(end));
+            starts.put(partition, new OffsetAndMetadata(offset));
         }
         this.checkStartAssignment(assigned, missing, version, generation);
         // Persist the initial reset position before reading any new records. Restart can then
@@ -268,7 +270,7 @@ public class KafkaReader extends AbstractReader {
         if (Thread.currentThread().isInterrupted() || version != this.assignmentVersion ||
             generation != this.dataConsumer.groupMetadata().generationId() ||
             !assigned.equals(this.dataConsumer.assignment()) || !assigned.containsAll(missing)) {
-            throw new LoadException("Kafka assignment changed before anchoring latest start offsets");
+            throw new LoadException("Kafka assignment changed before anchoring start offsets");
         }
     }
 

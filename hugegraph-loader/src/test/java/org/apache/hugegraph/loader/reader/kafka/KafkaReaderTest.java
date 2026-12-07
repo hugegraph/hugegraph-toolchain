@@ -20,6 +20,7 @@ package org.apache.hugegraph.loader.reader.kafka;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -29,8 +30,11 @@ import org.apache.hugegraph.loader.source.kafka.KafkaSource;
 import org.apache.hugegraph.testutil.Assert;
 import org.apache.kafka.clients.consumer.CommitFailedException;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.MockConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.consumer.OffsetOutOfRangeException;
 import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.common.TopicPartition;
 import org.junit.Test;
@@ -88,17 +92,44 @@ public class KafkaReaderTest {
     }
 
     @Test
-    public void testEarliestDoesNotAnchorLatestOffsets() {
-        try (AssignmentConsumer consumer = new AssignmentConsumer();
-             KafkaReader reader = new KafkaReader(source(true), consumer)) {
+    public void testEarliestAnchorsBeginningForLegacyIterator() {
+        KafkaSource source = source(true);
+        try (AssignmentConsumer consumer = new AssignmentConsumer(source);
+             KafkaReader reader = new KafkaReader(source, consumer)) {
+            consumer.updateBeginningOffsets(Map.of(FIRST, 3L));
             consumer.assignAndNotify(Set.of(FIRST));
-            Assert.assertNull(consumer.committed(Set.of(FIRST)).get(FIRST));
+            Assert.assertEquals(3L, consumer.committed(Set.of(FIRST)).get(FIRST).offset());
+            Assert.assertEquals(Set.of(FIRST), consumer.queriedBeginningOffsets);
+            Assert.assertTrue(consumer.queriedEndOffsets.isEmpty());
+
+            consumer.addRecord(new ConsumerRecord<>("input", 0, 3, null, "{\"id\":3}"));
+            Assert.assertEquals("{\"id\":3}", reader.next().rawLine());
+            Assert.assertEquals(3L, consumer.committed(Set.of(FIRST)).get(FIRST).offset());
+        }
+    }
+
+    @Test
+    public void testExistingEarliestOffsetCannotBeResetAfterRetention() {
+        KafkaSource source = source(true);
+        try (AssignmentConsumer consumer = new AssignmentConsumer(source);
+             KafkaReader reader = new KafkaReader(source, consumer)) {
+            consumer.updateBeginningOffsets(Map.of(FIRST, 8L));
+            consumer.commitSync(Map.of(FIRST, new OffsetAndMetadata(5L)));
+            consumer.assignAndNotify(Set.of(FIRST));
+            consumer.retainedStart = 8L;
+
+            Assert.assertThrows(OffsetOutOfRangeException.class, () -> reader.readWindow(5));
+            Assert.assertThrows(OffsetOutOfRangeException.class, reader::next);
+            Assert.assertEquals(5L, consumer.committed(Set.of(FIRST)).get(FIRST).offset());
+            Assert.assertTrue(consumer.queriedBeginningOffsets.isEmpty());
             Assert.assertTrue(consumer.queriedEndOffsets.isEmpty());
         }
     }
 
     private static KafkaSource source(boolean fromBeginning) {
         KafkaSource source = new KafkaSource();
+        source.setBootstrapServer("localhost:9092");
+        source.setGroup("input-group");
         source.setTopic("input");
         source.setFormat(FileFormat.JSON);
         source.setFromBeginning(fromBeginning);
@@ -109,12 +140,44 @@ public class KafkaReaderTest {
 
         private ConsumerRebalanceListener listener;
         private Set<TopicPartition> queriedEndOffsets = Set.of();
+        private Set<TopicPartition> queriedBeginningOffsets = Set.of();
+        private final OffsetResetStrategy resetStrategy;
+        private long retainedStart = -1L;
         private final Set<TopicPartition> seeks = new HashSet<>();
         private boolean changeAssignmentOnEndLookup;
         private boolean failCommit;
 
         AssignmentConsumer() {
-            super(OffsetResetStrategy.NONE);
+            this(OffsetResetStrategy.NONE);
+        }
+
+        AssignmentConsumer(KafkaSource source) {
+            this(OffsetResetStrategy.valueOf(KafkaReader.consumerProperties(source)
+                                                         .getProperty("auto.offset.reset")
+                                                         .toUpperCase(Locale.ROOT)));
+        }
+
+        private AssignmentConsumer(OffsetResetStrategy resetStrategy) {
+            super(resetStrategy);
+            this.resetStrategy = resetStrategy;
+        }
+
+        @Override
+        public ConsumerRecords<String, String> poll(Duration timeout) {
+            if (this.retainedStart >= 0L && this.position(FIRST) < this.retainedStart) {
+                // MockConsumer does not model the broker rejecting offsets below its retained log.
+                if (this.resetStrategy == OffsetResetStrategy.NONE) {
+                    throw new OffsetOutOfRangeException(Map.of(FIRST, this.position(FIRST)));
+                }
+                this.seek(FIRST, this.retainedStart);
+            }
+            return super.poll(timeout);
+        }
+
+        @Override
+        public Map<TopicPartition, Long> beginningOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+            this.queriedBeginningOffsets = Set.copyOf(partitions);
+            return super.beginningOffsets(partitions, timeout);
         }
 
         @Override
