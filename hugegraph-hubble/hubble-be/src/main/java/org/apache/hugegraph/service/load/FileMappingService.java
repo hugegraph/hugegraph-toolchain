@@ -36,9 +36,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.function.LongConsumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.apache.commons.io.FileUtils;
@@ -75,6 +77,12 @@ public class FileMappingService {
     public static final String CONN_PREIFX = "graph-connection-";
     public static final String JOB_PREIFX = "job-";
     public static final String FILE_PREIFX = "file-mapping-";
+    // User upload names cannot contain consecutive dots.
+    public static final String UPLOAD_ATTEMPT_PREFIX = ".upload..";
+    private static final Pattern UPLOAD_ATTEMPT = Pattern.compile(
+            Pattern.quote(UPLOAD_ATTEMPT_PREFIX) +
+            "[1-9][0-9]*-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    private static final Pattern UPLOAD_JOB = Pattern.compile(JOB_PREIFX + "[1-9][0-9]*");
 
     private static final String PART_CLEANUP_MARKER = "..upload-parts";
     private static final String TOKEN_SUFFIX_CHARS =
@@ -160,6 +168,32 @@ public class FileMappingService {
     public void save(FileMapping mapping) {
         if (this.mapper.insert(mapping) != 1) {
             throw new InternalException("entity.insert.failed", mapping);
+        }
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void saveFreshUpload(FileMapping mapping) {
+        // Keep the temporary path private to this transaction until the owned directory exists.
+        this.save(mapping);
+        Path path = Path.of(mapping.getPath());
+        mapping.setPath(path.resolveSibling(UPLOAD_ATTEMPT_PREFIX + mapping.getId() + "-" + UUID.randomUUID())
+                            .toString());
+        Path directory = this.generatedUploadDirectory(mapping);
+        try {
+            Files.createDirectory(directory);
+        } catch (IOException failure) {
+            throw new InternalException("Failed to reserve upload directory '%s'", failure, directory);
+        }
+        try {
+            this.update(mapping);
+        } catch (RuntimeException | Error failure) {
+            try {
+                // This request created the directory and can only remove it while it is empty.
+                Files.deleteIfExists(directory);
+            } catch (IOException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
         }
     }
 
@@ -387,6 +421,11 @@ public class FileMappingService {
     }
 
     public void deleteDiskFile(FileMapping mapping) {
+        Path attempt = this.generatedUploadDirectory(mapping);
+        if (attempt != null) {
+            this.deletePathIfExists(attempt.toFile(), mapping.getId());
+            return;
+        }
         File file = this.requirePathUnderUploadRoot(mapping.getPath());
         File parent = file.getParentFile();
         if (file.isDirectory() || parent == null) {
@@ -493,6 +532,56 @@ public class FileMappingService {
         return orphans;
     }
 
+    private boolean isMultipartUploadDirectory(Path root, Path directory, FileMapping mapping) {
+        if (directory == null || !directory.startsWith(root) || root.relativize(directory).getNameCount() != 3 ||
+            mapping.getName() == null) {
+            return false;
+        }
+        Path connection = root.resolve(CONN_PREIFX + mapping.getGraphSpace() + "-" + mapping.getGraph());
+        Path job = directory.getParent();
+        String name = directory.getFileName().toString();
+        if (!job.getParent().equals(connection)) {
+            return false;
+        }
+        boolean sameJob = job.getFileName().toString().equals(JOB_PREIFX + mapping.getJobId());
+        if (!name.startsWith(UPLOAD_ATTEMPT_PREFIX)) {
+            return sameJob && name.equals(mapping.getName());
+        }
+        // Detach stores -id as jobId, preserving the mapping's identity for deferred cleanup.
+        Integer id = mapping.getId();
+        boolean detached = id != null && Integer.valueOf(-id).equals(mapping.getJobId());
+        return id != null && name.startsWith(UPLOAD_ATTEMPT_PREFIX + id + "-") &&
+               UPLOAD_ATTEMPT.matcher(name).matches() &&
+               (sameJob || detached && UPLOAD_JOB.matcher(job.getFileName().toString()).matches());
+    }
+
+    private Path generatedUploadDirectory(FileMapping mapping) {
+        Path path = Path.of(mapping.getPath()).toAbsolutePath().normalize();
+        Path directory = path;
+        if (path.getFileName() == null || !path.getFileName().toString().startsWith(UPLOAD_ATTEMPT_PREFIX)) {
+            directory = path.getParent();
+            if (directory == null || directory.getFileName() == null ||
+                !directory.getFileName().toString().startsWith(UPLOAD_ATTEMPT_PREFIX)) {
+                return null;
+            }
+        }
+        Path root = Path.of(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).toAbsolutePath().normalize();
+        if (!UPLOAD_ATTEMPT.matcher(directory.getFileName().toString()).matches() ||
+            !this.isMultipartUploadDirectory(root, directory, mapping) ||
+            (!path.equals(directory) && !path.getFileName().toString().equals(mapping.getName()))) {
+            throw new InternalException("Invalid upload directory for mapping %s", mapping.getId());
+        }
+
+        Path resolved = this.uploadRootPath();
+        for (Path component : root.relativize(directory)) {
+            resolved = resolved.resolve(component);
+            if (Files.isSymbolicLink(resolved)) {
+                throw new InternalException("Invalid upload directory for mapping %s", mapping.getId());
+            }
+        }
+        return resolved;
+    }
+
     private void recoverCommittedParts(FileMapping mapping) {
         if (mapping.getFileStatus() != FileMappingStatus.COMPLETED || mapping.getPath() == null ||
             mapping.getName() == null) {
@@ -501,10 +590,8 @@ public class FileMappingService {
         try {
             Path root = Path.of(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).toAbsolutePath().normalize();
             Path path = Path.of(mapping.getPath()).toAbsolutePath().normalize();
-            Path expected = root.resolve(CONN_PREIFX + mapping.getGraphSpace() + "-" + mapping.getGraph())
-                                .resolve(JOB_PREIFX + mapping.getJobId())
-                                .resolve(mapping.getName()).resolve(mapping.getName());
-            if (!path.equals(expected) || !path.startsWith(root) || root.relativize(path).getNameCount() != 4 ||
+            if (!path.getFileName().toString().equals(mapping.getName()) ||
+                !this.isMultipartUploadDirectory(root, path.getParent(), mapping) ||
                 !Files.isRegularFile(path.resolveSibling(PART_CLEANUP_MARKER), LinkOption.NOFOLLOW_LINKS)) {
                 return;
             }
@@ -622,9 +709,14 @@ public class FileMappingService {
     private void deleteUnfinishedMapping(FileMapping mapping) {
         String filePath = mapping.getPath();
         try {
-            File file = this.requirePathUnderUploadRoot(filePath);
-            if (file.exists()) {
-                FileUtils.forceDelete(file);
+            Path attempt = this.generatedUploadDirectory(mapping);
+            if (attempt != null) {
+                this.deletePathIfExists(attempt.toFile(), mapping.getId());
+            } else {
+                File file = this.requirePathUnderUploadRoot(filePath);
+                if (file.exists()) {
+                    FileUtils.forceDelete(file);
+                }
             }
         } catch (IOException e) {
             log.warn("Failed to delete expired uploading file {}",

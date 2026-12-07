@@ -491,6 +491,108 @@ public class JobAdmissionIntegrationTest {
     }
 
     @Test
+    public void testUploadRetryUsesFreshDirectoryAndLeavesOrphanUntouched() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "interrupted.csv";
+        Path orphan = this.uploads.resolve("graph-connection-DEFAULT-hugegraph")
+                                 .resolve("job-" + job.getId()).resolve(name);
+        Files.createDirectories(orphan);
+        Path oldPart = orphan.resolve(name + "-0");
+        Files.writeString(oldPart, "orphaned bytes");
+        String token = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+
+        MockMultipartFile first = new MockMultipartFile("file", name, "text/csv", "name\n".getBytes());
+        controller.upload("DEFAULT", "hugegraph", job.getId(), first, name, 12L, token, 2, 0);
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Path allocated = Path.of(pending.getPath());
+        Assert.assertEquals(12L, pending.getTotalSize());
+        Assert.assertTrue(allocated.getFileName().toString()
+                                   .startsWith(FileMappingService.UPLOAD_ATTEMPT_PREFIX + pending.getId() + "-"));
+        Assert.assertFalse(Files.isSameFile(orphan, allocated));
+        Assert.assertEquals("name\n", Files.readString(allocated.resolve(name + "-0")));
+        Assert.assertEquals("orphaned bytes", Files.readString(oldPart));
+
+        MockMultipartFile second = new MockMultipartFile("file", name, "text/csv", "person\n".getBytes());
+        controller.upload("DEFAULT", "hugegraph", job.getId(), second, name, null, token, 2, 1);
+        FileMapping completed = this.mappings.get(pending.getId());
+        Assert.assertEquals(FileMappingStatus.COMPLETED, completed.getFileStatus());
+        Assert.assertEquals(allocated.resolve(name), Path.of(completed.getPath()));
+        Assert.assertEquals("name\nperson\n", Files.readString(allocated.resolve(name)));
+
+        Path recoveredPart = allocated.resolve(name + "-0");
+        Path marker = allocated.resolve("..upload-parts");
+        Files.writeString(recoveredPart, "name\n");
+        Files.createFile(marker);
+        this.mappings.deleteOrphanedJobFiles();
+        Assert.assertFalse(Files.exists(recoveredPart));
+        Assert.assertFalse(Files.exists(marker));
+        Assert.assertEquals("orphaned bytes", Files.readString(oldPart));
+
+        FileMapping reference = this.seed();
+        reference.setName(name);
+        reference.setPath(completed.getPath());
+        this.mappings.update(reference);
+        this.mappings.detachFromJob(reference.getId(), reference.getJobId());
+        this.mappings.deleteOrphanedJobFiles();
+        Assert.assertEquals("name\nperson\n", Files.readString(allocated.resolve(name)));
+
+        this.mappings.detachFromJob(pending.getId(), job.getId());
+        this.mappings.deleteOrphanedJobFiles();
+        Assert.assertFalse(Files.exists(allocated));
+        Assert.assertTrue(this.mappings.get(pending.getId()) == null);
+        Assert.assertEquals("orphaned bytes", Files.readString(oldPart));
+    }
+
+    @Test
+    public void testFreshUploadRollsBackMappingAndRemovesOnlyItsDirectory() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "interrupted.csv";
+        Path jobDirectory = this.uploads.resolve("graph-connection-DEFAULT-hugegraph").resolve("job-" + job.getId());
+        Path orphan = Files.createDirectories(jobDirectory.resolve(name));
+        Files.writeString(orphan.resolve("unowned"), "keep it");
+        String token = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        this.jdbc.execute("ALTER TABLE file_mapping ADD CONSTRAINT reject_new_upload CHECK (path NOT LIKE '%.upload..%')");
+        try {
+            Assert.assertThrows(RuntimeException.class, () -> controller.upload("DEFAULT", "hugegraph", job.getId(),
+                    this.file(name), name, 20L, token, 2, 0));
+            Assert.assertTrue(this.mappings.listByJob(job.getId()).isEmpty());
+            try (var directories = Files.list(jobDirectory)) {
+                Assert.assertEquals(List.of(orphan), directories.toList());
+            }
+            Assert.assertEquals("keep it", Files.readString(orphan.resolve("unowned")));
+        } finally {
+            this.jdbc.execute("ALTER TABLE file_mapping DROP CONSTRAINT reject_new_upload");
+        }
+    }
+
+    @Test
+    public void testExpiredRetryRemovesItsFreshDirectoryOnly() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "expired.csv";
+        Path orphan = this.uploads.resolve("graph-connection-DEFAULT-hugegraph")
+                                 .resolve("job-" + job.getId()).resolve(name);
+        Files.createDirectories(orphan);
+        String token = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        controller.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, 20L, token, 2, 0);
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Path allocated = Path.of(pending.getPath());
+        Assert.assertFalse(Files.isSameFile(orphan, allocated));
+        pending.setUpdateTime(new Date(System.currentTimeMillis() - 10000));
+        this.mappings.update(pending);
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_MAX_TIME_CONSUMING)).thenReturn(1L);
+
+        GateMappingService target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(this.mappings);
+        target.deleteUnfinishedFile();
+
+        Assert.assertFalse(Files.exists(allocated));
+        Assert.assertTrue(Files.isDirectory(orphan));
+        Assert.assertTrue(this.mappings.get(pending.getId()) == null);
+    }
+
+    @Test
     public void testFailedMappingInsertRemovesOnlyItsNewEmptyPartDirectory() throws Exception {
         JobManager job = this.seedJob();
         FileUploadController controller = this.uploadController();

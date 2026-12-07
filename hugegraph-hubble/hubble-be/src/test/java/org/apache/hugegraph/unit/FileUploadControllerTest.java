@@ -205,9 +205,10 @@ public class FileUploadControllerTest {
                .thenAnswer(call -> pathValidator.requirePathUnderUploadRoot(call.getArgument(0)));
         JobManagerService jobService = Mockito.mock(JobManagerService.class);
         JobManager job = JobManager.builder().id(1).jobSize(20L).build();
+        Path registeredPath = uploadRoot.resolve("registered-upload");
         FileMapping existing = new FileMapping("DEFAULT", "hugegraph",
                                                "data.csv",
-                                               "upload/old.csv");
+                                               registeredPath.toString());
         existing.setId(2);
         existing.setJobId(1);
         existing.setTotalSize(5L);
@@ -228,8 +229,9 @@ public class FileUploadControllerTest {
                                                       uploadPath.toString(), 10L);
 
         Assert.assertEquals(existing, mapping);
-        Assert.assertEquals(uploadPath.toString(), mapping.getPath());
-        Assert.assertTrue(Files.isDirectory(uploadPath));
+        Assert.assertEquals(registeredPath.toString(), mapping.getPath());
+        Assert.assertTrue(Files.isDirectory(registeredPath));
+        Assert.assertFalse(Files.exists(uploadPath));
         Assert.assertEquals(10L, mapping.getTotalSize());
         Assert.assertEquals(FileMappingStatus.UPLOADING,
                             mapping.getFileStatus());
@@ -276,13 +278,17 @@ public class FileUploadControllerTest {
         }
         // One quota scan per chunk and one physical alias scan for the first chunk.
         Mockito.verify(service, Mockito.times(4)).listByJob(1);
-        Mockito.verify(service, Mockito.times(6))
-               .requirePathUnderUploadRoot(Mockito.anyString());
         Mockito.verify(service).requirePathUnderUploadRoot(otherPath.toString());
         Path outsidePath = uploadRoot.getParent().resolve("outside.csv");
-        Assert.assertThrows(InternalException.class, () ->
-                this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
-                                        "data.csv", outsidePath.toString(), 10L));
+        FileMapping registered = mappings.get(1);
+        registered.setPath(outsidePath.toString());
+        try {
+            Assert.assertThrows(InternalException.class, () ->
+                    this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
+                                            "data.csv", uploadPath.toString(), 10L));
+        } finally {
+            registered.setPath(uploadPath.toString());
+        }
         Assert.assertEquals(15L, service.tryMergePartFiles(uploadPath.toString(), "data.csv", 3,
                                                          size -> Assert.assertEquals(15L, size)).size());
         Assert.assertEquals("part0part1part2", Files.readString(uploadPath.resolve("data.csv")));
