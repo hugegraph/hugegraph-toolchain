@@ -93,6 +93,7 @@ public final class HugeGraphLoader {
     private final LoadMapping mapping;
     private final TaskManager manager;
     private final LoadOptions options;
+    private final Object readLimitLock = new Object();
     private final Thread shutdownHook;
     private volatile boolean loadStarted;
     private final boolean saveProgress;
@@ -752,6 +753,9 @@ public final class HugeGraphLoader {
             LOG.info("waiting for loading finish {}", loadTasks.size());
             CompletableFuture.allOf(loadTasks.toArray(new CompletableFuture[0]))
                              .join();
+            if (this.reachedMaxReadLines()) {
+                this.context.stopLoadingAtReadLimit();
+            }
         } catch (CompletionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtimeException) {
@@ -775,12 +779,12 @@ public final class HugeGraphLoader {
     private CompletableFuture<Void> asyncLoadStruct(
             InputStruct struct, InputReader reader, ExecutorService service) {
         return CompletableFuture.runAsync(() -> {
-            try {
+            try (reader) {
                 this.loadStruct(struct, reader);
-            } catch (Throwable t) {
-                throw t;
-            } finally {
-                reader.close();
+            } catch (RuntimeException | Error failure) {
+                // Unblock the other inputs before waiting for the group of readers.
+                this.context.failLoading(failure);
+                throw failure;
             }
         }, service);
     }
@@ -807,30 +811,12 @@ public final class HugeGraphLoader {
             if (this.context.stopped()) {
                 break;
             }
-            try {
-                // Read next line from data source
-                if (reader.hasNext()) {
-                    Line next = reader.next();
-                    // If the data source is kafka, there may be cases where the fetched
-                    // data is null
-                    if (next != null) {
-                        lines.add(next);
-                        metrics.increaseReadSuccess();
-                    }
-                } else {
-                    finished = true;
-                }
-            } catch (ReadException e) {
-                metrics.increaseReadFailure();
-                this.handleReadFailure(struct, e);
-            }
+            boolean exhausted = !this.readLineWithinLimit(struct, reader, metrics, lines);
             // If read max allowed lines, stop loading
             boolean reachedMaxReadLines = this.reachedMaxReadLines();
-            if (reachedMaxReadLines) {
-                finished = true;
-            }
+            finished = exhausted || reachedMaxReadLines;
             if (lines.size() >= batchSize ||
-                // Force commit within 5s, mainly affects kafka data source
+                // Flush a nonempty buffer even if reads are slow.
                 (lines.size() > 0 &&
                  System.currentTimeMillis() > batchStartTime + 5000) ||
                 finished) {
@@ -840,13 +826,10 @@ public final class HugeGraphLoader {
                 }
                 // Confirm offset to avoid lost records
                 reader.confirmOffset();
-                this.context.newProgress().markLoaded(struct, reader, finished);
+                boolean fullyRead = exhausted && !reachedMaxReadLines && !this.context.stopped();
+                this.context.newProgress().markLoaded(struct, reader, fullyRead);
 
                 this.handleParseFailure();
-                if (reachedMaxReadLines) {
-                    LOG.warn("Read lines exceed limit, stopped loading tasks");
-                    this.context.stopLoadingAtReadLimit();
-                }
                 lines = new ArrayList<>(batchSize);
                 batchStartTime = System.currentTimeMillis();
             }
@@ -856,32 +839,47 @@ public final class HugeGraphLoader {
         LOG.info("Finish loading '{}'", struct);
     }
 
+    private boolean readLineWithinLimit(InputStruct struct, InputReader reader, LoadMetrics metrics,
+                                        List<Line> lines) {
+        if (this.options.maxReadLines == Constants.NO_LIMIT) {
+            return this.readLine(struct, reader, metrics, lines);
+        }
+        synchronized (this.readLimitLock) {
+            return !this.context.stopped() && !this.reachedMaxReadLines() &&
+                   this.readLine(struct, reader, metrics, lines);
+        }
+    }
+
+    private boolean readLine(InputStruct struct, InputReader reader, LoadMetrics metrics, List<Line> lines) {
+        try {
+            if (!reader.hasNext()) {
+                return false;
+            }
+            Line next = reader.next();
+            if (next != null) {
+                lines.add(next);
+                metrics.increaseReadSuccess();
+            }
+        } catch (ReadException e) {
+            metrics.increaseReadFailure();
+            this.handleReadFailure(struct, e);
+        }
+        return true;
+    }
+
     private void loadKafkaStruct(InputStruct struct, KafkaReader reader) {
         LoadMetrics metrics = this.context.summary().metrics(struct);
         ParseTaskBuilder builder = new ParseTaskBuilder(this.context, struct);
         metrics.startInFlight();
         try {
             while (!this.context.stopped() && reader.hasNext()) {
-                long maximum = this.options.maxReadLines;
-                long remaining = maximum == -1L ? Long.MAX_VALUE :
-                                 maximum - this.context.summary().totalReadLines();
-                if (remaining <= 0) {
-                    this.context.stopLoadingAtReadLimit();
+                KafkaReader.Window window = this.readKafkaWindowWithinLimit(struct, reader, metrics);
+                if (window == null) {
                     return;
-                }
-
-                KafkaReader.Window window;
-                try {
-                    window = reader.readWindow(remaining);
-                } catch (ReadException e) {
-                    metrics.increaseReadFailure();
-                    this.handleReadFailure(struct, e);
-                    throw e;
                 }
                 if (window.lines().isEmpty()) {
                     continue;
                 }
-                metrics.plusReadSuccess(window.lines().size());
                 List<CompletableFuture<Boolean>> writes = new ArrayList<>();
                 for (ParseTask task : builder.build(window.lines())) {
                     long failures = metrics.parseFailure(task.mapping());
@@ -898,6 +896,35 @@ public final class HugeGraphLoader {
             }
         } finally {
             metrics.stopInFlight();
+        }
+    }
+
+    private KafkaReader.Window readKafkaWindowWithinLimit(InputStruct struct, KafkaReader reader,
+                                                           LoadMetrics metrics) {
+        if (this.options.maxReadLines == Constants.NO_LIMIT) {
+            return this.readKafkaWindow(struct, reader, metrics);
+        }
+        // File reads and Kafka polls share the same budget.
+        synchronized (this.readLimitLock) {
+            return this.readKafkaWindow(struct, reader, metrics);
+        }
+    }
+
+    private KafkaReader.Window readKafkaWindow(InputStruct struct, KafkaReader reader, LoadMetrics metrics) {
+        long maximum = this.options.maxReadLines;
+        long remaining = maximum == Constants.NO_LIMIT ? Long.MAX_VALUE :
+                         maximum - this.context.summary().totalReadLines();
+        if (remaining <= 0L || this.context.stopped()) {
+            return null;
+        }
+        try {
+            KafkaReader.Window window = reader.readWindow(remaining);
+            metrics.plusReadSuccess(window.lines().size());
+            return window;
+        } catch (ReadException e) {
+            metrics.increaseReadFailure();
+            this.handleReadFailure(struct, e);
+            throw e;
         }
     }
 
