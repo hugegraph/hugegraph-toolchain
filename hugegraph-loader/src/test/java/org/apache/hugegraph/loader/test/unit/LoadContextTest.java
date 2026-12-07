@@ -21,6 +21,7 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.StringWriter;
@@ -28,15 +29,19 @@ import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
+import java.util.zip.GZIPInputStream;
 
 import org.apache.hugegraph.driver.GraphsManager;
 import org.apache.hugegraph.driver.HugeClient;
@@ -56,6 +61,7 @@ import org.apache.hugegraph.loader.failure.FailWriter;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
+import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
@@ -891,6 +897,109 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testIncrementalCsvResumesAfterFiniteLimit() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path source = this.folder.newFile("people.csv").toPath();
+            Files.write(source, List.of("id", "a", "b", "c", "d"));
+            Path mapping = this.folder.newFile("people.json").toPath();
+            writePersonCsvMapping(mapping, source);
+
+            LoadOptions options = finiteCsvOptions(server, mapping);
+            this.loadCsv(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            InputProgress firstCheckpoint = LoadProgress.parse(options).get("people");
+
+            options.maxReadLines = -1;
+            this.loadCsv(options);
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertNotNull(firstCheckpoint);
+            Assert.assertTrue(firstCheckpoint.loadedItems().isEmpty());
+            Assert.assertTrue(firstCheckpoint.loadingItem("people.csv").offset() > 0L);
+        }
+    }
+
+    @Test
+    public void testIncrementalSplitCsvDoesNotSkipEdgePrefix() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path source = this.folder.newFile("mixed.csv").toPath();
+            Files.write(source, List.of("id,src,dst", "a,a,a", "b,b,a", "c,c,a", "d,d,a"));
+            Path mapping = this.folder.newFile("mixed.json").toPath();
+            Files.writeString(mapping, JsonUtil.toJson(Map.of(
+                    "version", "2.0", "structs", List.of(Map.of(
+                            "id", "mixed", "input", Map.of("type", "FILE", "path", source.toString()),
+                            "vertices", List.of(Map.of("label", "person", "id", "id",
+                                                       "ignored", List.of("src", "dst"))),
+                            "edges", List.of(Map.of("label", "knows", "source", List.of("src"),
+                                                    "target", List.of("dst"), "ignored", List.of("id"))))))));
+
+            LoadOptions options = finiteCsvOptions(server, mapping);
+            options.checkVertex = true;
+            this.loadCsv(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            Assert.assertTrue(server.submittedEdgeIds.isEmpty());
+            InputProgress firstCheckpoint = LoadProgress.parse(options).get("mixed");
+
+            options.maxReadLines = -1;
+            this.loadCsv(options);
+            Assert.assertEquals(List.of("a->a", "b->a", "c->a", "d->a"), List.copyOf(server.submittedEdgeIds));
+            Assert.assertNull(firstCheckpoint);
+        }
+    }
+
+    @Test
+    public void testFiniteCsvDoesNotKeepPartialCheckpointAfterWriteFailure() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            server.rejectVertices = true;
+            Path source = this.folder.newFile("rejected.csv").toPath();
+            Files.write(source, List.of("id", "a", "b", "c"));
+            Path mapping = this.folder.newFile("rejected.json").toPath();
+            writePersonCsvMapping(mapping, source);
+            LoadOptions options = finiteCsvOptions(server, mapping);
+            options.retryTimes = 0;
+            options.batchFailureFallback = false;
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+            try {
+                Assert.assertFalse(loader.load());
+            } finally {
+                loader.shutdown();
+            }
+            Assert.assertNull(LoadProgress.parse(options).get("people"));
+        }
+    }
+
+    private static void writePersonCsvMapping(Path mapping, Path source) throws IOException {
+        Files.writeString(mapping, JsonUtil.toJson(Map.of(
+                "version", "2.0", "structs", List.of(Map.of(
+                        "id", "people", "input", Map.of("type", "FILE", "path", source.toString()),
+                        "vertices", List.of(Map.of("label", "person", "id", "id")))))));
+    }
+
+    private static LoadOptions finiteCsvOptions(ModeServer server, Path mapping) {
+        LoadOptions options = new LoadOptions();
+        options.host = "127.0.0.1";
+        options.port = server.server.getAddress().getPort();
+        options.file = mapping.toString();
+        options.incrementalMode = true;
+        options.testMode = true;
+        options.printProgress = false;
+        options.parseThreads = 1;
+        options.batchInsertThreads = 1;
+        options.batchSize = 2;
+        options.maxReadLines = 2;
+        return options;
+    }
+
+    private void loadCsv(LoadOptions options) {
+        HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+        try {
+            Assert.assertTrue(loader.load());
+        } finally {
+            loader.shutdown();
+        }
+    }
+
+    @Test
     public void testUnstartedShutdownPreservesCheckpoint() throws Exception {
         try (ModeServer server = new ModeServer()) {
             LoadOptions options = new LoadOptions();
@@ -1248,6 +1357,9 @@ public class LoadContextTest {
 
         private final HttpServer server;
         private volatile GraphMode mode = GraphMode.LOADING;
+        private final List<String> submittedVertexIds = Collections.synchronizedList(new ArrayList<>());
+        private final List<String> submittedEdgeIds = Collections.synchronizedList(new ArrayList<>());
+        private volatile boolean rejectVertices;
         private volatile String failure;
         private volatile String readFailure;
         private volatile boolean dropModeResponse;
@@ -1322,6 +1434,40 @@ public class LoadContextTest {
                         } else {
                             response = JsonUtil.toJson(Collections.singletonMap("mode", this.mode.name()));
                         }
+                    }
+                } else if (path.endsWith("/schema/propertykeys")) {
+                    response = "{\"propertykeys\":[]}";
+                } else if (path.endsWith("/schema/edgelabels")) {
+                    response = "{\"edgelabels\":[{\"id\":2,\"name\":\"knows\",\"frequency\":\"SINGLE\"," +
+                               "\"links\":[{\"person\":\"person\"}]}]}";
+                } else if (path.endsWith("/schema/vertexlabels")) {
+                    response = "{\"vertexlabels\":[{\"id\":1,\"name\":\"person\"," +
+                               "\"id_strategy\":\"CUSTOMIZE_STRING\"}]}";
+                } else if (path.endsWith("/graph/vertices/batch") && exchange.getRequestMethod().equals("POST")) {
+                    try (InputStream data = new GZIPInputStream(exchange.getRequestBody())) {
+                        List<?> vertices = JsonUtil.fromJson(new String(data.readAllBytes(), StandardCharsets.UTF_8),
+                                                            List.class);
+                        List<String> ids = vertices.stream().map(row -> (String) ((Map<?, ?>) row).get("id")).toList();
+                        if (this.rejectVertices) {
+                            status = 400;
+                            response = "{\"exception\":\"java.lang.IllegalArgumentException\",\"message\":\"Rejected\"}";
+                        } else {
+                            this.submittedVertexIds.addAll(ids);
+                            status = 201;
+                            response = JsonUtil.toJson(ids);
+                        }
+                    }
+                } else if (path.endsWith("/graph/edges/batch") && exchange.getRequestMethod().equals("POST")) {
+                    try (InputStream data = new GZIPInputStream(exchange.getRequestBody())) {
+                        List<?> edges = JsonUtil.fromJson(new String(data.readAllBytes(), StandardCharsets.UTF_8),
+                                                         List.class);
+                        List<String> ids = edges.stream().map(row -> {
+                            Map<?, ?> edge = (Map<?, ?>) row;
+                            return edge.get("outV") + "->" + edge.get("inV");
+                        }).toList();
+                        this.submittedEdgeIds.addAll(ids);
+                        status = 201;
+                        response = JsonUtil.toJson(ids);
                     }
                 } else {
                     status = 404;

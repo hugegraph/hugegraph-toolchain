@@ -72,6 +72,7 @@ import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.reader.file.LocalFileReader;
 import org.apache.hugegraph.loader.reader.kafka.KafkaReader;
 import org.apache.hugegraph.loader.reader.kafka.KafkaReader.PolledWindow;
 import org.apache.hugegraph.loader.reader.line.Line;
@@ -615,17 +616,16 @@ public final class HugeGraphLoader {
         summary.initMetrics(this.mapping);
 
         summary.startTotalTimer();
+        boolean keepPartialProgress = false;
         try {
-            if (!options.failureMode) {
-                // Load normal data from user supplied input structs
-                this.loadInputs(this.mapping.structs());
-            } else {
-                // Load failure data from generated input structs
-                this.loadInputs(this.mapping.structsForFailure(options));
-            }
-            // Waiting for async worker threads finish
+            List<InputStruct> inputs = options.failureMode ? this.mapping.structsForFailure(options) :
+                                      this.mapping.structs();
+            boolean singleLocalFile = this.loadInputs(inputs);
             this.manager.waitFinished();
+            keepPartialProgress = singleLocalFile && options.incrementalMode && !options.failureMode &&
+                                  !options.dryRun && this.context.stoppedAtReadLimit() && this.context.noError();
         } finally {
+            this.cleanupEmptyProgress(keepPartialProgress);
             summary.calculateTotalTime(ElemType.VERTEX);
             summary.calculateTotalTime(ElemType.EDGE);
             summary.stopTotalTimer();
@@ -633,21 +633,20 @@ public final class HugeGraphLoader {
         Printer.printFinalProgress(this.context);
     }
 
-    private void loadInputs(List<InputStruct> structs) {
+    private boolean loadInputs(List<InputStruct> structs) {
         if (this.context.options().checkVertex) {
             LOG.info("Forced to load vertices before edges since set " +
                      "option check-vertex=true");
             SplitInputStructs split = this.splitStructs(structs);
             // Load all vertex structs
             this.loadStructs(split.vertexInputStructs);
-            // Wait all vertex load tasks finished
+            // Point and edge passes reuse the same input checkpoint key.
+            this.cleanupEmptyProgress(false);
             this.manager.waitFinished("vertex insert tasks");
-            // Load all edge structs
             this.loadStructs(split.edgeInputStructs);
-        } else {
-            // Load vertex and edge structs concurrent in the same input
-            this.loadStructs(structs);
+            return false;
         }
+        return this.loadStructs(structs);
     }
 
     private List<InputTaskItem> prepareTaskItems(List<InputStruct> structs,
@@ -718,10 +717,10 @@ public final class HugeGraphLoader {
         return tasks;
     }
 
-    private void loadStructs(List<InputStruct> structs) {
+    private boolean loadStructs(List<InputStruct> structs) {
         int parseThreads = this.context.options().parseThreads;
         if (structs.size() == 0) {
-            return;
+            return false;
         }
 
         boolean scatter = this.context.options().scatterSources;
@@ -739,7 +738,7 @@ public final class HugeGraphLoader {
 
             if (taskItems.isEmpty()) {
                 LOG.info("No tasks to execute after filtering");
-                return;
+                return false;
             }
 
             for (InputTaskItem item : taskItems) {
@@ -757,6 +756,7 @@ public final class HugeGraphLoader {
             if (this.reachedMaxReadLines()) {
                 this.context.stopLoadingAtReadLimit();
             }
+            return taskItems.size() == 1 && taskItems.get(0).reader instanceof LocalFileReader;
         } catch (CompletionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtimeException) {
@@ -769,7 +769,6 @@ public final class HugeGraphLoader {
             }
         } finally {
             // Shutdown service
-            cleanupEmptyProgress();
             if (loadService != null) {
                 loadService.shutdownNow();
             }
@@ -1106,9 +1105,10 @@ public final class HugeGraphLoader {
         return false;
     }
 
-    private void cleanupEmptyProgress() {
+    private void cleanupEmptyProgress(boolean keepPartialProgress) {
         Map<String, InputProgress> inputProgressMap = this.context.newProgress().inputProgress();
-        inputProgressMap.entrySet().removeIf(entry -> entry.getValue().loadedItems().isEmpty());
+        inputProgressMap.values().removeIf(progress -> progress.loadedItems().isEmpty() &&
+                                                       (!keepPartialProgress || progress.loadingItems().isEmpty()));
     }
 
     private static class SplitInputStructs {
