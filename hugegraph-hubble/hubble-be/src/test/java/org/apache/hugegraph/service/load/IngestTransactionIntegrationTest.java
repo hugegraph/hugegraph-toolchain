@@ -738,6 +738,15 @@ public class IngestTransactionIntegrationTest {
 
     @Test
     public void testPausedLegacyChildCanResumeAfterExecutorRejection() throws Exception {
+        this.assertPausedLegacyChildCanResumeAfterExecutorRejection(false);
+    }
+
+    @Test
+    public void testPausedLegacyChildCanResumeAfterRejectedStatusWriteRecovers() throws Exception {
+        this.assertPausedLegacyChildCanResumeAfterExecutorRejection(true);
+    }
+
+    private void assertPausedLegacyChildCanResumeAfterExecutorRejection(boolean rejectStatusWrite) throws Exception {
         JobManager job = this.saveLegacyJob();
         Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
         FileMapping mapping = this.persistedNativeMapping(job.getId(), "resume.csv",
@@ -756,11 +765,30 @@ public class IngestTransactionIntegrationTest {
             Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
 
             this.executor.rejectAt(2);
-            Assert.assertThrows(ServletException.class,
-                    () -> mvc.perform(post(endpoint + "/resume").param("task_id", taskId)
-                                     .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")),
-                    failure -> Assert.assertTrue(failure.getCause() instanceof
-                                                 org.springframework.core.task.TaskRejectedException));
+            if (rejectStatusWrite) {
+                this.executor.onDispatch(ignored -> this.jdbc.execute(
+                        "ALTER TABLE load_task ADD CONSTRAINT reject_paused_marker CHECK (load_status <> " +
+                        LoadStatus.PAUSED.getValue() + ")"));
+            }
+            try {
+                Assert.assertThrows(ServletException.class,
+                        () -> mvc.perform(post(endpoint + "/resume").param("task_id", taskId)
+                                         .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")),
+                        failure -> Assert.assertTrue(failure.getCause() instanceof
+                                                     org.springframework.core.task.TaskRejectedException));
+                if (rejectStatusWrite) {
+                    LoadTask read = this.taskService.get(child.getId());
+                    Assert.assertEquals(LoadStatus.RUNNING, read.getStatus());
+                    this.taskService.presentDispatchStatus(read);
+                    Assert.assertEquals(LoadStatus.PAUSED, read.getStatus());
+                }
+            } finally {
+                if (rejectStatusWrite) {
+                    this.executor.onDispatch(ignored -> {});
+                    this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT IF EXISTS reject_paused_marker");
+                    this.taskService.retryDispatchFailure();
+                }
+            }
             Assert.assertEquals(2, this.executor.executions());
             Mockito.verify(loaders.constructed().get(1)).shutdown();
             Assert.assertNull(this.taskService.retainedTask(child.getId()));

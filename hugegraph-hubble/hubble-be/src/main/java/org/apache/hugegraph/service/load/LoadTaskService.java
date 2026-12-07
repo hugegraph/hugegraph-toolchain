@@ -354,8 +354,9 @@ public class LoadTaskService {
 
     public void presentDispatchStatus(LoadTask task) {
         // Only presentation callers use the overlay, after reading an authorized row.
-        if (task.getStatus().inRunning() && this.pendingDispatchFailures.containsKey(task.getId())) {
-            task.setStatus(LoadStatus.FAILED);
+        AcceptedRun pending = this.pendingDispatchFailures.get(task.getId());
+        if (task.getStatus().inRunning() && pending != null) {
+            task.setStatus(pending.task.getStatus());
         }
     }
 
