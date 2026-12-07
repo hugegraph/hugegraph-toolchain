@@ -31,6 +31,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -176,6 +177,60 @@ public class TaskManagerTest {
             Assert.assertTrue(context.noError());
         } finally {
             taskManager.shutdown();
+        }
+    }
+
+    @Test
+    public void testAcknowledgementWaitsForSuccessfulFallback() throws Exception {
+        assertFallbackAcknowledgement(false);
+    }
+
+    @Test
+    public void testAcknowledgementWaitsForFailedFallback() throws Exception {
+        assertFallbackAcknowledgement(true);
+    }
+
+    private void assertFallbackAcknowledgement(boolean failLast) throws Exception {
+        LoadOptions options = new LoadOptions();
+        options.batchFailureFallback = true;
+        options.retryTimes = 0;
+
+        LoadContext context = newTestContext(options);
+        InputStruct struct = newEdgeStruct(context);
+        EdgeMapping mapping = struct.edges().get(0);
+        Edge last = new Edge("knows");
+        BlockingFallbackGraphManager graph =
+                (BlockingFallbackGraphManager) allocateInstance(BlockingFallbackGraphManager.class);
+        graph.last = last;
+        graph.lastStarted = new CountDownLatch(1);
+        graph.releaseLast = new CountDownLatch(1);
+        graph.failLast = failLast;
+        setField(context.client(), "graph", graph);
+
+        TaskManager manager = new TaskManager(context);
+        try {
+            List<Record> batch = List.of(new Record("first", new Edge("knows")),
+                                         new Record("last", last));
+            CompletableFuture<Boolean> acknowledgement =
+                    manager.submitAcknowledgedBatch(struct, mapping, batch);
+
+            Assert.assertTrue(graph.lastStarted.await(5, TimeUnit.SECONDS));
+            Assert.assertFalse(acknowledgement.isDone());
+
+            graph.releaseLast.countDown();
+            Assert.assertEquals(Boolean.valueOf(!failLast), acknowledgement.get(5, TimeUnit.SECONDS));
+            manager.waitFinished();
+
+            LoadMetrics metrics = context.summary().metrics(struct);
+            Assert.assertEquals(failLast ? 1L : 2L, metrics.insertSuccess(mapping));
+            Assert.assertEquals(failLast ? 1L : 0L, metrics.insertFailure(mapping));
+            Assert.assertFalse(context.stopped());
+            if (failLast) {
+                assertFailureLines(context, struct, "last");
+            }
+        } finally {
+            graph.releaseLast.countDown();
+            manager.shutdown();
         }
     }
 
@@ -968,6 +1023,40 @@ public class TaskManagerTest {
                 // Let the task finish on interruption.
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    private static final class BlockingFallbackGraphManager extends GraphManager {
+
+        private Edge last;
+        private CountDownLatch lastStarted;
+        private CountDownLatch releaseLast;
+        private boolean failLast;
+
+        private BlockingFallbackGraphManager() {
+            super(null, null, null);
+        }
+
+        @Override
+        public List<Edge> addEdges(List<Edge> edges, boolean checkVertex) {
+            if (edges.size() > 1) {
+                throw new IllegalStateException("batch insert failure");
+            }
+            if (edges.get(0) == this.last) {
+                this.lastStarted.countDown();
+                try {
+                    if (!this.releaseLast.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("last fallback write was not released");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("last fallback write interrupted", e);
+                }
+                if (this.failLast) {
+                    throw new IllegalStateException("last fallback insert failed");
+                }
+            }
+            return edges;
         }
     }
 
