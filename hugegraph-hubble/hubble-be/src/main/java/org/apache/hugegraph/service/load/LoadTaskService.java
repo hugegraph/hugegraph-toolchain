@@ -1604,7 +1604,8 @@ public class LoadTaskService {
                                       .eq("job_id", jobId)
                                       .eq("dispatch_retryable", true)
                                       .set("dispatch_retryable", false));
-        boolean checkpoint = revoked > 0 && this.requiresFileDispatchCheckpoint();
+        // A previous post-commit checkpoint can fail even though the eligible rows already changed.
+        boolean checkpoint = revoked > 0 ? this.requiresFileDispatchCheckpoint() : this.retainExclusiveFileMetadata();
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {

@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -35,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -325,6 +327,7 @@ public class IngestTransactionIntegrationTest {
         } finally {
             stopCrashProcess(producer);
         }
+        awaitCrashProcess(startCrashProcess(storage, "restricted"), storage, "restricted", 0);
         awaitCrashProcess(startCrashProcess(storage, "reopen"), storage, "reopen", 0);
     }
 
@@ -3003,12 +3006,14 @@ public class IngestTransactionIntegrationTest {
 
         public static void main(String[] args) throws Exception {
             boolean producer = "admit".equals(args[0]);
+            boolean restricted = "restricted".equals(args[0]);
             Path storage = Path.of(args[1]).toRealPath();
             String configuredUrl = Files.readAllLines(Path.of("src/main/resources/application.properties")).stream()
                                         .filter(line -> line.startsWith("spring.datasource.url="))
                                         .findFirst().orElseThrow();
-            String url = "jdbc:h2:file:" + storage.resolve("fixture") +
-                         configuredUrl.substring(configuredUrl.indexOf(';')) + ";WRITE_DELAY=60000";
+            String fileUrl = "jdbc:h2:file:" + storage.resolve("fixture");
+            String url = restricted ? fileUrl :
+                         fileUrl + configuredUrl.substring(configuredUrl.indexOf(';')) + ";WRITE_DELAY=60000";
             if ("probe".equals(args[0])) {
                 SQLException locked = (SQLException) Assert.assertThrows(SQLException.class, () -> {
                     try (Connection ignored = DriverManager.getConnection(url + ";IFEXISTS=TRUE", "sa", "")) {
@@ -3032,7 +3037,10 @@ public class IngestTransactionIntegrationTest {
                     .run("--spring.datasource.url=" + url, "--spring.sql.init.mode=" +
                          (producer ? "always" : "never"), "--spring.main.banner-mode=off",
                          "--spring.sql.init.schema-locations=classpath:database/ingest-transaction-schema.sql",
-                         "--spring.datasource.hikari.connection-init-sql=SET WRITE_DELAY 60000",
+                         "--spring.datasource.username=" + (restricted ? "operator" : "sa"),
+                         "--spring.datasource.password=" + (restricted ? "fixture-only" : ""),
+                         "--spring.datasource.hikari.connection-init-sql=" +
+                         (restricted ? "SELECT 1" : "SET WRITE_DELAY 60000"),
                          "--spring.datasource.hikari.minimum-idle=0",
                          "--spring.datasource.hikari.maximum-pool-size=2")) {
                 HugeConfig config = context.getBean(HugeConfig.class);
@@ -3042,6 +3050,9 @@ public class IngestTransactionIntegrationTest {
                 TestLoadTaskService tasks = context.getBean(TestLoadTaskService.class);
                 RecordingLoadTaskExecutor executor = context.getBean(RecordingLoadTaskExecutor.class);
                 if (producer) {
+                    jdbc.execute("CREATE USER operator PASSWORD 'fixture-only'");
+                    jdbc.execute("GRANT SELECT, UPDATE ON job_manager, load_task TO operator");
+                    jdbc.execute("CHECKPOINT SYNC");
                     admitRejectedBatch(context, jdbc, tasks, executor, storage);
                     var pool = dataSource.unwrap(HikariDataSource.class).getHikariPoolMXBean();
                     pool.softEvictConnections();
@@ -3059,6 +3070,19 @@ public class IngestTransactionIntegrationTest {
                     Assert.assertTrue("The producer did not receive the halt signal",
                                       Files.exists(storage.resolve("halt")));
                     Runtime.getRuntime().halt(CRASH_EXIT_CODE);
+                }
+
+                if (restricted) {
+                    LoadTask retry = storedTask(jdbc, tasks, "retry.csv");
+                    JobManagerService jobs = context.getBean(JobManagerService.class);
+                    JobManager job = jobs.get(retry.getJobId());
+                    tasks.updateLoadTaskProgress();
+                    Assert.assertEquals(LoadStatus.RUNNING, tasks.get(retry.getId()).getStatus());
+                    Assert.assertThrows(ExternalException.class,
+                                        () -> jobs.changeScheduleStatus(job, JobStatus.SETTING));
+                    Assert.assertEquals(JobStatus.LOADING, jobs.get(job.getId()).getJobStatus());
+                    Assert.assertEquals(Boolean.TRUE, tasks.get(retry.getId()).getDispatchRetryable());
+                    return;
                 }
 
                 int id = jdbc.queryForObject("SELECT id FROM load_task WHERE file_name = 'people.csv'",
@@ -3322,9 +3346,40 @@ public class IngestTransactionIntegrationTest {
             Assert.assertEquals(LoadStatus.RUNNING, pending.getStatus());
             Assert.assertTrue(pending.getQueuedDispatchOwner().endsWith(resumed ? ":paused" : ":closed"));
             if ("revoked".equals(kind)) {
-                jobs.changeScheduleStatus(jobs.get(job.getId()), JobStatus.SETTING);
-                jobs.changeScheduleStatus(jobs.get(job.getId()), JobStatus.LOADING);
+                assertRetryOfFailedRevocationCheckpoints(fixture, jobs, job.getId());
                 Assert.assertEquals(Boolean.FALSE, tasks.get(task.getId()).getDispatchRetryable());
+            }
+        }
+
+        private static void assertRetryOfFailedRevocationCheckpoints(IngestTransactionIntegrationTest fixture,
+                                                                      JobManagerService jobs, int jobId)
+                throws Exception {
+            Object service = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(fixture.taskService);
+            Connection original = (Connection) ReflectionTestUtils.getField(service, "dispatchMetadataConnection");
+            Connection fault = Mockito.mock(Connection.class, org.mockito.AdditionalAnswers.delegatesTo(original));
+            AtomicInteger checkpoints = new AtomicInteger();
+            Mockito.doAnswer(call -> {
+                Statement statement = original.createStatement();
+                Statement probe = Mockito.mock(Statement.class,
+                                               org.mockito.AdditionalAnswers.delegatesTo(statement));
+                Mockito.doAnswer(query -> {
+                    if (checkpoints.getAndIncrement() == 0) {
+                        throw new SQLException("fixture checkpoint failure");
+                    }
+                    return statement.execute("CHECKPOINT SYNC");
+                }).when(probe).execute("CHECKPOINT SYNC");
+                return probe;
+            }).when(fault).createStatement();
+            ReflectionTestUtils.setField(service, "dispatchMetadataConnection", fault);
+            try {
+                Assert.assertThrows(CompletionException.class,
+                                    () -> jobs.changeScheduleStatus(jobs.get(jobId), JobStatus.SETTING));
+                Assert.assertEquals(JobStatus.SETTING, jobs.get(jobId).getJobStatus());
+                // No retryable rows change now, but the previous failed checkpoint is still pending.
+                jobs.changeScheduleStatus(jobs.get(jobId), JobStatus.LOADING);
+                Assert.assertEquals(2, checkpoints.get());
+            } finally {
+                ReflectionTestUtils.setField(service, "dispatchMetadataConnection", original);
             }
         }
 
