@@ -72,10 +72,12 @@ import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.reader.kafka.KafkaReader;
 import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.SourceType;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
+import org.apache.hugegraph.loader.source.kafka.KafkaSource;
 import org.apache.hugegraph.structure.constant.HugeType;
 import org.apache.hugegraph.structure.schema.PropertyKey;
 import org.apache.hugegraph.util.Log;
@@ -214,6 +216,7 @@ public final class HugeGraphLoader {
     }
 
     public boolean load() {
+        this.checkKafkaInputs();
         this.loadStarted = true;
         this.options.dumpParams();
 
@@ -246,6 +249,35 @@ public final class HugeGraphLoader {
         }
 
         return this.context.noError();
+    }
+
+    private void checkKafkaInputs() {
+        if (this.options.failureMode) {
+            return;
+        }
+        Set<List<String>> vertexSources = new HashSet<>();
+        Set<List<String>> edgeSources = new HashSet<>();
+        for (InputStruct struct : this.mapping.structs()) {
+            if (struct.skip() || !(struct.input() instanceof KafkaSource source)) {
+                continue;
+            }
+            if (this.options.dryRun) {
+                throw new LoadException("Dry run does not support live Kafka input");
+            }
+            if (!this.options.checkVertex) {
+                continue;
+            }
+            List<String> key = List.of(source.getBootstrapServer(), source.getGroup(), source.getTopic());
+            if (struct.vertices().stream().anyMatch(mapping -> !mapping.skip())) {
+                vertexSources.add(key);
+            }
+            if (struct.edges().stream().anyMatch(mapping -> !mapping.skip())) {
+                edgeSources.add(key);
+            }
+        }
+        if (!Collections.disjoint(vertexSources, edgeSources)) {
+            throw new LoadException("Vertex and edge phases cannot share a live Kafka consumer group and topic");
+        }
     }
 
     public void shutdown() {
@@ -623,7 +655,8 @@ public final class HugeGraphLoader {
         int curFile = 0;
         int curIndex = 0;
         for (InputStruct struct : structs) {
-            if (struct.skip()) {
+            if (struct.skip() || (struct.input().type() == SourceType.KAFKA &&
+                Stream.concat(struct.vertices().stream(), struct.edges().stream()).allMatch(ElementMapping::skip))) {
                 continue;
             }
 
@@ -757,6 +790,10 @@ public final class HugeGraphLoader {
      * Let load task worked in pipeline mode
      */
     private void loadStruct(InputStruct struct, InputReader reader) {
+        if (reader instanceof KafkaReader kafka) {
+            this.loadKafkaStruct(struct, kafka);
+            return;
+        }
         LOG.info("Start loading '{}'", struct);
         LoadMetrics metrics = this.context.summary().metrics(struct);
         metrics.startInFlight();
@@ -819,17 +856,57 @@ public final class HugeGraphLoader {
         LOG.info("Finish loading '{}'", struct);
     }
 
+    private void loadKafkaStruct(InputStruct struct, KafkaReader reader) {
+        LoadMetrics metrics = this.context.summary().metrics(struct);
+        ParseTaskBuilder builder = new ParseTaskBuilder(this.context, struct);
+        metrics.startInFlight();
+        try {
+            while (!this.context.stopped() && reader.hasNext()) {
+                long maximum = this.options.maxReadLines;
+                long remaining = maximum == -1L ? Long.MAX_VALUE :
+                                 maximum - this.context.summary().totalReadLines();
+                if (remaining <= 0) {
+                    this.context.stopLoadingAtReadLimit();
+                    return;
+                }
+
+                KafkaReader.Window window;
+                try {
+                    window = reader.readWindow(remaining);
+                } catch (ReadException e) {
+                    metrics.increaseReadFailure();
+                    this.handleReadFailure(struct, e);
+                    throw e;
+                }
+                if (window.lines().isEmpty()) {
+                    continue;
+                }
+                metrics.plusReadSuccess(window.lines().size());
+                List<CompletableFuture<Boolean>> writes = new ArrayList<>();
+                for (ParseTask task : builder.build(window.lines())) {
+                    long failures = metrics.parseFailure(task.mapping());
+                    List<List<Record>> batches = this.parseBatch(task.mapping(), task);
+                    if (metrics.parseFailure(task.mapping()) != failures) {
+                        throw new LoadException("Kafka window contained a parse failure");
+                    }
+                    for (List<Record> batch : batches) {
+                        writes.add(this.manager.submitAcknowledgedBatch(struct, task.mapping(), batch));
+                    }
+                }
+                reader.confirm(window, writes, this.context::stopped);
+                this.context.newProgress().markLoaded(struct, reader, false);
+            }
+        } finally {
+            metrics.stopInFlight();
+        }
+    }
+
     /**
      * Execute parse task sync
      */
     private void executeParseTask(InputStruct struct, ElementMapping mapping,
                                   ParseTaskBuilder.ParseTask task) {
-        long start = System.currentTimeMillis();
-        // Sync parse
-        List<List<Record>> batches = task.get();
-        long end = System.currentTimeMillis();
-        this.context.summary().addTimeRange(mapping.type(), start, end);
-
+        List<List<Record>> batches = this.parseBatch(mapping, task);
         if (this.context.options().dryRun || CollectionUtils.isEmpty(batches)) {
             return;
         }
@@ -837,6 +914,13 @@ public final class HugeGraphLoader {
         for (List<Record> batch : batches) {
             this.manager.submitBatch(struct, mapping, batch);
         }
+    }
+
+    private List<List<Record>> parseBatch(ElementMapping mapping, ParseTaskBuilder.ParseTask task) {
+        long start = System.currentTimeMillis();
+        List<List<Record>> batches = task.get();
+        this.context.summary().addTimeRange(mapping.type(), start, System.currentTimeMillis());
+        return batches;
     }
 
     private void handleReadFailure(InputStruct struct, ReadException e) {

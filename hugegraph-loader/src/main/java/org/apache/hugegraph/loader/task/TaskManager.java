@@ -217,6 +217,18 @@ public final class TaskManager {
 
     public void submitBatch(InputStruct struct, ElementMapping mapping,
                             List<Record> batch) {
+        this.submitBatch(struct, mapping, batch, null);
+    }
+
+    public CompletableFuture<Boolean> submitAcknowledgedBatch(InputStruct struct, ElementMapping mapping,
+                                                               List<Record> batch) {
+        CompletableFuture<Boolean> completion = new CompletableFuture<>();
+        this.submitBatch(struct, mapping, batch, completion);
+        return completion;
+    }
+
+    private void submitBatch(InputStruct struct, ElementMapping mapping, List<Record> batch,
+                             CompletableFuture<Boolean> completion) {
         synchronized (this) {
             if (!this.accepting) {
                 LoadException failure = new LoadException("Cannot submit batch after insert tasks shutdown");
@@ -226,7 +238,7 @@ public final class TaskManager {
             this.submissions++;
         }
         try {
-            this.submitBatchInternal(struct, mapping, batch);
+            this.submitBatchInternal(struct, mapping, batch, completion);
         } finally {
             synchronized (this) {
                 this.submissions--;
@@ -235,8 +247,8 @@ public final class TaskManager {
         }
     }
 
-    private void submitBatchInternal(InputStruct struct, ElementMapping mapping,
-                                     List<Record> batch) {
+    private void submitBatchInternal(InputStruct struct, ElementMapping mapping, List<Record> batch,
+                                     CompletableFuture<Boolean> completion) {
         long start = System.currentTimeMillis();
         this.checkAcceptingBatches();
         try {
@@ -261,6 +273,7 @@ public final class TaskManager {
                 }
             } finally {
                 this.batchSemaphore.release();
+                complete(completion, false);
             }
             return;
         }
@@ -276,7 +289,7 @@ public final class TaskManager {
                     } else if (this.options.batchFailureFallback) {
                         LOG.warn("Batch insert {} error, try single insert", mapping.type(), e);
                         singleSubmitted = true;
-                        this.submitInSingle(struct, mapping, batch);
+                        this.submitInSingle(struct, mapping, batch, completion);
                     } else {
                         this.context.occurredError();
                         this.context.stopLoading();
@@ -287,8 +300,12 @@ public final class TaskManager {
                     }
                 }
             } catch (Throwable failure) {
+                complete(completion, false);
                 this.context.failLoading(failure);
             } finally {
+                if (!singleSubmitted) {
+                    complete(completion, e == null);
+                }
                 try {
                     if (!singleSubmitted) {
                         summary.metrics(struct).minusFlighting(batch.size());
@@ -327,8 +344,8 @@ public final class TaskManager {
         }
     }
 
-    private void submitInSingle(InputStruct struct, ElementMapping mapping,
-                                List<Record> batch) {
+    private void submitInSingle(InputStruct struct, ElementMapping mapping, List<Record> batch,
+                                CompletableFuture<Boolean> completion) {
         long start = System.currentTimeMillis();
         try {
             this.singleSemaphore.acquire();
@@ -339,8 +356,10 @@ public final class TaskManager {
                                     "batch in single mode", e, mapping.type());
         }
         LoadSummary summary = this.context.summary();
-        InsertFuture task = new InsertFuture(new SingleInsertTask(this.context, struct, mapping, batch));
+        SingleInsertTask insert = new SingleInsertTask(this.context, struct, mapping, batch);
+        InsertFuture task = new InsertFuture(insert);
         task.whenComplete((r, e) -> {
+            complete(completion, e == null && insert.fullySucceeded());
             try {
                 if (e != null) {
                     this.context.failLoading(e);
@@ -358,6 +377,12 @@ public final class TaskManager {
             }
         });
         this.execute(task, this.singleService);
+    }
+
+    private static void complete(CompletableFuture<Boolean> completion, boolean succeeded) {
+        if (completion != null) {
+            completion.complete(succeeded);
+        }
     }
 
     private void execute(InsertFuture task, ExecutorService service) {
