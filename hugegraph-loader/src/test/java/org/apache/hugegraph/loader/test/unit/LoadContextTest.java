@@ -60,11 +60,13 @@ import org.apache.hugegraph.loader.failure.FailLogger;
 import org.apache.hugegraph.loader.failure.FailWriter;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
+import org.apache.hugegraph.loader.mapping.VertexMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
+import org.apache.hugegraph.loader.source.kafka.KafkaSource;
 import org.apache.hugegraph.structure.LoadingModeOwner;
 import org.apache.hugegraph.structure.constant.GraphMode;
 import org.apache.hugegraph.util.JsonUtil;
@@ -475,6 +477,28 @@ public class LoadContextTest {
             Assert.assertEquals(GraphMode.LOADING, server.mode);
             Assert.assertEquals(0, server.modeReads);
             Assert.assertEquals(0, server.modeWrites);
+        }
+    }
+
+    @Test
+    public void testSkippedKafkaInputDoesNotBlockGraphRestore() throws Exception {
+        try (ModeServer server = new ModeServer(); HugeClient client = server.client()) {
+            LoadContext context = this.context(client, client);
+            InputStruct graph = new InputStruct(null, null);
+            graph.input(new GraphSource());
+            InputStruct kafka = new InputStruct(null, null);
+            kafka.input(new KafkaSource());
+            VertexMapping skipped = new VertexMapping("id", false);
+            skipped.skip(true);
+            kafka.vertices().add(skipped);
+            HugeGraphLoader loader = loader(context, graph, kafka);
+            server.failure = "Stop after the restore request";
+
+            Throwable failure = Assert.assertThrows(RuntimeException.class, loader::load);
+
+            Assert.assertEquals(1, server.modeWrites);
+            Assert.assertTrue(failure.getMessage().contains("Stop after the restore request"));
+            Assert.assertThrows(RuntimeException.class, loader::shutdown);
         }
     }
 

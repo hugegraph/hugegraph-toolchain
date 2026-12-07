@@ -199,7 +199,7 @@ public final class HugeGraphLoader {
         // Set graph mode
         // If there is a Graph data source, all Inputs must be Graph data sources
         Supplier<Stream<InputSource>> inputsSupplier =
-                () -> this.mapping.structs().stream().filter(struct -> !struct.skip())
+                () -> this.mapping.structs().stream().filter(struct -> !skipInput(struct))
                                   .map(InputStruct::input);
 
         boolean allMatch = inputsSupplier.get().allMatch(input ->
