@@ -99,6 +99,29 @@ function isGraphManagementList(request, graphspace) {
         && url.searchParams.has('page_no')
         && url.searchParams.getAll('brief').every(value => value === 'false');
 }
+function graphRequestMatcher(method, pathname, dataset) {
+    return request => {
+        const url = new URL(request.url());
+        if (request.method() !== method || url.pathname !== pathname) return false;
+        if (dataset === undefined) return true;
+        const requested = url.searchParams.getAll('dataset');
+        return requested.length === 1 && requested[0] === dataset;
+    };
+}
+async function waitForFixtureAcceptance(accepted, requestLabel, timeout = 12000) {
+    let timer;
+    try {
+        await Promise.race([
+            accepted,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`Fixture did not accept ${requestLabel}`)), timeout);
+            }),
+        ]);
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
 const partialImportMessage = '导入失败。Server 已确认 2 次顶点写入和 1 次边写入；失败的请求也可能已成功。已有数据可能被覆盖，未自动回滚。请检查图数据和备份后再重试';
 function sessionFixture(state, method) {
     if (method !== 'GET') return {status: 405, message: 'Unexpected fixture session method'};
@@ -950,6 +973,7 @@ async function main() {
                 listGate.resolve();
                 const unavailable = page.getByRole('alert').filter({hasText: '图列表暂不可用'});
                 await unavailable.waitFor();
+                assert.equal(await oldRow.isVisible(), false, 'A forbidden list response must not restore the old row');
                 assert.equal(authReads, authReadsBeforeDenial + 1, 'A follow-up 403 must not revalidate auth again');
 
                 denyList = false;
@@ -1195,24 +1219,40 @@ async function main() {
             const updateMemoryGraph = change => {
                 records.DEFAULT = records.DEFAULT.map(item => item.name === 'hugegraph' ? {...item, ...change} : item);
             };
-            const writes = new Map([
-                ['DELETE ' + defaultDelete, {gate: pending.deleteDefault, apply: () => remove('DEFAULT', 'default_only')}],
-                ['DELETE ' + socDelete, {gate: pending.deleteSoc, apply: () => remove('soc_graph', 'second')}],
-                ['POST ' + samplePath, {gate: pending.sample,
-                    apply: () => updateMemoryGraph({statistic: {vertex: 14, edge: 15}}),
-                    data: {vertices: 14, edges: 15}}],
-                ['POST ' + clearPath, {gate: pending.clear,
-                    apply: () => updateMemoryGraph({statistic: {vertex: 0, edge: 0}})}],
-                ['POST ' + defaultPath, {gate: pending.setDefault, apply: () => {
+            const writes = new Map();
+            const registerWrite = (method, pathname, {dataset, ...write}) => {
+                writes.set(`${method} ${pathname}`, {
+                    ...write, matches: graphRequestMatcher(method, pathname, dataset),
+                    accepted: Promise.withResolvers(),
+                });
+            };
+            registerWrite('DELETE', defaultDelete, {
+                gate: pending.deleteDefault, apply: () => remove('DEFAULT', 'default_only'),
+            });
+            registerWrite('DELETE', socDelete, {
+                gate: pending.deleteSoc, apply: () => remove('soc_graph', 'second'),
+            });
+            registerWrite('POST', samplePath, {gate: pending.sample, dataset: 'hlm',
+                apply: () => updateMemoryGraph({statistic: {vertex: 14, edge: 15}}),
+                data: {vertices: 14, edges: 15},
+            });
+            registerWrite('POST', clearPath, {gate: pending.clear,
+                apply: () => updateMemoryGraph({statistic: {vertex: 0, edge: 0}}),
+            });
+            registerWrite('POST', defaultPath, {
+                gate: pending.setDefault,
+                apply: () => {
                     defaultWrites++;
                     updateMemoryGraph({default: true});
-                }}],
-                ['PUT ' + nicknamePath, {gate: pending.nickname, apply: request => {
+                },
+            });
+            registerWrite('PUT', nicknamePath, {
+                gate: pending.nickname,
+                apply: request => {
                     assert.deepEqual(request.postDataJSON(), {nickname: savedNickname});
                     updateMemoryGraph({nickname: savedNickname});
-                }}],
-            ]);
-            for (const write of writes.values()) write.accepted = Promise.withResolvers();
+                },
+            });
             const graphRoute = async route => {
                 const request = route.request();
                 const url = new URL(request.url());
@@ -1230,7 +1270,7 @@ async function main() {
                     nicknameDetailReads++;
                 }
                 const write = writes.get(`${request.method()} ${url.pathname}`);
-                if (!write || (url.pathname === samplePath && url.searchParams.get('dataset') !== 'hlm')) {
+                if (!write?.matches(request)) {
                     return route.fallback();
                 }
                 // Change the isolated server fixture on receipt, then hold the client's acknowledgment.
@@ -1276,11 +1316,12 @@ async function main() {
                 await page.getByRole('menuitem', {name: action, exact: true}).click();
             };
             const requestDuring = async (method, pathname, action) => {
-                const requested = page.waitForRequest(request =>
-                    request.method() === method && new URL(request.url()).pathname === pathname);
+                const write = writes.get(`${method} ${pathname}`);
+                const requested = page.waitForRequest(write?.matches ?? graphRequestMatcher(method, pathname));
+                requested.catch(() => {});
                 await action();
                 const request = await requested;
-                await writes.get(`${method} ${pathname}`)?.accepted.promise;
+                if (write) await waitForFixtureAcceptance(write.accepted.promise, `${method} ${request.url()}`);
                 return request;
             };
             const openDelete = async (name, pathname) => {
@@ -1368,13 +1409,18 @@ async function main() {
 
                 await changeAuth(false);
                 await switchSpace('soc_graph', '测试图');
-                const switchingDelete = await openDelete('测试图', socDelete);
-                await switchSpace('DEFAULT', '记忆图');
-                await painted();
-                const before = {...listReads};
-                await settleWithoutSuccess(switchingDelete, pending.deleteSoc);
-                assert.deepEqual(listReads, before, 'A confirmed old-space DELETE must not reload the current space');
-                assert(await actions('记忆图').isVisible());
+                const crossSpaceNotices = await captureNotices(page, '.ant-message-success', async () => {
+                    const switchingDelete = await openDelete('测试图', socDelete);
+                    await switchSpace('DEFAULT', '记忆图');
+                    await painted();
+                    const before = listReads.DEFAULT;
+                    pending.deleteSoc.resolve();
+                    await confirmedResponse(switchingDelete);
+                    await painted();
+                    assert.equal(listReads.DEFAULT, before, 'A confirmed old-space DELETE must not reload DEFAULT');
+                    assert(await actions('记忆图').isVisible());
+                });
+                assert.deepEqual(crossSpaceNotices, [], 'An old-space DELETE must not show a success notice');
 
                 await page.getByText('列表模式', {exact: true}).click();
                 const row = page.getByRole('row').filter({has: page.getByText('hugegraph', {exact: true})});
@@ -1395,9 +1441,8 @@ async function main() {
 
                 await changeAuth(false);
                 const nicknameAfterDenial = '授权列表重新读取的别名';
-                writes.set('PUT ' + nicknamePath, {
+                registerWrite('PUT', nicknamePath, {
                     gate: pending.nicknameAfterDenial,
-                    accepted: Promise.withResolvers(),
                     apply: request => assert.deepEqual(request.postDataJSON(), {nickname: nicknameAfterDenial}),
                 });
                 const deniedNicknameWrite = await rename(nicknameAfterDenial);
@@ -1853,4 +1898,4 @@ if (require.main === module) {
     main().catch(error => { console.error(error.stack); process.exitCode = 1; });
 }
 module.exports = {sessionFixture, queryFixture, graphViewFixture, graphsBySpace, isGraphManagementList,
-    captureNotices};
+    captureNotices, graphRequestMatcher, waitForFixtureAcceptance};

@@ -29,22 +29,23 @@ import {getDeferredOlapTaskCleanup} from '../../modules/algorithm/olapTaskRegist
 
 const PAGE_ERROR_CONFIG = {suppressBusinessErrorToast: true};
 
-const canReuseGraphName = async (graphspace, graph, stillAllowed) => {
+const checkGraphNameReuse = async (graphspace, graph, stillAllowed) => {
     const cleanup = getDeferredOlapTaskCleanup(graphspace, graph);
-    if (!cleanup) return true;
-    if (cleanup.inFlight) return false;
+    if (!cleanup) return 'available';
+    if (cleanup.inFlight) return 'waiting';
 
     // Resolve the old generation before sending a same-name creation, not after its reply.
     try {
         const response = await api.manage.getGraph(graphspace, graph, {
-            ...PAGE_ERROR_CONFIG, shouldHandleResponseEffects: stillAllowed,
+            ...PAGE_ERROR_CONFIG, preserveThrottleStatus: true, shouldHandleResponseEffects: stillAllowed,
         });
-        if (response?.status !== 404 || response.data?.graph_absent !== true || !stillAllowed()) return false;
+        if (response?.status === 429) return 'throttled';
+        if (response?.status !== 404 || response.data?.graph_absent !== true || !stillAllowed()) return 'waiting';
         cleanup.confirm();
-        return !getDeferredOlapTaskCleanup(graphspace, graph);
+        return getDeferredOlapTaskCleanup(graphspace, graph) ? 'waiting' : 'available';
     }
     catch {
-        return false;
+        return 'waiting';
     }
 };
 const GRAPH_ALIAS_LIMIT = 48;
@@ -298,9 +299,12 @@ const EditLayer = ({
             if (!pdMode) {
                 delete graphRequest.schema;
             }
-            const reusable = await canReuseGraphName(graphspace, values.graph, canContinue);
-            if (!canContinue()) return null;
-            if (!reusable) throw new Error(t('graph.form.wait_for_previous_deletion'));
+            const reuse = await checkGraphNameReuse(graphspace, values.graph, canContinue);
+            if (!canContinue() || reuse === 'throttled') return null;
+            if (reuse === 'waiting') {
+                message.error(t('graph.form.wait_for_previous_deletion'));
+                return null;
+            }
             const result = await api.manage.addGraph(graphspace, graphRequest);
             if (result.status === 200 && sample) {
                 try {
@@ -691,9 +695,12 @@ const CloneLayer = ({
         setLoading(true);
         try {
             const isCurrent = () => requestGeneration === generation.current && isSubmissionAllowed();
-            const reusable = await canReuseGraphName(graphspace, values.name, isCurrent);
-            if (!isCurrent()) return;
-            if (!reusable) throw new Error(t('graph.form.wait_for_previous_deletion'));
+            const reuse = await checkGraphNameReuse(graphspace, values.name, isCurrent);
+            if (!isCurrent() || reuse === 'throttled') return;
+            if (reuse === 'waiting') {
+                message.error(t('graph.form.wait_for_previous_deletion'));
+                return;
+            }
             const res = await api.manage.cloneGraph(graphspace, graph, {
                 graphspace, name: values.name, nickname: values.nickname, load_data: 0,
             }, {suppressBusinessErrorToast: true});

@@ -71,7 +71,7 @@ jest.mock('./EditLayer', () => ({
             <button disabled={submitDisabled}>submit graph change</button>
         </div>;
     },
-    ViewLayer: () => null,
+    ViewLayer: ({visible, graph}) => visible ? <div data-testid='schema-view'>{graph}</div> : null,
     CloneLayer: ({open, graph}) => open ? <div data-testid='clone-layer'>{graph}</div> : null,
 }));
 
@@ -559,6 +559,47 @@ test.each([200, 403])('refreshes on settled delete only if the post-denial list 
     }
 });
 
+test.each([[200, true], [200, false], [403, true]])(
+    'settles a delete after a failed auth refresh when the post-denial list allows it (list %i, queued %p)',
+    async (listStatus, queued) => {
+        const finished = Promise.withResolvers();
+        api.manage.delGraph.mockReturnValue(finished.promise);
+        const confirm = jest.spyOn(Modal, 'confirm').mockReturnValue({destroy: jest.fn()});
+        const loading = jest.spyOn(message, 'loading').mockReturnValue(jest.fn());
+        try {
+            const view = render(<Graph />);
+            fireEvent.click(within(await screen.findByTestId('graph-card-menu')).getByText('common.action.delete'));
+            let pending;
+            await act(async () => {pending = confirm.mock.calls[0][0].onOk();});
+
+            if (listStatus === 403) api.manage.getGraphList.mockResolvedValueOnce({status: 403});
+            mockAuthContext = {context: null, loading: false, error: {status: 403}};
+            await act(async () => view.rerender(<Graph />));
+            expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+            expect(Boolean(screen.queryByText('Default graph'))).toBe(listStatus === 200);
+
+            mockAuthContext = {context: null, loading: true};
+            view.rerender(<Graph />);
+            const acknowledge = () => act(async () => {
+                finished.resolve({status: 200});
+                await pending;
+            });
+            if (queued) await acknowledge();
+            expect(api.manage.getGraphList).toHaveBeenCalledTimes(2);
+
+            api.manage.getGraphList.mockResolvedValueOnce({status: 200, data: {records: [], total: 0}});
+            mockAuthContext = {context: null, loading: false, error: {status: 503}};
+            await act(async () => view.rerender(<Graph />));
+            if (!queued) await acknowledge();
+            expect(api.manage.getGraphList).toHaveBeenCalledTimes(listStatus === 200 ? 3 : 2);
+            expect(screen.queryByText('Default graph')).not.toBeInTheDocument();
+        } finally {
+            confirm.mockRestore();
+            loading.mockRestore();
+        }
+    }
+);
+
 test('blocks a second confirmed delete until the first request settles', async () => {
     const deletion = Promise.withResolvers();
     api.manage.delGraph.mockReturnValue(deletion.promise);
@@ -974,6 +1015,36 @@ test.each([
     await act(async () => mockEditorRefresh());
     expect(await screen.findByText('graph.unavailable')).toBeInTheDocument();
     expect(Boolean(screen.queryByText('Default graph'))).toBe(!evict);
+});
+
+test.each([401, 403])('closes an open Schema on a current list %i and permits deliberate reopening', async status => {
+    mockAuthContext = {context: null, loading: false, error: {status: 403}};
+    render(<Graph />);
+    await screen.findByText('Default graph');
+    const search = screen.getByRole('button', {name: 'search'});
+    await act(async () => fireEvent.click(screen.getByLabelText('common.label.list_mode')));
+    const schemaButton = () => screen.getByText('graph.menu.view_schema');
+    const dialog = () => screen.queryByTestId('schema-view');
+    fireEvent.click(schemaButton());
+    expect(dialog()).toHaveTextContent('default-graph');
+    const reload = () => act(async () => fireEvent.click(search));
+
+    api.manage.getGraphList.mockResolvedValueOnce({status: 503});
+    await reload();
+    expect(screen.getByText('graph.unavailable')).toBeInTheDocument();
+    expect(dialog()).toBeInTheDocument();
+
+    api.manage.getGraphList.mockResolvedValueOnce({status});
+    await reload();
+    expect(api.manage.getGraphList.mock.calls.at(-1)[2]).toMatchObject({suppressAuthRevalidation: true});
+    expect(screen.queryByText('Default graph')).not.toBeInTheDocument();
+    expect(dialog()).not.toBeInTheDocument();
+
+    await act(async () => fireEvent.click(screen.getByRole('button', {name: 'common.action.retry'})));
+    expect(dialog()).not.toBeInTheDocument();
+    expect(screen.getByText('Default graph')).toBeInTheDocument();
+    fireEvent.click(schemaButton());
+    expect(dialog()).toHaveTextContent('default-graph');
 });
 
 test('ignores an older refresh failure after the same graph list has recovered', async () => {

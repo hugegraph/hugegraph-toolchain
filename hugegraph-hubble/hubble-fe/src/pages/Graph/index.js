@@ -222,7 +222,8 @@ const Graph = () => {
     // The graph list endpoint applies the current reader's Server-side authorization.
     const canRefreshGraphs = Boolean(authContext);
     const canRefreshAfterWrite = canRefreshGraphs || visibleList?.readable === true;
-    const awaitingGraphRead = graphAccessPending || (graphAccessRejected && loading);
+    const awaitingGraphRead = authLoading || (graphAccessPending && !canRefreshAfterWrite)
+        || (graphAccessRejected && loading);
     const activeEditor = (graphAccessPending || canManage) &&
         matchesGraphScope(graphEditor, graphspace, identityEpoch) ? graphEditor : null;
     const currentGraphAccess = useRef(null);
@@ -828,8 +829,14 @@ const Graph = () => {
                 setList(current => current?.request === signal ? {...current, ...updates, loading: false} : current);
             }
         };
-        const fail = failure => settle(isAuthRejected(failure)
-            ? {unavailable: true, records: [], total: 0, readable: false} : {unavailable: true});
+        const fail = failure => {
+            if (!isCurrent()) return;
+            const rejected = isAuthRejected(failure);
+            if (rejected) {
+                setViewSelection(current => current?.scope === listScope ? null : current);
+            }
+            settle(rejected ? {unavailable: true, records: [], total: 0, readable: false} : {unavailable: true});
+        };
 
         const requestConfig = {signal, suppressBusinessErrorToast: true, shouldHandleResponseEffects: isCurrent};
         // This read already follows a denial. A second forbidden response must not restart that cycle.

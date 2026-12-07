@@ -338,6 +338,43 @@ test('verifies the old graph is absent before reusing its name and retains new t
     expect(getLatestOlapTask('DEFAULT', 'reused_graph', 'PageRank')?.id).toBe(-2);
 });
 
+test.each([false, true])('keeps a create draft on a rate-limited name reuse check (empty body: %s)', async empty => {
+    const previous = captureOlapTaskCleanup('DEFAULT', 'reused_graph');
+    previous.defer();
+    recordOlapTask({graphSpace: 'DEFAULT', graph: 'reused_graph', id: -1, algorithm: 'PageRank'});
+    api.manage.getSchemaList.mockResolvedValue({status: 200, data: {records: []}});
+    const lookup = deferred();
+    const warning = jest.spyOn(message, 'warning').mockImplementation(() => {});
+    api.manage.getGraph.mockImplementationOnce(async (_space, _graph, config) => {
+        await lookup.promise;
+        warning('throttled');
+        return !empty || config?.preserveThrottleStatus ? {status: 429} : undefined;
+    });
+    const onCancel = jest.fn();
+    const refresh = jest.fn();
+    render(<EditLayer visible onCancel={onCancel} refresh={refresh} graphspace='DEFAULT' />);
+    const dialog = await screen.findByRole('dialog');
+    const current = within(dialog);
+    await waitFor(() => expect(current.getByRole('combobox')).toBeEnabled());
+    const name = current.getByPlaceholderText('graph.form.name_placeholder');
+    const submit = current.getByRole('button', {name: 'OK'});
+    fireEvent.change(name, {target: {value: 'reused_graph'}});
+    await act(async () => fireEvent.click(submit));
+    expect(submit).toHaveClass('ant-btn-loading');
+
+    await act(async () => lookup.resolve());
+    expect(warning).toHaveBeenCalledTimes(1);
+    expect(message.error).not.toHaveBeenCalled();
+    expect(api.manage.getGraph).toHaveBeenCalledWith('DEFAULT', 'reused_graph',
+        expect.objectContaining({preserveThrottleStatus: true}));
+    expect(api.manage.addGraph).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(submit).not.toHaveClass('ant-btn-loading');
+    expect(name).toHaveValue('reused_graph');
+    expect(getLatestOlapTask('DEFAULT', 'reused_graph', 'PageRank')?.id).toBe(-1);
+});
+
 test('submits a valid alias update after field validation passes', async () => {
     api.manage.getGraph.mockResolvedValue({
         status: 200,

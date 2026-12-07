@@ -22,7 +22,7 @@ const path = require('node:path');
 const {spawnSync} = require('node:child_process');
 const {REQUIRED_CHECKS, validateReport, main} = require('./run_ui_deployment_regressions');
 const {sessionFixture, queryFixture, graphViewFixture, graphsBySpace,
-    isGraphManagementList} = require('./run_ui_deployment_regressions_impl');
+    isGraphManagementList, graphRequestMatcher, waitForFixtureAcceptance} = require('./run_ui_deployment_regressions_impl');
 
 function passing() {
     return {status: 'passed', checks: REQUIRED_CHECKS.map(name => ({name, status: 'passed'})),
@@ -218,4 +218,26 @@ test('graph management waits do not count brief selector or unrelated requests',
     assert.equal(matches('DEFAULT/graphs?page_no=1'), false);
     assert.equal(matches('soc_graph/graphs/hugegraph?page_no=1'), false);
     assert.equal(matches('soc_graph/graphs?page_no=1', 'POST'), false);
+});
+
+test('sample request waiting and fixture acceptance select only the exact dataset', () => {
+    const path = '/api/v1.3/graphspaces/DEFAULT/graphs/hugegraph/sample';
+    const request = (query, method = 'POST', pathname = path) => ({
+        method: () => method,
+        url: () => `http://localhost:3000${pathname}${query}`,
+    });
+    const matches = graphRequestMatcher('POST', path, 'hlm');
+
+    assert.equal(matches(request('?dataset=hlm')), true);
+    assert.equal(matches(request('?dataset=rank')), false);
+    assert.equal(matches(request('?dataset=hlm&dataset=rank')), false);
+    assert.equal(matches(request('')), false);
+    assert.equal(matches(request('?dataset=hlm', 'GET')), false);
+    assert.equal(matches(request('?dataset=hlm', 'POST', path.replace('DEFAULT', 'soc_graph'))), false);
+});
+
+test('a missing fixture acknowledgment fails within its own timeout', async () => {
+    await waitForFixtureAcceptance(Promise.resolve(), 'POST /sample?dataset=hlm', 5);
+    await assert.rejects(waitForFixtureAcceptance(new Promise(() => {}), 'POST /sample?dataset=hlm', 5),
+        {message: 'Fixture did not accept POST /sample?dataset=hlm'});
 });

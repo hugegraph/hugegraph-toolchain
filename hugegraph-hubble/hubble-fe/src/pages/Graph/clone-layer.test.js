@@ -15,10 +15,13 @@
  * under the License.
  */
 
-import {act, render, screen, waitFor} from '@testing-library/react';
+import {act, fireEvent, render, screen, waitFor} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import {message} from 'antd';
 import {CloneLayer} from './EditLayer';
 import * as api from '../../api';
+import {captureOlapTaskCleanup, clearOlapTasks, getLatestOlapTask, recordOlapTask}
+    from '../../modules/algorithm/olapTaskRegistry';
 import english from '../../i18n/resources/en-US/modules/pages.json';
 import chinese from '../../i18n/resources/zh-CN/modules/pages.json';
 
@@ -38,10 +41,16 @@ jest.mock('../../api', () => ({manage: {getGraph: jest.fn(), cloneGraph: jest.fn
 
 beforeEach(() => {
     jest.clearAllMocks();
+    clearOlapTasks();
     mockLanguage = 'en-US';
     window.matchMedia = jest.fn().mockReturnValue({matches: false,
         addListener: jest.fn(), removeListener: jest.fn()});
     api.manage.getGraph.mockResolvedValue({status: 200, data: {nickname: 'Original'}});
+});
+
+afterEach(() => {
+    act(() => message.destroy());
+    jest.restoreAllMocks();
 });
 
 test('submits only schema cloning and leaves unsupported data cloning unavailable', async () => {
@@ -82,6 +91,73 @@ test('displays a server rejection instead of suggesting an existing graph is a p
     await waitFor(() => expect(screen.getByLabelText('graph.clone.nickname_label')).toHaveValue('Original_Copy'));
     await userEvent.click(screen.getByRole('button', {name: /ok/i}));
     expect(await screen.findByText("The graph 'copy' has existed")).toBeInTheDocument();
+});
+
+test('explains why a pending deletion blocks cloning to the same name', async () => {
+    const previous = captureOlapTaskCleanup('DEFAULT', 'copy');
+    previous.start();
+    recordOlapTask({graphSpace: 'DEFAULT', graph: 'copy', id: -1, algorithm: 'PageRank'});
+    api.manage.cloneGraph.mockResolvedValue({status: 200});
+    const onCancel = jest.fn();
+    render(<CloneLayer open graphspace='DEFAULT' graph='source' onCancel={onCancel} refresh={jest.fn()} />);
+    const name = screen.getByLabelText('graph.clone.name');
+    const submit = screen.getByRole('button', {name: /ok/i});
+    fireEvent.change(name, {target: {value: 'copy'}});
+    await act(async () => fireEvent.click(submit));
+
+    expect(await screen.findByText('graph.form.wait_for_previous_deletion')).toBeInTheDocument();
+    expect(api.manage.getGraph).toHaveBeenCalledTimes(1);
+    expect(api.manage.cloneGraph).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(submit).not.toHaveClass('ant-btn-loading');
+    expect(name).toHaveValue('copy');
+
+    previous.defer();
+    api.manage.getGraph.mockResolvedValueOnce({status: 404, message: 'GraphSpace does not exist'})
+        .mockResolvedValueOnce({status: 404, data: {graph_absent: true}});
+    await act(async () => fireEvent.click(submit));
+    expect(api.manage.cloneGraph).not.toHaveBeenCalled();
+    expect(getLatestOlapTask('DEFAULT', 'copy', 'PageRank')?.id).toBe(-1);
+
+    await act(async () => fireEvent.click(submit));
+    expect(api.manage.cloneGraph).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(getLatestOlapTask('DEFAULT', 'copy', 'PageRank')).toBeUndefined();
+});
+
+test.each([false, true])('keeps a clone draft on a rate-limited name reuse check (empty body: %s)', async empty => {
+    const previous = captureOlapTaskCleanup('DEFAULT', 'copy');
+    previous.defer();
+    recordOlapTask({graphSpace: 'DEFAULT', graph: 'copy', id: -1, algorithm: 'PageRank'});
+    const lookup = Promise.withResolvers();
+    const warning = jest.spyOn(message, 'warning').mockImplementation(() => {});
+    const error = jest.spyOn(message, 'error');
+    api.manage.getGraph.mockImplementationOnce(async () => ({status: 200, data: {nickname: 'Original'}}))
+        .mockImplementationOnce(async (_space, _graph, config) => {
+            await lookup.promise;
+            warning('throttled');
+            return !empty || config?.preserveThrottleStatus ? {status: 429} : undefined;
+        });
+    const onCancel = jest.fn();
+    const refresh = jest.fn();
+    render(<CloneLayer open graphspace='DEFAULT' graph='source' onCancel={onCancel} refresh={refresh} />);
+    const name = screen.getByLabelText('graph.clone.name');
+    const submit = screen.getByRole('button', {name: /ok/i});
+    fireEvent.change(name, {target: {value: 'copy'}});
+    await act(async () => fireEvent.click(submit));
+    expect(submit).toHaveClass('ant-btn-loading');
+
+    await act(async () => lookup.resolve());
+    expect(warning).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+    expect(api.manage.getGraph).toHaveBeenLastCalledWith('DEFAULT', 'copy',
+        expect.objectContaining({preserveThrottleStatus: true}));
+    expect(api.manage.cloneGraph).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(submit).not.toHaveClass('ant-btn-loading');
+    expect(name).toHaveValue('copy');
+    expect(getLatestOlapTask('DEFAULT', 'copy', 'PageRank')?.id).toBe(-1);
 });
 
 test('clones using the stored profile alias when graph detail omits it', async () => {
