@@ -272,6 +272,45 @@ public class IngestTransactionIntegrationTest {
 
     @Test
     public void testDeletingCrossGraphBorrowerKeepsTheNativeOwnersUpload() throws Exception {
+        this.verifyBorrowedUpload(UploadLayout.COMPLETED);
+    }
+
+    @Test
+    public void testDeletingCrossGraphBorrowerKeepsTheNativeOwnersStagedParts() throws Exception {
+        this.verifyBorrowedUpload(UploadLayout.STAGED);
+    }
+
+    @Test
+    public void testDeletingCrossGraphBorrowerKeepsTheNativeOwnersRestoredFile() throws Exception {
+        this.verifyBorrowedUpload(UploadLayout.RESTORED);
+    }
+
+    @Test
+    public void testDetachedLegacyUploadRetainsCleanupRecordWithoutItsOriginalJob() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(root.toString());
+        JobManager owner = this.job();
+        this.jobService.save(owner);
+        Path directory = root.resolve("graph-connection-DEFAULT-hugegraph").resolve("job-" + owner.getId());
+        Path file = Files.writeString(Files.createDirectories(directory).resolve("people.csv"), "name\nmarko\n");
+        FileMapping mapping = this.mapping().setJobId(owner.getId()).setPath(file.toString());
+        this.mappingService.save(mapping);
+        this.mappingService.detachFromJob(mapping.getId(), owner.getId());
+
+        this.mappingService.deleteOrphanedJobFiles();
+        Assert.assertNotNull(this.mappingService.get(mapping.getId()));
+        Assert.assertTrue(Files.exists(file));
+
+        Path unavailable = Files.move(directory, root.resolve("temporarily-unavailable"));
+        this.mappingService.deleteOrphanedJobFiles();
+        Assert.assertNotNull(this.mappingService.get(mapping.getId()));
+        Files.move(unavailable, directory);
+        Files.delete(file);
+        this.mappingService.deleteOrphanedJobFiles();
+        Assert.assertNull(this.mappingService.get(mapping.getId()));
+    }
+
+    private void verifyBorrowedUpload(UploadLayout layout) throws Exception {
         Path root = this.nativeFolder.newFolder().toPath();
         GraphConnection connection = this.connection();
         connection.setGraph("elsewhere");
@@ -297,14 +336,28 @@ public class IngestTransactionIntegrationTest {
             String token = upload.fileToken("DEFAULT", "hugegraph", ownerJob.getId(), List.of(name)).get(name);
             upload.upload("DEFAULT", "hugegraph", ownerJob.getId(),
                           new MockMultipartFile("file", name, "text/csv", contents.getBytes(StandardCharsets.UTF_8)),
-                          name, null, token, 1, 0);
+                          name, null, token, layout == UploadLayout.STAGED ? 2 : 1, 0);
             FileMapping owner = this.mappingService.get("DEFAULT", "hugegraph", ownerJob.getId(), name);
-            Assert.assertEquals(FileMappingStatus.COMPLETED, owner.getFileStatus());
-            Path source = Path.of(owner.getPath());
-            Assert.assertEquals("file-mapping-" + owner.getId(), source.getParent().getFileName().toString());
-            Path sibling = Files.writeString(source.getParent().getParent().resolve("unrelated.txt"), "keep");
+            Path ownerPath = Path.of(owner.getPath());
+            Path jobPath = layout == UploadLayout.STAGED ? ownerPath.getParent() : ownerPath.getParent().getParent();
+            Path source = ownerPath;
+            if (layout == UploadLayout.STAGED) {
+                Assert.assertEquals(FileMappingStatus.UPLOADING, owner.getFileStatus());
+                source = ownerPath.resolve(name + "-0");
+            } else {
+                Assert.assertEquals("file-mapping-" + owner.getId(), ownerPath.getParent().getFileName().toString());
+                if (layout == UploadLayout.RESTORED) {
+                    source = jobPath.resolve(name);
+                    this.mappingService.restoreMovedUpload(ownerPath.toString(), source.toString());
+                    owner.setPath(source.toString());
+                    owner.setFileStatus(FileMappingStatus.UPLOADING);
+                    this.mappingService.update(owner);
+                }
+            }
+            Path sibling = Files.writeString(jobPath.resolve("unrelated.txt"), "keep");
 
             FileMapping borrowed = this.nativeMapping(source, "beta").setGraph("elsewhere");
+            borrowed.setName(source.getFileName().toString());
             LoadTask borrower = this.jobService.createIngestTask(this.job().setGraph("elsewhere"), borrowed,
                                                                  connection, this.client());
             this.finishFixture(borrower, LoadStatus.SUCCEED);
@@ -317,11 +370,15 @@ public class IngestTransactionIntegrationTest {
 
             this.jobService.deleteJob(ownerJob.getId());
             this.assertTableCounts(0, 0, 0);
-            Assert.assertFalse(Files.exists(source.getParent()));
+            Assert.assertFalse(Files.exists(source));
             Assert.assertEquals("keep", Files.readString(sibling));
         } finally {
             server.stop(0);
         }
+    }
+
+    private enum UploadLayout {
+        COMPLETED, STAGED, RESTORED
     }
 
     @Test

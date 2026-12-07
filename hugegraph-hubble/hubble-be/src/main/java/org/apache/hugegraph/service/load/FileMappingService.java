@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.SecureRandom;
@@ -386,7 +387,13 @@ public class FileMappingService {
 
     public void deleteDiskFile(FileMapping mapping) {
         File file = this.requirePathUnderUploadRoot(mapping.getPath());
-        if (this.isBorrowedNativeUpload(file.toPath(), mapping)) {
+        Path relative = this.uploadRootPath().relativize(file.toPath());
+        if (relative.getNameCount() >= 2 && relative.getName(0).toString().startsWith(CONN_PREIFX) &&
+            NATIVE_UPLOAD_JOB.matcher(relative.getName(1).toString()).matches()) {
+            Path target = this.nativeUploadCleanupTarget(file.toPath(), relative, mapping);
+            if (target != null) {
+                this.deletePathIfExists(target.toFile(), mapping.getId());
+            }
             return;
         }
         if (file.isDirectory()) {
@@ -402,24 +409,31 @@ public class FileMappingService {
         }
     }
 
-    private boolean isBorrowedNativeUpload(Path path, FileMapping mapping) {
-        Path relative = this.uploadRootPath().relativize(path);
-        if (relative.getNameCount() != 4) {
-            return false;
-        }
+    private Path nativeUploadCleanupTarget(Path path, Path relative, FileMapping mapping) {
         String connection = relative.getName(0).toString();
         String job = relative.getName(1).toString();
-        String directory = relative.getName(2).toString();
-        if (!connection.startsWith(CONN_PREIFX) || !NATIVE_UPLOAD_JOB.matcher(job).matches() ||
-            !NATIVE_UPLOAD_MAPPING.matcher(directory).matches()) {
-            return false;
+        if (!connection.equals(CONN_PREIFX + mapping.getGraphSpace() + "-" + mapping.getGraph()) ||
+            !path.getFileName().toString().equals(mapping.getName())) {
+            return null;
         }
-
-        // Detach preserves the mapping ID, which is part of the completed upload's path.
+        boolean sameJob = job.equals(JOB_PREIFX + mapping.getJobId());
         Integer id = mapping.getId();
-        return id == null || !directory.equals(FILE_PREIFX + id) ||
-               !connection.equals(CONN_PREIFX + mapping.getGraphSpace() + "-" + mapping.getGraph()) ||
-               (!job.equals(JOB_PREIFX + mapping.getJobId()) && !Integer.valueOf(-id).equals(mapping.getJobId()));
+        boolean detached = id != null && Integer.valueOf(-id).equals(mapping.getJobId());
+        if (relative.getNameCount() == 3) {
+            // A staging directory or restored file is owned by the job, not its parent directory.
+            if (detached && (!Files.isDirectory(path.getParent(), LinkOption.NOFOLLOW_LINKS) ||
+                             !Files.notExists(path, LinkOption.NOFOLLOW_LINKS))) {
+                throw new InternalException("Cannot confirm the original job of detached upload %s", id);
+            }
+            return sameJob ? path : null;
+        }
+        if (relative.getNameCount() != 4) {
+            return null;
+        }
+        String directory = relative.getName(2).toString();
+        // Detach preserves the mapping ID, which is part of the completed upload's path.
+        return id != null && NATIVE_UPLOAD_MAPPING.matcher(directory).matches() && directory.equals(FILE_PREIFX + id) &&
+               (sameJob || detached) ? path.getParent() : null;
     }
 
     public void cleanupMappings(List<FileMapping> mappings) {
