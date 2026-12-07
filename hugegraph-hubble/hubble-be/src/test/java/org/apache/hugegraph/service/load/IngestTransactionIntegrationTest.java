@@ -680,6 +680,64 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test
+    public void testStoppedLegacyChildCanRetryAfterExecutorRejection() throws Exception {
+        this.assertStoppedLegacyChildRetryAfterRejection(false);
+    }
+
+    @Test
+    public void testDisablingJobRevokesStoppedChildRetryAfterExecutorRejection() throws Exception {
+        this.assertStoppedLegacyChildRetryAfterRejection(true);
+    }
+
+    private void assertStoppedLegacyChildRetryAfterRejection(boolean disable) throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping mapping = this.persistedNativeMapping(job.getId(), "retry.csv",
+                writeOrphanCleanupSource(uploadRoot, "retry"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
+               .andExpect(status().isOk());
+            LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
+            this.stopOnNativeSignal(this.taskService.retainedTask(child.getId()));
+            mvc.perform(post(endpoint + "/stop").param("task_id", child.getId().toString()))
+               .andExpect(status().isOk());
+            Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(child.getId()).getStatus());
+            Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+            this.executor.rejectAt(2);
+            Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", child.getId().toString())));
+            Assert.assertEquals(2, this.executor.executions());
+            Mockito.verify(loaders.constructed().get(1)).shutdown();
+            Assert.assertNull(this.taskService.retainedTask(child.getId()));
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(child.getId()).getStatus());
+            Assert.assertEquals(Boolean.TRUE, this.taskService.get(child.getId()).getDispatchRetryable());
+            Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
+
+            if (disable) {
+                this.ingestEndpoint().perform(put(Constant.API_VERSION + "ingest/tasks/" + job.getId() + "/disable"))
+                    .andExpect(status().isOk());
+                Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+                Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                        .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                        .param("task_id", child.getId().toString())));
+                Assert.assertEquals(2, this.executor.executions());
+            } else {
+                mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                           .param("task_id", child.getId().toString())).andExpect(status().isOk());
+                Assert.assertEquals(3, this.executor.executions());
+                Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(child.getId()).getStatus());
+                Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+            }
+        }
+    }
+
     private void assertLegacyRetryAfterAllDispatchesRejected(boolean disable) throws Exception {
         JobManager job = this.saveLegacyJob();
         Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
@@ -910,6 +968,33 @@ public class IngestTransactionIntegrationTest {
                             this.taskService.get(rejectedId).getStatus());
         this.taskService.remove(rejectedId);
         Assert.assertNull(this.taskService.get(rejectedId));
+    }
+
+    @Test
+    public void testIngestTaskListShowsRejectedDispatchWhileFailureWriteIsUnavailable() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping mapping = this.persistedMapping(job.getId(), "rejected.csv");
+        this.executor.rejectAt(1);
+        this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_summary_failed_marker " +
+                          "CHECK (load_status <> " + LoadStatus.FAILED.getValue() + ")");
+        try {
+            this.loadTaskEndpoint().perform(post(this.legacyTaskPath(job.getId()) + "/start")
+                                            .param("file_mapping_ids", mapping.getId().toString()))
+                .andExpect(status().isOk());
+            LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
+            Assert.assertEquals(LoadStatus.RUNNING, child.getStatus());
+
+            this.ingestReadEndpoint().perform(get(Constant.API_VERSION + "ingest/tasks/list"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.records[0].task_id").value(job.getId()))
+                .andExpect(jsonPath("$.data.records[0].last_metrics.status").value("FAILED"))
+                .andExpect(jsonPath("$.data.records[0].job_summary.failed_count").value(1))
+                .andExpect(jsonPath("$.data.records[0].job_summary.running_count").value(0));
+            Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(child.getId()).getStatus());
+        } finally {
+            this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_summary_failed_marker");
+            this.taskService.retryDispatchFailure();
+        }
     }
 
     private MockMvc ingestReadEndpoint() {
@@ -1571,6 +1656,15 @@ public class IngestTransactionIntegrationTest {
 
     @Test
     public void testOrphanSweepRemovesOnlyProvenCompletedTaskArtifacts() throws Exception {
+        this.assertOrphanSweepRemovesOnlyProvenCompletedTaskArtifacts(false);
+    }
+
+    @Test
+    public void testOrphanSweepPreservesMappingWithTrailingOptionsJson() throws Exception {
+        this.assertOrphanSweepRemovesOnlyProvenCompletedTaskArtifacts(true);
+    }
+
+    private void assertOrphanSweepRemovesOnlyProvenCompletedTaskArtifacts(boolean trailingOptions) throws Exception {
         JobManager job = this.saveLegacyJob();
         Path artifactRoot = this.temporaryMappingArtifactRoot();
         Path uploadRoot = artifactRoot.getParent();
@@ -1633,6 +1727,11 @@ public class IngestTransactionIntegrationTest {
         // Keep the owned path marker in the malformed payload so the row is a sweep candidate.
         String malformedOptions = "{\"password\":\"fixture-sweep-secret-canary\",\"file\":\"" +
                                   corruptSnapshot + "\"";
+        if (trailingOptions) {
+            String originalOptions = this.jdbc.queryForObject("SELECT options FROM load_task WHERE id = ?",
+                                                              String.class, corruptTask.getId());
+            malformedOptions = originalOptions + " {\"password\":\"fixture-sweep-secret-canary\"}";
+        }
         this.jdbc.update("UPDATE load_task SET load_status = ?, options = ? WHERE id = ?",
                          LoadStatus.SUCCEED.getValue(), malformedOptions, corruptTask.getId());
 
@@ -1647,6 +1746,19 @@ public class IngestTransactionIntegrationTest {
         Assert.assertEquals(completedSnapshot.toString(), this.taskService.get(completeTask.getId()).getOptions().file);
 
         this.jobService.removeByGraph("DEFAULT", "hugegraph");
+        if (!trailingOptions) {
+            Path offlineArtifacts = artifactRoot.resolveSibling("offline-artifacts");
+            Files.move(artifactRoot, offlineArtifacts);
+            Files.createDirectory(artifactRoot);
+            try {
+                this.taskService.cleanupDetachedTaskArtifacts();
+                Assert.assertEquals(completedSnapshot.toString(),
+                                    this.taskService.get(completeTask.getId()).getOptions().file);
+            } finally {
+                Files.delete(artifactRoot);
+                Files.move(offlineArtifacts, artifactRoot);
+            }
+        }
         this.mappingService.deleteOrphanedJobFiles();
 
         Assert.assertNull(this.jobService.get(job.getId()));

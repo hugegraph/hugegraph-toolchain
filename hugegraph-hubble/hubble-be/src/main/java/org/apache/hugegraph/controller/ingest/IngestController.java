@@ -312,6 +312,7 @@ public class IngestController extends BaseController {
 
             // Build ingestion_mapping with structs from file mappings
             List<LoadTask> tasks = loadTaskService.taskListByJob(job.getId());
+            tasks.forEach(loadTaskService::presentDispatchStatus);
             List<Map<String, Object>> structs = tasks.stream().map(t -> {
                 Map<String, Object> struct = new HashMap<>();
                 Map<String, Object> input = new HashMap<>();

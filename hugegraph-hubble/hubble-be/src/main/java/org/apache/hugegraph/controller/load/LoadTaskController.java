@@ -216,7 +216,7 @@ public class LoadTaskController extends BaseController {
                           @RequestParam("task_id") int taskId) {
         return this.controlTask(graphSpace, graph, jobId, taskId,
                                 "load.task.retry.no-permission", FailedBatchAction.RETRY,
-                                () -> this.service.retry(taskId, this.getToken()));
+                                () -> this.service.retryLegacyTask(taskId, this.getToken()));
     }
 
     private enum FailedBatchAction { DENY, STOP, RETRY }

@@ -24,6 +24,7 @@ import org.apache.hugegraph.loader.executor.LoadOptions;
 
 import com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 
 public class LoadTaskOptionsTypeHandler extends JacksonTypeHandler {
 
@@ -38,7 +39,9 @@ public class LoadTaskOptionsTypeHandler extends JacksonTypeHandler {
     @Override
     public Object parse(String json) {
         try {
-            return getObjectMapper().readValue(json, LoadOptions.class);
+            return getObjectMapper().readerFor(LoadOptions.class)
+                                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                                    .readValue(json);
         } catch (JsonProcessingException failure) {
             // The stock handler logs the raw JSON, which can contain old credentials.
             throw new IllegalArgumentException("Could not read load task options: " +

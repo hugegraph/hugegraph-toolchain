@@ -512,11 +512,14 @@ public class LoadTaskService {
                     return;
                 }
                 Path directory = this.ownedMappingDirectory(current);
-                if (directory == null) {
+                if (directory == null || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
                     return;
                 }
-                if (Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-                    this.deleteTaskArtifacts(directory, current.getId(), null);
+                try {
+                    LoadTaskArtifacts.deletePresentDirectory(directory);
+                } catch (IOException failure) {
+                    log.warn("Could not remove detached artifacts for load task {}", current.getId(), failure);
+                    return;
                 }
                 if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
                     // Keep the row for job ID allocation, but stop retrying the removed path.
@@ -712,17 +715,18 @@ public class LoadTaskService {
     }
 
     private void execute(LoadTask task) {
-        this.execute(task, false);
+        this.execute(task, false, false);
     }
 
-    private void execute(LoadTask task, boolean retryUndispatched) {
+    private void execute(LoadTask task, boolean retryUndispatched, boolean legacyRetry) {
         synchronized (this.admissionLock) {
             AcceptedRun run = this.accept(task);
             this.runningTaskContainer.put(task.getId(), task);
             try {
                 this.taskExecutor.execute(task, () -> this.complete(run));
             } catch (RuntimeException | Error failure) {
-                this.failDispatch(run, failure, false, retryUndispatched);
+                boolean rejectedLegacyRetry = legacyRetry && failure instanceof RejectedExecutionException;
+                this.failDispatch(run, failure, rejectedLegacyRetry, retryUndispatched);
                 throw failure;
             }
         }
@@ -759,9 +763,9 @@ public class LoadTaskService {
         }
     }
 
-    private void updateAndExecute(LoadTask task, boolean retryUndispatched, boolean restartFailedBatch) {
+    private void updateAndExecute(LoadTask task, boolean retryUndispatched, RetryMode mode) {
         try {
-            if (restartFailedBatch) {
+            if (mode == RetryMode.FAILED_BATCH) {
                 this.persistFailedBatchRetry(task);
             } else {
                 this.update(task);
@@ -774,7 +778,7 @@ public class LoadTaskService {
             throw failure;
         }
         // Frontend resume/retry must preserve a synchronous dispatch failure.
-        this.execute(task, retryUndispatched);
+        this.execute(task, retryUndispatched, mode == RetryMode.LEGACY);
     }
 
     private void persistFailedBatchRetry(LoadTask task) {
@@ -1013,7 +1017,7 @@ public class LoadTaskService {
                     boolean retryUndispatched = this.reconnectForRetry(task, token, false,
                                                                          "load.task.resume.no-permission");
                     task.setStatus(LoadStatus.RUNNING);
-                    this.updateAndExecute(task, retryUndispatched, false);
+                    this.updateAndExecute(task, retryUndispatched, RetryMode.STANDARD);
                 } finally {
                     task.unlock();
                 }
@@ -1219,16 +1223,22 @@ public class LoadTaskService {
         });
     }
 
+    private enum RetryMode { STANDARD, LEGACY, FAILED_BATCH }
+
     public LoadTask retry(int taskId, String token) {
-        return this.retry(taskId, token, false);
+        return this.retry(taskId, token, RetryMode.STANDARD);
     }
 
     // The legacy controller holds the job reservation through admission.
-    public LoadTask retryFailedBatch(int taskId, String token) {
-        return this.retry(taskId, token, true);
+    public LoadTask retryLegacyTask(int taskId, String token) {
+        return this.retry(taskId, token, RetryMode.LEGACY);
     }
 
-    private LoadTask retry(int taskId, String token, boolean restartFailedBatch) {
+    public LoadTask retryFailedBatch(int taskId, String token) {
+        return this.retry(taskId, token, RetryMode.FAILED_BATCH);
+    }
+
+    private LoadTask retry(int taskId, String token, RetryMode mode) {
         try (TaskReservation reservation = this.reserveTasks(Collections.singletonList(taskId))) {
             synchronized (this.admissionLock) {
                 this.checkAcceptingLoads();
@@ -1250,12 +1260,12 @@ public class LoadTaskService {
                 try {
                     // Set work mode in normal mode, load from begin
                     task.getOptions().incrementalMode = false;
-                    boolean retryUndispatched = this.reconnectForRetry(task, token, restartFailedBatch,
+                    boolean retryUndispatched = this.reconnectForRetry(task, token, mode == RetryMode.FAILED_BATCH,
                                                                          "load.task.retry.no-permission");
                     task.setStatus(LoadStatus.RUNNING);
                     task.setLastDuration(0L);
                     task.setCurrDuration(0L);
-                    this.updateAndExecute(task, retryUndispatched, restartFailedBatch);
+                    this.updateAndExecute(task, retryUndispatched, mode);
                 } finally {
                     task.unlock();
                 }
