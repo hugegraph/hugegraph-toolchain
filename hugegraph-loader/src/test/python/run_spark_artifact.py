@@ -136,9 +136,10 @@ def main():
     previous = set((spark / "work").glob("app-*"))
     errors = []
     cleanup = False
+    phases = (("vertex", "verify-vertices"), ("edge", "verify-all"), ("mixed", "verify-mixed"))
     try:
         fixture("prepare")
-        for phase in ("vertex", "edge"):
+        for phase, verification in phases:
             classlog = work / (phase + "-classes.log")
             options = "-XX:ActiveProcessorCount=2 " + log4j + " " + shlex.quote(
                 "-Xlog:class+load=info:file=" + str(classlog))
@@ -149,15 +150,15 @@ def main():
                       if "org.apache.hugegraph.loader.spark.HugeGraphSparkLoader source:" in line]
             if len(loaded) != 1 or jar.name not in loaded[0]:
                 raise RuntimeError("Loader main was not loaded from the packaged shaded jar")
-            fixture("verify-vertices" if phase == "vertex" else "verify-all")
+            fixture(verification)
         invalid = work / "invalid.json"
         invalid.write_text('{"vertices":', encoding="utf-8")
         run(base + ["--file", str(invalid)] + app, work / "failure-exit.log", env, work, expected=1)
         runtime_log = (work / "logs/hugegraph-loader.log").read_text()
         versions = re.findall(r"Running Spark version ([^\s]+)", runtime_log)
-        if len(versions) < 2 or set(versions) != {"3.5.8"}:
+        if len(versions) < len(phases) or set(versions) != {"3.5.8"}:
             raise RuntimeError("Unexpected Spark runtime version")
-        if len(re.findall(r"Spark Loader runtime: Java 17[^\n]*default charset US-ASCII", runtime_log)) != 2:
+        if len(re.findall(r"Spark Loader runtime: Java 17[^\n]*default charset US-ASCII", runtime_log)) != len(phases):
             raise RuntimeError("Missing Java 17 / US-ASCII driver evidence")
     except Exception as error:
         errors.append(redact(str(error), env))
@@ -172,8 +173,8 @@ def main():
     if not cleanup:
         errors.append("Fixture cleanup was not verified")
     applications = sorted(set((spark / "work").glob("app-*")) - previous)
-    if len(applications) != 2:
-        errors.append("Expected two independent-executor applications")
+    if len(applications) != len(phases):
+        errors.append(f"Expected {len(phases)} independent-executor applications")
     for index, application in enumerate(applications):
         executors = list(application.glob("*/logs/hugegraph-loader.log"))
         if not executors:
@@ -194,9 +195,10 @@ def main():
     summary = {"server_baseline": args.server_baseline, "backend": args.backend,
                "auth_mode": args.auth_mode, "artifact_sha256": digest.hexdigest(),
                "source_commit": env.get("SOURCE_COMMIT"), "candidate_dependency_commit": env.get("SERVER_COMMIT"),
-               "expected_vertices": 2, "expected_edges": 1,
+               "expected_vertices": 3, "expected_edges": 1,
                "vertices_verified": (work / "verify-vertices.json").exists(),
                "edges_and_unicode_id_verified": (work / "verify-all.json").exists(),
+               "mixed_inputs_verified": (work / "verify-mixed.json").exists(),
                "cleanup_verified": cleanup,
                "independent_applications": len(applications), "passed": not errors, "errors": errors}
     (evidence / "result.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

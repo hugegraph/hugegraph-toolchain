@@ -128,6 +128,30 @@ public class SparkRowTest {
     }
 
     @Test
+    public void testAllSkippedInputsReturnWithoutStartingSpark() throws Exception {
+        String oldMaster = System.getProperty("spark.master");
+        String oldDeployMode = System.getProperty("spark.submit.deployMode");
+        Path mapping = Files.createTempFile("spark-skipped-inputs-", ".json");
+        try {
+            System.setProperty("spark.master", "invalid-skipped-input-preflight-master");
+            System.setProperty("spark.submit.deployMode", "client");
+            Map<String, Object> input = Map.of("type", "file", "format", "CSV",
+                                              "path", "unused-skipped-source.csv",
+                                              "header", List.of("name"));
+            Map<String, Object> struct = Map.of("id", "disabled", "skip", true, "input", input,
+                                                "vertices", List.of(Map.of("label", "person", "id", "name")));
+            Files.writeString(mapping, JsonUtil.toJson(Map.of(
+                    "version", "2.0", "structs", List.of(struct))));
+            new HugeGraphSparkLoader(
+                    new String[]{"--file", mapping.toString(), "--graph", "fixture"}).load();
+        } finally {
+            restoreProperty("spark.master", oldMaster);
+            restoreProperty("spark.submit.deployMode", oldDeployMode);
+            Files.deleteIfExists(mapping);
+        }
+    }
+
+    @Test
     public void testHeaderlessMappingsAndJsonRemainSupported() {
         for (String type : Arrays.asList("file", "hdfs")) {
             for (String format : Arrays.asList("CSV", "TEXT")) {

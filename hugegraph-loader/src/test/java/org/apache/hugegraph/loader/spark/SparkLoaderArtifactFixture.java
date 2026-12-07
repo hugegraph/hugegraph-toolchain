@@ -31,7 +31,8 @@ import org.apache.hugegraph.loader.util.JsonUtil;
 public final class SparkLoaderArtifactFixture {
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 2 || !Set.of("prepare", "verify-vertices", "verify-all", "cleanup").contains(args[0])) {
+        if (args.length != 2 || !Set.of("prepare", "verify-vertices", "verify-all",
+                                        "verify-mixed", "cleanup").contains(args[0])) {
             throw new IllegalArgumentException("Expected fixture mode and work directory");
         }
         String mode = args[0];
@@ -48,6 +49,7 @@ public final class SparkLoaderArtifactFixture {
         String knows = prefix + "_knows";
         String first = prefix + "_a";
         String second = prefix + "_\u5317\u4eac";
+        String third = prefix + "_mixed";
         var builder = HugeClient.builder(required("HUGEGRAPH_TEST_URL"), required("HUGEGRAPH_TEST_GRAPH"));
         if (!"anonymous".equals(System.getenv("HUGEGRAPH_TEST_AUTH_MODE"))) {
             builder.configUser(required("HUGEGRAPH_TEST_USERNAME"), required("HUGEGRAPH_TEST_PASSWORD"));
@@ -61,24 +63,37 @@ public final class SparkLoaderArtifactFixture {
                 client.schema().edgeLabel(knows).sourceLabel(person).targetLabel(person).create();
                 Path vertices = dir.resolve("vertices.json");
                 Path edges = dir.resolve("edges.json");
+                Path mixed = dir.resolve("mixed.json");
                 Files.writeString(vertices, JsonUtil.toJson(Map.of(name, first, age, 21)) + "\n" +
                                             JsonUtil.toJson(Map.of(name, second, age, 32)) + "\n",
                                   StandardCharsets.UTF_8);
                 Files.writeString(edges, JsonUtil.toJson(Map.of("source_name", first, "target_name", second)) + "\n",
                                   StandardCharsets.UTF_8);
+                Files.writeString(mixed, JsonUtil.toJson(Map.of(name, third, age, 43)) + "\n",
+                                  StandardCharsets.UTF_8);
                 write(dir.resolve("vertex-struct.json"), Map.of("vertices", List.of(Map.of(
                       "label", person, "id", name, "input", input(vertices, List.of(name, age))))));
+                List<Map<String, String>> vertexMappings = List.of(Map.of("label", person, "id", name));
+                write(dir.resolve("mixed-struct.json"), Map.of("version", "2.0", "structs", List.of(
+                      Map.of("id", "disabled", "skip", true, "vertices", vertexMappings,
+                             "input", input(dir.resolve("must-not-be-read.json"), List.of(name, age))),
+                      Map.of("id", "enabled", "vertices", vertexMappings,
+                             "input", input(mixed, List.of(name, age))))));
                 write(dir.resolve("edge-struct.json"), Map.of("edges", List.of(Map.of(
                       "label", knows, "source", List.of("source_name"), "target", List.of("target_name"),
                       "input", input(edges, List.of("source_name", "target_name")),
                       "field_mapping", Map.of("source_name", name, "target_name", name)))));
             } else if (mode.startsWith("verify")) {
-                if (client.graph().listVertices(person).size() != 2 ||
+                boolean verifyMixed = mode.equals("verify-mixed");
+                if (client.graph().listVertices(person).size() != (verifyMixed ? 3 : 2) ||
                     ((Number) client.graph().getVertex(first).property(age)).intValue() != 21 ||
                     ((Number) client.graph().getVertex(second).property(age)).intValue() != 32) {
                     throw new AssertionError("Vertex readback mismatch");
                 }
-                if (mode.equals("verify-all")) {
+                if (verifyMixed && ((Number) client.graph().getVertex(third).property(age)).intValue() != 43) {
+                    throw new AssertionError("Enabled mixed input vertex is missing");
+                }
+                if (!mode.equals("verify-vertices")) {
                     var edges = client.graph().listEdges(knows);
                     if (edges.size() != 1 || !first.equals(edges.get(0).sourceId()) ||
                         !second.equals(edges.get(0).targetId())) {
