@@ -113,6 +113,17 @@ sh bin/hugegraph-loader.sh -g hugegraph -f example/file/struct.json -s example/f
 
 More details is in the [doc](https://hugegraph.apache.org/docs/quickstart/hugegraph-loader/)
 
+#### Kafka offsets
+
+Loader commits Kafka offsets after all graph writes for the fetched records succeed, including any
+per-record fallback writes. Restarting may replay records when writes succeeded but Kafka did not
+receive the offset commit. Choose stable graph IDs if repeated writes must target the same records.
+
+For a partition with no committed offset, Loader saves its first position before reading. The
+`from_beginning` setting selects the earliest retained record or the end of the partition. If
+Kafka retention removes an existing committed position, Loader stops and reports the failed read.
+Check for missing data before choosing a new consumer group or resetting its offsets.
+
 #### Arguments from a file
 
 The launcher accepts JCommander's `@file` syntax. Put each option and its value on separate lines:
