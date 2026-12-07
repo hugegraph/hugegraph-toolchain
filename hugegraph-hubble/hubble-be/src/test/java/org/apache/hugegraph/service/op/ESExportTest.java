@@ -20,6 +20,7 @@ package org.apache.hugegraph.service.op;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
@@ -148,6 +149,27 @@ public class ESExportTest {
         List<Request> seen = new ArrayList<>(this.requests);
         Assert.assertEquals(3, seen.size());
         assertCleared(seen.get(2), "partial");
+    }
+
+    @Test
+    public void testLogExportClearsLatestCursorWhenTimestampConversionFails() {
+        String invalidTimestamp = "not-a-timestamp";
+        ObjectNode malformed = page("latest", 0, "three");
+        ((ObjectNode) malformed.at("/hits/hits/0/_source")).put("@timestamp", invalidTimestamp);
+        this.replies.add(page("first", 0, "one", "two"));
+        this.replies.add(malformed);
+        this.replyToClear();
+
+        LogService.LogReq params = new LogService.LogReq();
+        params.services = List.of("ops");
+        DateTimeParseException failure = (DateTimeParseException) Assert.assertThrows(
+                DateTimeParseException.class, () -> this.logs(5).export(params));
+        Assert.assertEquals(invalidTimestamp, failure.getParsedString());
+
+        List<Request> seen = new ArrayList<>(this.requests);
+        Assert.assertEquals(3, seen.size());
+        Assert.assertEquals("first", seen.get(1).body().get("scroll_id").asText());
+        assertCleared(seen.get(2), "latest");
     }
 
     @Test
