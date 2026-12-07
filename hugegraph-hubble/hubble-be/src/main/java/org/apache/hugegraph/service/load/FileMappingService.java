@@ -25,7 +25,6 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.SecureRandom;
@@ -230,10 +229,10 @@ public class FileMappingService {
 
         Path directory = Path.of(dirPath);
         Path destFile = directory.resolve(fileName + "-" + index);
-        Path pendingPart = null;
+        Path pendingPart = directory.resolve(".part.tmp");
         try {
+            Files.deleteIfExists(pendingPart);
             this.checkUsableSpace(directory, srcFile.getSize());
-            pendingPart = Files.createTempFile(directory, ".part-", ".tmp");
             srcFile.transferTo(pendingPart.toFile().getAbsoluteFile());
             if (Files.size(pendingPart) != srcFile.getSize()) {
                 throw new IOException("The uploaded part size changed during transfer");
@@ -251,16 +250,15 @@ public class FileMappingService {
         return result;
     }
 
-    // The caller holds the upload file lock. A negative size means the upload is incomplete.
-    public long tryMergePartFiles(String dirPath, String fileName, int total,
-                                  LongConsumer validateSize) {
+    // The caller holds the upload file lock. A null result means the upload is incomplete.
+    public MergedUpload tryMergePartFiles(String dirPath, String fileName, int total,
+                                          LongConsumer validateSize) {
         Path directory = Path.of(dirPath);
-        Path temporary = null;
-        boolean cleanup = true;
+        Path merged = directory.resolve(fileName);
         try {
             List<UploadPart> parts = this.readParts(directory, fileName);
             if (parts.size() != total) {
-                return -1L;
+                return null;
             }
             parts.sort(Comparator.comparingInt(UploadPart::index));
             long size = 0L;
@@ -273,48 +271,36 @@ public class FileMappingService {
             }
             validateSize.accept(size);
 
-            if (total > 1) {
-                this.checkUsableSpace(directory, size);
-            }
-            temporary = Files.createTempDirectory(directory.getParent(), "..upload-");
-            Path merged = temporary.resolve("merged");
-            if (total > 1) {
-                try (OutputStream output = Files.newOutputStream(merged)) {
-                    for (UploadPart part : parts) {
-                        long written = Files.copy(part.path(), output);
-                        if (written != part.size()) {
-                            throw new IOException("An upload part changed during merge");
-                        }
+            // An interrupted attempt can only leave output inside this mapping's directory.
+            Files.deleteIfExists(merged);
+            this.checkUsableSpace(directory, size);
+            try (OutputStream output = Files.newOutputStream(merged)) {
+                for (UploadPart part : parts) {
+                    long written = Files.copy(part.path(), output);
+                    if (written != part.size()) {
+                        throw new IOException("An upload part changed during merge");
                     }
                 }
-            }
-            Path savedParts = temporary.resolve("parts");
-            // Keep the original files until the merged result is in place.
-            Files.move(directory, savedParts, StandardCopyOption.ATOMIC_MOVE);
-            try {
-                Path source = total == 1 ?
-                              savedParts.resolve(parts.get(0).path().getFileName()) : merged;
-                Files.move(source, directory, StandardCopyOption.ATOMIC_MOVE);
             } catch (IOException failure) {
-                try {
-                    Files.move(savedParts, directory, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException restoreFailure) {
-                    cleanup = false;
-                    this.deleteTemporaryUpload(merged);
-                    log.error("Failed to restore upload parts from {}", savedParts, restoreFailure);
-                    failure.addSuppressed(restoreFailure);
-                }
+                this.deleteTemporaryUpload(merged);
                 throw failure;
             }
-            return size;
+            return new MergedUpload(merged, size, parts.stream().map(UploadPart::path).toList());
         } catch (IOException | ArithmeticException e) {
             log.error("Failed to merge upload parts in {}", directory, e);
             throw new InternalException("load.upload.merge-file.failed", e);
-        } finally {
-            if (cleanup) {
-                this.deleteTemporaryUpload(temporary);
-            }
         }
+    }
+
+    public void finishMergedUpload(MergedUpload upload, boolean completed) {
+        if (completed) {
+            upload.parts().forEach(this::deleteTemporaryUpload);
+        } else {
+            this.deleteTemporaryUpload(upload.path());
+        }
+    }
+
+    public record MergedUpload(Path path, long size, List<Path> parts) {
     }
 
     private List<UploadPart> readParts(Path directory, String fileName)
@@ -381,64 +367,26 @@ public class FileMappingService {
         setting.setColumnValues(columns.values());
     }
 
-    public String moveToNextLevelDir(FileMapping mapping) {
-        File currFile = this.requirePathUnderUploadRoot(mapping.getPath());
-        String destPath = Paths.get(currFile.getParentFile().getPath(),
-                                    FILE_PREIFX + mapping.getId())
-                               .toString();
-        File destDir = new File(destPath);
-        try {
-            FileUtils.moveFileToDirectory(currFile, destDir, true);
-        } catch (IOException e) {
-            this.remove(mapping.getId());
-            throw new InternalException(
-                      "Failed to move file to next level directory");
-        }
-        return Paths.get(destPath, currFile.getName()).toString();
-    }
-
-    public void restoreMovedUpload(String movedPath, String originalPath) {
-        File movedFile = this.requirePathUnderUploadRoot(movedPath);
-        File originalFile = this.requirePathUnderUploadRoot(originalPath);
-        if (!movedFile.exists()) {
-            if (originalFile.exists()) {
-                return;
-            }
-            throw new InternalException(
-                      "Failed to restore upload file after database rollback");
-        }
-        try {
-            originalFile = this.requirePathUnderUploadRoot(originalPath);
-            FileUtils.moveFile(movedFile, originalFile);
-        } catch (IOException e) {
-            throw new InternalException(
-                      "Failed to restore upload file after database rollback",
-                      e);
-        }
-
-        File movedDirectory = movedFile.getParentFile();
-        String[] children = movedDirectory == null ? null :
-                            movedDirectory.list();
-        if (children != null && children.length == 0 &&
-            !movedDirectory.delete()) {
-            log.warn("Failed to remove empty upload directory {}",
-                     movedDirectory);
-        }
-    }
-
     public void deleteDiskFile(FileMapping mapping) {
         File file = this.requirePathUnderUploadRoot(mapping.getPath());
-        if (file.isDirectory()) {
+        File parent = file.getParentFile();
+        if (file.isDirectory() || parent == null) {
             this.deletePathIfExists(file, mapping.getId());
-        } else {
-            File parentDir = file.getParentFile();
-            if (parentDir == null) {
-                log.info("Skip deleting file mapping {} because {} has no " +
-                         "parent directory", mapping.getId(), mapping.getPath());
-                return;
-            }
-            this.deletePathIfExists(parentDir, mapping.getId());
+            return;
         }
+
+        Path configuredPath = Path.of(mapping.getPath()).toAbsolutePath().normalize();
+        Path configuredParent = configuredPath.getParent();
+        String directoryName = configuredParent.getFileName() == null ?
+                               "" : configuredParent.getFileName().toString();
+        File grandparent = parent.getParentFile();
+        boolean multipartDirectory = grandparent != null && grandparent.getName().startsWith(JOB_PREIFX) &&
+                                     ((FILE_PREIFX + mapping.getId()).equals(directoryName) ||
+                                      directoryName.equals(mapping.getName()) &&
+                                      configuredPath.getFileName().toString().equals(mapping.getName()));
+        boolean directIngestDirectory = grandparent != null &&
+                                        grandparent.toPath().equals(this.uploadRootPath().resolve("ingest"));
+        this.deletePathIfExists(multipartDirectory || directIngestDirectory ? parent : file, mapping.getId());
     }
 
     public void cleanupMappings(List<FileMapping> mappings) {
@@ -476,6 +424,9 @@ public class FileMappingService {
 
     private void deletePathIfExists(File path, int mappingId) {
         File safePath = this.requirePathUnderUploadRoot(path);
+        if (safePath.toPath().equals(this.uploadRootPath())) {
+            throw new InternalException("load.upload.file.path.outside-root", safePath, this.uploadRootPath());
+        }
         if (!safePath.exists()) {
             log.info("Skip deleting path {} for mapping {} because it no " +
                      "longer exists", safePath, mappingId);
@@ -546,14 +497,17 @@ public class FileMappingService {
     }
 
     private File requirePathUnderUploadRoot(File file) {
-        Path uploadRootPath = this.normalizePath(new File(
-                this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
+        Path uploadRootPath = this.uploadRootPath();
         Path targetPath = this.normalizePath(file);
         if (!targetPath.startsWith(uploadRootPath)) {
             throw new InternalException("load.upload.file.path.outside-root",
                                         targetPath, uploadRootPath);
         }
         return targetPath.toFile();
+    }
+
+    private Path uploadRootPath() {
+        return this.normalizePath(new File(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
     }
 
     private Path normalizePath(File file) {

@@ -75,6 +75,7 @@ import org.apache.hugegraph.entity.enums.JobStatus;
 import org.apache.hugegraph.entity.enums.LoadStatus;
 import org.apache.hugegraph.entity.load.FileMapping;
 import org.apache.hugegraph.entity.load.FileSetting;
+import org.apache.hugegraph.entity.load.FileUploadResult;
 import org.apache.hugegraph.entity.load.JobManager;
 import org.apache.hugegraph.entity.load.ListFormat;
 import org.apache.hugegraph.entity.load.LoadParameter;
@@ -602,6 +603,86 @@ public class JobAdmissionIntegrationTest {
     }
 
     @Test
+    public void testFailedReplacementReleasesQuotaForAnotherFile() throws Exception {
+        JobManager job = this.seedJob();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(20L);
+        FileUploadController controller = this.uploadController();
+        String name = "pending.csv";
+        String sibling = "other.csv";
+        var tokens = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name, sibling));
+        controller.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name,
+                          12L, tokens.get(name), 2, 0);
+        MockMultipartFile interrupted = new MockMultipartFile("file", name, "text/csv", new byte[18]) {
+            @Override
+            public void transferTo(File destination) throws IOException {
+                Files.writeString(destination.toPath(), "partial");
+                throw new IOException("Interrupted upload");
+            }
+        };
+        var result = controller.upload("DEFAULT", "hugegraph", job.getId(), interrupted, name,
+                                       12L, tokens.get(name), 2, 0);
+        Assert.assertEquals(FileUploadResult.Status.FAILURE, result.getStatus());
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(12L, pending.getTotalSize());
+        Assert.assertEquals("name\nperson\n", Files.readString(Path.of(pending.getPath()).resolve(name + "-0")));
+
+        MockMultipartFile other = new MockMultipartFile("file", sibling, "text/csv", "other\n".getBytes());
+        var added = controller.upload("DEFAULT", "hugegraph", job.getId(), other, sibling,
+                                      null, tokens.get(sibling), 1, 0);
+        Assert.assertEquals(FileUploadResult.Status.SUCCESS, added.getStatus());
+        Assert.assertEquals(6L, this.jobs.get(job.getId()).getJobSize());
+    }
+
+    @Test
+    public void testPreviewAndDatabaseFailuresKeepPartsAndSiblingFile() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "retry.csv";
+        String sibling = "other.csv";
+        var tokens = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name, sibling));
+        var other = controller.upload("DEFAULT", "hugegraph", job.getId(), this.file(sibling), sibling,
+                                      null, tokens.get(sibling), 1, 0);
+        Path siblingPath = Path.of(this.mappings.get(other.getId()).getPath());
+        MockMultipartFile blank = new MockMultipartFile("file", name, "text/csv", "\n".getBytes());
+        controller.upload("DEFAULT", "hugegraph", job.getId(), blank, name, 20L, tokens.get(name), 2, 0);
+
+        Assert.assertThrows(RuntimeException.class, () ->
+                controller.upload("DEFAULT", "hugegraph", job.getId(), blank, name, 20L, tokens.get(name), 2, 1));
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Path directory = Path.of(pending.getPath());
+        Assert.assertEquals(FileMappingStatus.UPLOADING, pending.getFileStatus());
+        Assert.assertEquals("\n", Files.readString(directory.resolve(name + "-0")));
+        Assert.assertEquals("\n", Files.readString(directory.resolve(name + "-1")));
+        Assert.assertFalse(Files.exists(directory.resolve(name)));
+
+        this.jdbc.execute("ALTER TABLE job_manager ADD CONSTRAINT reject_fixture_upload_size CHECK (job_size <= 12)");
+        try {
+            Assert.assertThrows(RuntimeException.class, () ->
+                    controller.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name,
+                                      20L, tokens.get(name), 2, 0));
+            FileMapping rolledBack = this.mappings.get(pending.getId());
+            Assert.assertEquals(FileMappingStatus.UPLOADING, rolledBack.getFileStatus());
+            Assert.assertEquals(pending.getPath(), rolledBack.getPath());
+            Assert.assertEquals(12L, this.jobs.get(job.getId()).getJobSize());
+            Assert.assertEquals("name\nperson\n", Files.readString(directory.resolve(name + "-0")));
+            Assert.assertEquals("\n", Files.readString(directory.resolve(name + "-1")));
+            Assert.assertFalse(Files.exists(directory.resolve(name)));
+            Assert.assertEquals("name\nperson\n", Files.readString(siblingPath));
+        } finally {
+            this.jdbc.execute("ALTER TABLE job_manager DROP CONSTRAINT reject_fixture_upload_size");
+        }
+
+        var retry = controller.upload("DEFAULT", "hugegraph", job.getId(), blank, name,
+                                      20L, tokens.get(name), 2, 1);
+        Assert.assertEquals(FileUploadResult.Status.SUCCESS, retry.getStatus());
+        Assert.assertEquals(pending.getId(), retry.getId());
+        Assert.assertEquals("name\nperson\n\n", Files.readString(Path.of(this.mappings.get(retry.getId()).getPath())));
+        this.mappingController().delete("DEFAULT", "hugegraph", job.getId(), pending.getId());
+        Assert.assertFalse(Files.exists(directory));
+        Assert.assertEquals("name\nperson\n", Files.readString(siblingPath));
+    }
+
+    @Test
     public void testMappingIdDeleteRevokesOldMultipartTokenOnlyInItsJob() throws Exception {
         this.assertMappingDeleteRevokesToken(false);
     }
@@ -1094,50 +1175,38 @@ public class JobAdmissionIntegrationTest {
         }
     }
 
-    @Test(timeout = 20000)
-    public void testReplacementUploadTokenWaitsForFailedUploadCleanup() throws Exception {
-        FileMapping parent = this.seed();
+    @Test
+    public void testQuotaRecheckBeforeMergeLeavesPartsAndTokenForRetry() throws Exception {
+        FileMapping sibling = this.seed();
         FileUploadController controller = this.uploadController();
-        int jobId = parent.getJobId();
+        int jobId = sibling.getJobId();
         String name = "retry.csv";
         String token = controller.fileToken("DEFAULT", "hugegraph", jobId, List.of(name)).get(name);
-        CountDownLatch cleaning = new CountDownLatch(1);
-        CountDownLatch releaseCleanup = new CountDownLatch(1);
-        this.mappings.beforeCleanup(() -> {
-            cleaning.countDown();
-            await(releaseCleanup);
-        });
         MockMultipartFile upload = new MockMultipartFile("file", name, "text/csv", "name\nnew\n".getBytes()) {
             @Override
             public void transferTo(File destination) throws IOException {
                 super.transferTo(destination);
-                // The merged result fails the final quota recheck.
                 Mockito.when(config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(1L);
             }
         };
-        ExecutorService requests = Executors.newFixedThreadPool(2);
+
         try {
-            Future<?> failing = requests.submit(() -> Assert.assertThrows(RuntimeException.class,
-                    () -> controller.upload("DEFAULT", "hugegraph", jobId, upload, name, null, token, 1, 0)));
-            Assert.assertTrue(cleaning.await(5, TimeUnit.SECONDS));
-            Future<String> replacement = requests.submit(() ->
-                    controller.fileToken("DEFAULT", "hugegraph", jobId, List.of(name)).get(name));
-            assertBlocked(replacement);
-            Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(4096L);
-            releaseCleanup.countDown();
-            failing.get(5, TimeUnit.SECONDS);
-            String nextToken = replacement.get(5, TimeUnit.SECONDS);
-            MockMultipartFile next = new MockMultipartFile("file", name, "text/csv", "name\nnew\n".getBytes());
-            controller.upload("DEFAULT", "hugegraph", jobId, next, name, null, nextToken, 1, 0);
-            FileMapping completed = this.mappings.get("DEFAULT", "hugegraph", jobId, name);
-            Assert.assertNotNull(completed);
-            Assert.assertEquals(FileMappingStatus.COMPLETED, completed.getFileStatus());
-            Assert.assertTrue(Files.isRegularFile(Path.of(completed.getPath())));
+            Assert.assertThrows(RuntimeException.class,
+                    () -> controller.upload("DEFAULT", "hugegraph", jobId, upload, name, null, token, 1, 0));
+            FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", jobId, name);
+            Assert.assertEquals(FileMappingStatus.UPLOADING, pending.getFileStatus());
+            Path parts = Path.of(pending.getPath());
+            Assert.assertEquals("name\nnew\n", Files.readString(parts.resolve(name + "-0")));
+            Assert.assertFalse(Files.exists(parts.resolve(name)));
+            Assert.assertTrue(Files.isRegularFile(Path.of(sibling.getPath())));
         } finally {
-            releaseCleanup.countDown();
-            this.mappings.beforeCleanup(null);
-            stop(requests);
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(4096L);
         }
+
+        var retry = controller.upload("DEFAULT", "hugegraph", jobId, this.file(name), name, null, token, 1, 0);
+        Assert.assertEquals(FileUploadResult.Status.SUCCESS, retry.getStatus());
+        Assert.assertEquals(FileMappingStatus.COMPLETED, this.mappings.get(retry.getId()).getFileStatus());
+        Assert.assertTrue(Files.isRegularFile(Path.of(sibling.getPath())));
     }
 
     @Test(timeout = 20000)
@@ -1711,22 +1780,6 @@ public class JobAdmissionIntegrationTest {
     }
 
     public static class GateMappingService extends FileMappingService {
-        private Runnable beforeCleanup;
-
-        public void beforeCleanup(Runnable action) {
-            this.beforeCleanup = action;
-        }
-
-        @Override
-        public void cleanupMappings(List<FileMapping> mappings) {
-            Runnable action = this.beforeCleanup;
-            this.beforeCleanup = null;
-            if (action != null) {
-                action.run();
-            }
-            super.cleanupMappings(mappings);
-        }
-
         private Runnable afterSnapshot;
         public void afterSnapshot(Runnable action) {
             this.afterSnapshot = action;

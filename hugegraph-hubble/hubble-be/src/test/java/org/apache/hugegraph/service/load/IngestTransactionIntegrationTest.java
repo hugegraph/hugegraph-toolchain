@@ -981,7 +981,9 @@ public class IngestTransactionIntegrationTest {
         Assert.assertEquals(10L, completed.getTotalSize());
         Assert.assertEquals("name\namy\nx", Files.readString(Path.of(completed.getPath())));
         Assert.assertEquals(10L, this.jobService.get("DEFAULT", "hugegraph", job.getId()).getJobSize());
-        Assert.assertFalse(Files.exists(parts));
+        try (var entries = Files.list(parts)) {
+            Assert.assertEquals(List.of(Path.of(completed.getPath())), entries.toList());
+        }
     }
 
     private String uploadToken(MockMvc mvc, String endpoint, String fileName) throws Exception {

@@ -284,8 +284,8 @@ public class FileUploadControllerTest {
                 this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
                                         "data.csv", outsidePath.toString(), 10L));
         Assert.assertEquals(15L, service.tryMergePartFiles(uploadPath.toString(), "data.csv", 3,
-                                                         size -> Assert.assertEquals(15L, size)));
-        Assert.assertEquals("part0part1part2", Files.readString(uploadPath));
+                                                         size -> Assert.assertEquals(15L, size)).size());
+        Assert.assertEquals("part0part1part2", Files.readString(uploadPath.resolve("data.csv")));
 
         // Increasing the declared size and a concurrently increased job size are still checked.
         Assert.assertThrows(ExternalException.class, () ->
@@ -405,61 +405,31 @@ public class FileUploadControllerTest {
             Assert.assertEquals(List.of(directory), children.toList());
         }
 
-        Assert.assertEquals(11L, service.tryMergePartFiles(directory.toString(), "data.csv", 2,
-                                                          size -> Assert.assertEquals(11L, size)));
-        Assert.assertEquals("firstsecond", Files.readString(directory));
-        try (var children = Files.list(parent)) {
-            Assert.assertEquals(List.of(directory), children.toList());
+        var merged = service.tryMergePartFiles(directory.toString(), "data.csv", 2,
+                                               size -> Assert.assertEquals(11L, size));
+        Assert.assertEquals(11L, merged.size());
+        Assert.assertEquals("firstsecond", Files.readString(merged.path()));
+        Assert.assertEquals("first", Files.readString(first));
+        Assert.assertEquals("second", Files.readString(second));
+        service.finishMergedUpload(merged, true);
+        try (var children = Files.list(directory)) {
+            Assert.assertEquals(List.of(merged.path()), children.toList());
         }
     }
 
     @Test
-    public void testRestoreMovedUploadRestoresFileAndRemovesDirectory()
-           throws Exception {
-        Path uploadRoot = Files.createTempDirectory("hubble-upload-restore");
-        try {
-            Path movedDir = Files.createDirectories(
-                            uploadRoot.resolve("file-mapping-2"));
-            Path movedFile = Files.write(movedDir.resolve("data.csv"),
-                                         "id,name".getBytes());
-            Path originalFile = uploadRoot.resolve("data.csv");
-            FileMappingService service = this.fileMappingService(uploadRoot);
+    public void testLegacyUnfinishedCleanupLeavesSiblingFiles() throws Exception {
+        Path root = this.folder.newFolder("legacy-unfinished").toPath();
+        Path job = Files.createDirectory(root.resolve("job-1"));
+        Path failed = Files.writeString(job.resolve("data.csv"), "uncommitted");
+        Path sibling = Files.writeString(job.resolve("other.csv"), "completed");
+        FileMapping mapping = new FileMapping("DEFAULT", "hugegraph", "data.csv", failed.toString());
+        mapping.setId(2);
+        mapping.setFileStatus(FileMappingStatus.UPLOADING);
+        this.fileMappingService(root).deleteDiskFile(mapping);
 
-            service.restoreMovedUpload(movedFile.toString(),
-                                       originalFile.toString());
-
-            Assert.assertTrue(Files.exists(originalFile));
-            Assert.assertFalse(Files.exists(movedFile));
-            Assert.assertFalse(Files.exists(movedDir));
-        } finally {
-            FileUtils.deleteDirectory(uploadRoot.toFile());
-        }
-    }
-
-    @Test
-    public void testRestoreMovedUploadRejectsSymlinkedDestinationParent()
-           throws Exception {
-        Path uploadRoot = Files.createTempDirectory("hubble-upload-root");
-        Path outsideRoot = Files.createTempDirectory("hubble-upload-outside");
-        try {
-            Path movedDir = Files.createDirectories(
-                            uploadRoot.resolve("file-mapping-2"));
-            Path movedFile = Files.write(movedDir.resolve("data.csv"),
-                                         "id,name".getBytes());
-            Path linkedParent = uploadRoot.resolve("linked");
-            Files.createSymbolicLink(linkedParent, outsideRoot);
-            Path originalFile = linkedParent.resolve("data.csv");
-            FileMappingService service = this.fileMappingService(uploadRoot);
-
-            Assert.assertThrows(InternalException.class, () ->
-                    service.restoreMovedUpload(movedFile.toString(),
-                                               originalFile.toString()));
-            Assert.assertTrue(Files.exists(movedFile));
-            Assert.assertFalse(Files.exists(outsideRoot.resolve("data.csv")));
-        } finally {
-            FileUtils.deleteDirectory(uploadRoot.toFile());
-            FileUtils.deleteDirectory(outsideRoot.toFile());
-        }
+        Assert.assertFalse(Files.exists(failed));
+        Assert.assertEquals("completed", Files.readString(sibling));
     }
 
     @Test
@@ -476,85 +446,12 @@ public class FileUploadControllerTest {
 
             FileMappingService service = new FileMappingService();
             Assert.assertEquals(3L, service.tryMergePartFiles(partDir.toString(), "data.csv", 1,
-                                                            size -> Assert.assertEquals(3L, size)));
+                                                            size -> Assert.assertEquals(3L, size)).size());
 
-            Assert.assertEquals("new",
-                                new String(Files.readAllBytes(dest.toPath())));
+            Assert.assertEquals("new", Files.readString(dest.toPath().resolve("data.csv")));
         } finally {
             FileUtils.deleteDirectory(parent.toFile());
         }
-    }
-
-    @Test
-    public void testFinalizeUploadRestoresMovedFileAfterDatabaseFailure()
-           throws Exception {
-        FileUploadController controller = this.controller("csv");
-        FileMappingService service = Mockito.mock(FileMappingService.class);
-        JobManagerService jobService = Mockito.mock(JobManagerService.class);
-        FileMapping mapping = this.completedMapping("upload/data.csv");
-        Mockito.when(service.moveToNextLevelDir(mapping))
-               .thenReturn("upload/file-mapping-2/data.csv");
-        Mockito.doThrow(new InternalException("database failure"))
-               .when(jobService).completeUpload(mapping);
-        this.setField(controller, "service", service);
-        this.setField(controller, "jobService", jobService);
-
-        Assert.assertThrows(InternalException.class,
-                            () -> this.finalizeUpload(controller, mapping));
-
-        Mockito.verify(service).restoreMovedUpload(
-                "upload/file-mapping-2/data.csv", "upload/data.csv");
-        Mockito.verify(service, Mockito.never()).update(mapping);
-        Assert.assertEquals("upload/data.csv", mapping.getPath());
-        Assert.assertEquals(FileMappingStatus.UPLOADING,
-                            mapping.getFileStatus());
-    }
-
-    @Test
-    public void testFinalizeUploadRetainsCleanupPathWhenRestoreFails()
-           throws Exception {
-        FileUploadController controller = this.controller("csv");
-        FileMappingService service = Mockito.mock(FileMappingService.class);
-        JobManagerService jobService = Mockito.mock(JobManagerService.class);
-        FileMapping mapping = this.completedMapping("upload/data.csv");
-        String movedPath = "upload/file-mapping-2/data.csv";
-        Mockito.when(service.moveToNextLevelDir(mapping)).thenReturn(movedPath);
-        Mockito.doThrow(new InternalException("database failure"))
-               .when(jobService).completeUpload(mapping);
-        Mockito.doThrow(new InternalException("restore failure"))
-               .when(service).restoreMovedUpload(movedPath,
-                                                 "upload/data.csv");
-        this.setField(controller, "service", service);
-        this.setField(controller, "jobService", jobService);
-
-        Assert.assertThrows(InternalException.class,
-                            () -> this.finalizeUpload(controller, mapping));
-
-        Mockito.verify(service).update(mapping);
-        Assert.assertEquals(movedPath, mapping.getPath());
-        Assert.assertEquals(FileMappingStatus.FAILURE,
-                            mapping.getFileStatus());
-
-        JobManager job = JobManager.builder().id(1).jobSize(0L).build();
-        Mockito.when(jobService.get("DEFAULT", "hugegraph", 1))
-               .thenReturn(job);
-        Mockito.when(service.get("DEFAULT", "hugegraph", 1, "data.csv"))
-               .thenReturn(mapping);
-        Assert.assertThrows(ExternalException.class, () ->
-                this.reserveUploadQuota(controller, "DEFAULT", "hugegraph",
-                                        1, "data.csv", "upload/data.csv",
-                                        10L));
-        Mockito.verify(service).update(mapping);
-    }
-
-    private FileMapping completedMapping(String path) {
-        FileMapping mapping = new FileMapping("DEFAULT", "hugegraph",
-                                              "data.csv", path);
-        mapping.setId(2);
-        mapping.setJobId(1);
-        mapping.setFileStatus(FileMappingStatus.COMPLETED);
-        mapping.setTotalSize(10L);
-        return mapping;
     }
 
     private FileUploadController controller(String... formats) throws Exception {
@@ -615,25 +512,11 @@ public class FileUploadControllerTest {
                         int.class, long.class);
         method.setAccessible(true);
         try {
-            return (FileMapping) method.invoke(controller, graphSpace, graph,
-                                               jobId, fileName, filePath,
-                                               sourceFileSize, -1, 0L);
-        } catch (InvocationTargetException e) {
-            Throwable cause = e.getCause();
-            if (cause instanceof Exception) {
-                throw (Exception) cause;
-            }
-            throw e;
-        }
-    }
-
-    private void finalizeUpload(FileUploadController controller,
-                                FileMapping mapping) throws Exception {
-        Method method = FileUploadController.class.getDeclaredMethod(
-                        "finalizeUpload", FileMapping.class);
-        method.setAccessible(true);
-        try {
-            method.invoke(controller, mapping);
+            Object reservation = method.invoke(controller, graphSpace, graph, jobId, fileName,
+                                               filePath, sourceFileSize, -1, 0L);
+            Method mapping = reservation.getClass().getDeclaredMethod("mapping");
+            mapping.setAccessible(true);
+            return (FileMapping) mapping.invoke(reservation);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             if (cause instanceof Exception) {
