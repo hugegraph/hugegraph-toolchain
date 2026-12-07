@@ -556,8 +556,8 @@ public class FileMappingService {
     }
 
     private Path generatedUploadDirectory(FileMapping mapping) {
-        Path root = Path.of(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).toAbsolutePath().normalize();
         Path path = Path.of(mapping.getPath()).toAbsolutePath().normalize();
+        Path root = this.storedUploadRoot(path);
         if (!path.startsWith(root)) {
             return null;
         }
@@ -592,8 +592,8 @@ public class FileMappingService {
             return;
         }
         try {
-            Path root = Path.of(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).toAbsolutePath().normalize();
             Path path = Path.of(mapping.getPath()).toAbsolutePath().normalize();
+            Path root = this.storedUploadRoot(path);
             if (!path.getFileName().toString().equals(mapping.getName()) ||
                 !this.isMultipartUploadDirectory(root, path.getParent(), mapping) ||
                 !Files.isRegularFile(path.resolveSibling(PART_CLEANUP_MARKER), LinkOption.NOFOLLOW_LINKS)) {
@@ -662,6 +662,12 @@ public class FileMappingService {
                                         targetPath, uploadRootPath);
         }
         return targetPath.toFile();
+    }
+
+    private Path storedUploadRoot(Path path) {
+        // Multipart paths use the configured root. Ingest records paths resolved by the filesystem.
+        Path configured = Path.of(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).toAbsolutePath().normalize();
+        return path.startsWith(configured) ? configured : this.uploadRootPath();
     }
 
     private Path uploadRootPath() {

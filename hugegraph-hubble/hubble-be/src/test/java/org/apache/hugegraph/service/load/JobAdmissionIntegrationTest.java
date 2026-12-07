@@ -492,6 +492,9 @@ public class JobAdmissionIntegrationTest {
 
     @Test
     public void testUploadRetryUsesFreshDirectoryAndLeavesOrphanUntouched() throws Exception {
+        Path configuredRoot = Files.createSymbolicLink(this.folder.getRoot().toPath().resolve("uploads-link"),
+                                                       this.uploads);
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(configuredRoot.toString());
         JobManager job = this.seedJob();
         FileUploadController controller = this.uploadController();
         String name = "interrupted.csv";
@@ -531,7 +534,7 @@ public class JobAdmissionIntegrationTest {
 
         FileMapping reference = this.seed();
         reference.setName(name);
-        reference.setPath(completed.getPath());
+        reference.setPath(Path.of(completed.getPath()).toRealPath().toString());
         this.mappings.update(reference);
         this.mappings.detachFromJob(reference.getId(), reference.getJobId());
         this.mappings.deleteOrphanedJobFiles();
