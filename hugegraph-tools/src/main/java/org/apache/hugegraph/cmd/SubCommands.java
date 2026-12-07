@@ -620,6 +620,17 @@ public class SubCommands {
     @Parameters(commandDescription = "Stop HugeGraph-Server and " +
                                      "HugeGraph-Studio")
     public static class StopAll {
+
+        @Parameter(names = {"-p"}, arity = 1,
+                   description = "Installation directory (defaults to the current directory)")
+        private String directory;
+
+        @Parameter(names = {"-v"}, arity = 1,
+                   description = "Installation version (defaults to all installed versions)")
+        private String version;
+
+        @Parameter(names = {"-h"}, help = true, description = "Print usage")
+        private boolean help;
     }
 
     @Parameters(commandDescription = "Print usage")

@@ -26,8 +26,9 @@ The [tools homepage](https://hugegraph.apache.org/docs/quickstart/hugegraph-tool
 
 Run `hugegraph stop-all -p "/path/to/install"` for the directory passed to `deploy` or `start-all`.
 Omit `-p` to use the current working directory. Pass `-v 0.10` to select the components of that release.
-On Linux and macOS, the stop command checks the Java main class with a JDK's `jps` and verifies the JVM's
-working directory before sending a termination signal. macOS also requires `lsof`.
+On Linux and macOS, `start-all` and `stop-all` require a JDK with `jps`. On macOS they also require `lsof`.
+The stop command checks the Java main class and working directory before sending a termination signal.
+Both commands accept component links whose targets are inside the selected installation.
 
 ## Testing
 

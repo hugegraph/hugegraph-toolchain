@@ -105,6 +105,57 @@ class StopAllTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.signals(), [["-TERM", "61101"], ["-TERM", "61102"]])
 
+    def test_link_to_component_inside_installation_can_be_stopped_by_version(self):
+        target = self.install / "releases" / "server"
+        target.parent.mkdir()
+        self.local_server.rename(target)
+        self.local_server.symlink_to(target.relative_to(self.install), target_is_directory=True)
+        self.processes["61101"]["cwd"] = str(target)
+
+        result = self.run_stop("-p", str(self.install), "-v", "0.10")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.signals(), [["-TERM", "61101"], ["-TERM", "61102"]])
+
+    def test_link_to_installation_root_does_not_make_it_a_component(self):
+        root_bin = self.install / "bin"
+        root_bin.mkdir()
+        (root_bin / "start-hugegraph.sh").touch()
+        (self.install / "hugegraph-0.8.0").symlink_to(".", target_is_directory=True)
+        self.processes["61105"] = {"class": SERVER, "cwd": str(self.install)}
+
+        result = self.run_stop("-p", str(self.install))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.signals(), [["-TERM", "61101"], ["-TERM", "61102"]])
+
+    def test_component_target_that_resolves_outside_before_signal_is_skipped(self):
+        releases = self.install / "releases"
+        releases.mkdir()
+        target = releases / "server"
+        self.local_server.rename(target)
+        self.local_server.symlink_to(target.relative_to(self.install), target_is_directory=True)
+        self.package(self.other, "server", "start-hugegraph.sh")
+        self.processes["61101"]["cwd"] = str(target)
+
+        changed = self.root / "component-target-changed"
+        self.env.update(LINK_PARENT=str(releases), REPLACEMENT_PARENT=str(self.other), CHANGED=str(changed))
+        with Path(self.env["BASH_ENV"]).open("a") as shell:
+            # Replace a parent of the captured component just before revalidation.
+            shell.write('''trap 'if [[ "$BASH_COMMAND" == active=* && ! -e "$CHANGED" ]]; then
+    mv "$LINK_PARENT" "$LINK_PARENT.previous"
+    ln -s "$REPLACEMENT_PARENT" "$LINK_PARENT"
+    touch "$CHANGED"
+fi' DEBUG
+''')
+
+        result = self.run_stop("-p", str(self.install), "-v", "0.10")
+
+        self.assertTrue(changed.is_file())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("61101 exited or changed identity", result.stderr)
+        self.assertEqual(self.signals(), [["-TERM", "61102"]])
+
     def test_apache_server_bootstrap_is_scoped(self):
         current_server = self.package(self.install, "apache-hugegraph-server-1.8.0", "start-hugegraph.sh")
         self.processes["61101"] = {
@@ -147,6 +198,53 @@ class StopAllTest(unittest.TestCase):
                 if start.poll() is None:
                     start.kill()
         self.assertEqual(json.loads(stop_called.read_text()), ["-p", str(self.install), "-v", "0.10"])
+
+    def run_start_with_server_probe(self, version, missing_tool=None):
+        launcher = self.local_server / "bin/start-hugegraph.sh"
+        launcher.write_text('#!/bin/bash\nprintf "launched" > "$TOOL_STOP_FIXTURE/server-started"\nexit 7\n')
+        launcher.chmod(0o755)
+        if missing_tool:
+            (self.fake_bin / missing_tool).unlink()
+            # A restricted PATH must not find a system jps/lsof fallback.
+            for name in ("dirname", "awk", "tr", "grep", "cat"):
+                (self.fake_bin / name).symlink_to(shutil.which(name))
+            self.env["PATH"] = str(self.fake_bin)
+        return subprocess.run(["/bin/bash", self.bin / "start-all.sh", "-v", version,
+                               "-p", str(self.install)], cwd=self.root, env=self.env,
+                              capture_output=True, text=True, timeout=8, check=False)
+
+    def test_start_rejects_partial_version_before_launching_server(self):
+        result = self.run_start_with_server_probe("10")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Invalid version '10'", result.stdout + result.stderr)
+        self.assertFalse((self.root / "server-started").exists())
+
+    def test_start_accepts_full_version_with_prefix(self):
+        result = self.run_start_with_server_probe("version-0.10")
+        self.assertIn("Failed to start HugeGraphServer", result.stdout)
+        self.assertTrue((self.root / "server-started").exists())
+
+    def test_start_rejects_a_foreign_studio_link_before_launching_server(self):
+        outside = self.other / self.local_studio.name
+        self.local_studio.rename(outside)
+        self.local_studio.symlink_to(outside, target_is_directory=True)
+
+        result = self.run_start_with_server_probe("0.10")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("outside the selected installation", result.stderr)
+        self.assertFalse((self.root / "server-started").exists())
+
+    def test_start_requires_jps_before_launching_server(self):
+        result = self.run_start_with_server_probe("0.10", missing_tool="jps")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("A JDK with jps is required", result.stderr)
+        self.assertFalse((self.root / "server-started").exists())
+
+    def test_start_requires_lsof_on_darwin_before_launching_server(self):
+        result = self.run_start_with_server_probe("0.10", missing_tool="lsof")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Install lsof", result.stderr)
+        self.assertFalse((self.root / "server-started").exists())
 
     def test_does_not_signal_reused_pid(self):
         self.processes["61101"]["reuse"] = True

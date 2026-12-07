@@ -75,9 +75,10 @@ fi
 server_dirs=()
 studio_dirs=()
 add_component() {
-    local path="$1" kind="$2"
-    # A linked component outside this root belongs to a different installation.
-    [[ -d "$path" && ! -L "$path" ]] || return 0
+    local path kind="$2"
+    # Accept aliases only for component directories within this installation.
+    path="$(installation_component_path "$install_path" "$1")" || return 0
+    path="${path%.}"
     if [[ "$kind" == server && -f "$path/bin/start-hugegraph.sh" ]]; then
         server_dirs+=("$path")
     elif [[ "$kind" == studio && -f "$path/bin/hugegraph-studio.sh" ]]; then
@@ -200,7 +201,8 @@ for i in "${!pids[@]}"; do
     active="$(read_jvms)" || { echo "Unable to verify JVM $pid; skipping it." >&2; status=1; continue; }
     if ! awk -v pid="$pid" -v main="$main" '$1 == pid && $2 == main { found=1 } END { exit !found }' <<< "$active" ||
        ! cwd="$(process_cwd "$pid")" ||
-       [[ -L "${scopes[$i]}" || ! "${cwd%.}" -ef "${scopes[$i]}" ]] ||
+       ! component="$(installation_component_path "$install_path" "${scopes[$i]}")" ||
+       [[ "${component%.}" != "${scopes[$i]}" || ! "${cwd%.}" -ef "${component%.}" ]] ||
        [[ "$(process_signature "$pid")" != "${signatures[$i]}" ]]; then
         echo "JVM $pid exited or changed identity; no signal sent." >&2
         continue
@@ -213,6 +215,7 @@ for i in "${!pids[@]}"; do
     fi
 done
 
+# Every selected JVM receives at least 10 seconds after its TERM signal.
 deadline=$((SECONDS + 10))
 for i in "${signaled[@]}"; do
     pid="${pids[$i]}"
