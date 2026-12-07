@@ -152,29 +152,27 @@ public final class HugeClientHolder {
     }
 
     protected static void pickHostFromMeta(LoadOptions options) {
-        PDHugeClientFactory clientFactory =
-                new PDHugeClientFactory(options.pdPeers, options.routeType);
+        try (PDHugeClientFactory clientFactory =
+                     new PDHugeClientFactory(options.pdPeers, options.routeType)) {
+            List<String> urls = clientFactory.getAutoURLs(options.cluster,
+                                                          options.graphSpace, null);
 
-        List<String> urls = clientFactory.getAutoURLs(options.cluster,
-                                                      options.graphSpace, null);
+            E.checkState(CollectionUtils.isNotEmpty(urls), "No available service!");
 
-        E.checkState(CollectionUtils.isNotEmpty(urls), "No available service!");
+            int r = (int) Math.floor(Math.random() * urls.size());
+            String url = urls.get(r);
 
-        int r = (int) Math.floor(Math.random() * urls.size());
-        String url = urls.get(r);
+            UrlParseUtil.Host hostInfo = UrlParseUtil.parseHost(url);
 
-        UrlParseUtil.Host hostInfo = UrlParseUtil.parseHost(url);
+            E.checkState(StringUtils.isNotEmpty(hostInfo.getHost()),
+                         "Parse url ({}) from pd meta error", url);
 
-        E.checkState(StringUtils.isNotEmpty(hostInfo.getHost()),
-                     "Parse url ({}) from pd meta error", url);
+            options.host = hostInfo.getHost();
+            options.port = hostInfo.getPort();
 
-        options.host = hostInfo.getHost();
-        options.port = hostInfo.getPort();
-
-        if (StringUtils.isNotEmpty(hostInfo.getScheme())) {
-            options.protocol = hostInfo.getScheme();
+            if (StringUtils.isNotEmpty(hostInfo.getScheme())) {
+                options.protocol = hostInfo.getScheme();
+            }
         }
-
-        clientFactory.close();
     }
 }

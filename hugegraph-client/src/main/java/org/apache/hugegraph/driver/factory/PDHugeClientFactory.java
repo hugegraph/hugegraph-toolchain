@@ -39,7 +39,7 @@ import com.google.common.collect.ImmutableMap;
 
 import lombok.SneakyThrows;
 
-public class PDHugeClientFactory {
+public class PDHugeClientFactory implements AutoCloseable {
 
     private static final Logger LOG = Log.logger(PDHugeClientFactory.class);
 
@@ -217,6 +217,7 @@ public class PDHugeClientFactory {
         return urls;
     }
 
+    @Override
     public void close() {
         this.client.close();
     }
