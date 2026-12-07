@@ -184,7 +184,7 @@ public class JobManagerController extends BaseController {
         }
         entity.setJobName(newEntity.getJobName());
         entity.setJobRemarks(newEntity.getJobRemarks());
-        this.service.update(entity);
+        this.service.updateDetails(entity);
         return entity;
     }
 

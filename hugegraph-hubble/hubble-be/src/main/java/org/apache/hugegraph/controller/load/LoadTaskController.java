@@ -24,9 +24,9 @@ import org.apache.hugegraph.common.Constant;
 import org.apache.hugegraph.common.Response;
 import org.apache.hugegraph.config.HugeConfig;
 import org.apache.hugegraph.controller.BaseController;
-import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.GraphConnection;
 import org.apache.hugegraph.entity.enums.JobStatus;
+import org.apache.hugegraph.entity.enums.LoadStatus;
 import org.apache.hugegraph.entity.load.FileMapping;
 import org.apache.hugegraph.entity.load.JobManager;
 import org.apache.hugegraph.entity.load.LoadTask;
@@ -36,7 +36,6 @@ import org.apache.hugegraph.service.load.FileMappingService;
 import org.apache.hugegraph.service.load.JobManagerService;
 import org.apache.hugegraph.service.load.LoadTaskService;
 import org.apache.hugegraph.util.Ex;
-import org.apache.hugegraph.util.HubbleUtil;
 import org.apache.hugegraph.util.UrlUtil;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -48,8 +47,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
 @Log4j2
 @RestController
@@ -171,36 +170,8 @@ public class LoadTaskController extends BaseController {
             connection.setPort(host.getPort());
         }
 
-        JobManager jobEntity = this.jobService.get(graphSpace, graph, jobId);
-        Ex.check(jobEntity != null, "job-manager.not-exist.id", jobId);
-        Ex.check(jobEntity.getJobStatus() == JobStatus.SETTING,
-                 "load.task.start.no-permission");
-        boolean existError = false;
-        try {
-            List<LoadTask> tasks = new ArrayList<>();
-            HugeClient client = this.authClient(graphSpace, graph);
-            for (Integer fileId : fileIds) {
-                FileMapping fileMapping = this.fmService.get(graphSpace, graph,
-                                                              jobId, fileId);
-                if (fileMapping == null) {
-                    throw new ExternalException("file-mapping.not-exist.id",
-                                                fileId);
-                }
-                tasks.add(this.service.start(connection, fileMapping, client));
-            }
-            return tasks;
-        } catch (Exception e) {
-            existError = true;
-            throw e;
-        } finally {
-            if (existError) {
-                jobEntity.setJobStatus(JobStatus.FAILED);
-            } else {
-                jobEntity.setJobStatus(JobStatus.LOADING);
-            }
-            jobEntity.setUpdateTime(HubbleUtil.nowDate());
-            this.jobService.update(jobEntity);
-        }
+        return this.jobService.startLegacyBatch(connection, jobId, fileIds,
+                                                this.authClient(graphSpace, graph));
     }
 
     @PostMapping("pause")
@@ -208,20 +179,9 @@ public class LoadTaskController extends BaseController {
                           @PathVariable("graph") String graph,
                           @PathVariable("jobId") int jobId,
                           @RequestParam("task_id") int taskId) {
-        this.requireGraphSpaceWrite(graphSpace);
-        JobManager jobEntity = this.jobService.get(graphSpace, graph, jobId);
-        Ex.check(jobEntity != null, "job-manager.not-exist.id", jobId);
-        Ex.check(this.service.get(graphSpace, graph, jobId, taskId) != null,
-                 "load.task.not-exist.id", taskId);
-        Ex.check(jobEntity.getJobStatus() == JobStatus.LOADING,
-                 "load.task.pause.no-permission");
-        try {
-            return this.service.pause(taskId);
-        } finally {
-            jobEntity.setJobStatus(JobStatus.LOADING);
-            jobEntity.setUpdateTime(HubbleUtil.nowDate());
-            this.jobService.update(jobEntity);
-        }
+        return this.controlTask(graphSpace, graph, jobId, taskId,
+                                "load.task.pause.no-permission", false,
+                                () -> this.service.pause(taskId));
     }
 
     @PostMapping("resume")
@@ -229,20 +189,9 @@ public class LoadTaskController extends BaseController {
                            @PathVariable("graph") String graph,
                            @PathVariable("jobId") int jobId,
                            @RequestParam("task_id") int taskId) {
-        this.requireGraphSpaceWrite(graphSpace);
-        JobManager jobEntity = this.jobService.get(graphSpace, graph, jobId);
-        Ex.check(jobEntity != null, "job-manager.not-exist.id", jobId);
-        Ex.check(this.service.get(graphSpace, graph, jobId, taskId) != null,
-                 "load.task.not-exist.id", taskId);
-        Ex.check(jobEntity.getJobStatus() == JobStatus.LOADING,
-                 "load.task.resume.no-permission");
-        try {
-            return this.service.resume(taskId, this.getToken());
-        } finally {
-            jobEntity.setJobStatus(JobStatus.LOADING);
-            jobEntity.setUpdateTime(HubbleUtil.nowDate());
-            this.jobService.update(jobEntity);
-        }
+        return this.controlTask(graphSpace, graph, jobId, taskId,
+                                "load.task.resume.no-permission", false,
+                                () -> this.service.resume(taskId, this.getToken()));
     }
 
     @PostMapping("stop")
@@ -250,20 +199,9 @@ public class LoadTaskController extends BaseController {
                          @PathVariable("graph") String graph,
                          @PathVariable("jobId") int jobId,
                          @RequestParam("task_id") int taskId) {
-        this.requireGraphSpaceWrite(graphSpace);
-        JobManager jobEntity = this.jobService.get(graphSpace, graph, jobId);
-        Ex.check(jobEntity != null, "job-manager.not-exist.id", jobId);
-        Ex.check(this.service.get(graphSpace, graph, jobId, taskId) != null,
-                 "load.task.not-exist.id", taskId);
-        Ex.check(jobEntity.getJobStatus() == JobStatus.LOADING,
-                 "load.task.stop.no-permission");
-        try {
-            return this.service.stop(taskId);
-        } finally {
-            jobEntity.setJobStatus(JobStatus.LOADING);
-            jobEntity.setUpdateTime(HubbleUtil.nowDate());
-            this.jobService.update(jobEntity);
-        }
+        return this.controlTask(graphSpace, graph, jobId, taskId,
+                                "load.task.stop.no-permission", true,
+                                () -> this.service.stop(taskId));
     }
 
     @PostMapping("retry")
@@ -271,19 +209,30 @@ public class LoadTaskController extends BaseController {
                           @PathVariable("graph") String graph,
                           @PathVariable("jobId") int jobId,
                           @RequestParam("task_id") int taskId) {
+        return this.controlTask(graphSpace, graph, jobId, taskId,
+                                "load.task.retry.no-permission", false,
+                                () -> this.service.retry(taskId, this.getToken()));
+    }
+
+    private LoadTask controlTask(String graphSpace, String graph, int jobId, int taskId,
+                                 String denied, boolean recoverFailedBatch, Supplier<LoadTask> action) {
         this.requireGraphSpaceWrite(graphSpace);
-        JobManager jobEntity = this.jobService.get(graphSpace, graph, jobId);
-        Ex.check(jobEntity != null, "job-manager.not-exist.id", jobId);
-        Ex.check(this.service.get(graphSpace, graph, jobId, taskId) != null,
-                 "load.task.not-exist.id", taskId);
-        Ex.check(jobEntity.getJobStatus() == JobStatus.LOADING,
-                 "load.task.retry.no-permission");
-        try {
-            return this.service.retry(taskId, this.getToken());
-        } finally {
-            jobEntity.setJobStatus(JobStatus.LOADING);
-            jobEntity.setUpdateTime(HubbleUtil.nowDate());
-            this.jobService.update(jobEntity);
+        // Admission holds this reservation until its committed children have runtime owners.
+        try (LoadTaskService.TaskReservation reservation = this.jobService.reserveJob(jobId)) {
+            JobManager job = this.jobService.get(graphSpace, graph, jobId);
+            Ex.check(job != null, "job-manager.not-exist.id", jobId);
+            LoadTask task = this.service.get(graphSpace, graph, jobId, taskId);
+            Ex.check(task != null, "load.task.not-exist.id", taskId);
+            // Older batches could fail their parent while a child was still active.
+            boolean activeChildOfFailedBatch = recoverFailedBatch && job.getJobStatus() == JobStatus.FAILED &&
+                                               (task.getStatus() == LoadStatus.RUNNING ||
+                                                task.getStatus() == LoadStatus.PAUSED);
+            Ex.check(job.getJobStatus() == JobStatus.LOADING || activeChildOfFailedBatch, denied);
+            try {
+                return action.get();
+            } finally {
+                this.jobService.transitionStatus(job, JobStatus.LOADING);
+            }
         }
     }
 

@@ -347,9 +347,7 @@ public class FileMappingController extends BaseController {
         Ex.check(jobEntity.getJobStatus() == JobStatus.MAPPING,
                  "job.manager.status.unexpected",
                  JobStatus.MAPPING, jobEntity.getJobStatus());
-        jobEntity.setJobStatus(JobStatus.SETTING);
-        this.jobService.update(jobEntity);
-        return jobEntity;
+        return this.jobService.advanceStatus(jobEntity, JobStatus.SETTING);
     }
 
     /**

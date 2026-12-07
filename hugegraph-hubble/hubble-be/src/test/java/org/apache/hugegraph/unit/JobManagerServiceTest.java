@@ -78,12 +78,13 @@ public class JobManagerServiceTest {
         LoadTask task = LoadTask.builder().status(LoadStatus.SUCCEED).build();
         Mockito.when(taskService.taskListByJob(1))
                .thenReturn(Collections.singletonList(task));
-        Mockito.when(mapper.updateById(job)).thenReturn(1);
+        Mockito.when(mapper.selectById(1)).thenReturn(job);
+        Mockito.when(mapper.update(Mockito.isNull(), Mockito.any())).thenReturn(1);
 
         service.refreshStatus(job);
 
         Assert.assertEquals(JobStatus.SUCCESS, job.getJobStatus());
-        Mockito.verify(mapper).updateById(job);
+        Mockito.verify(mapper).update(Mockito.isNull(), Mockito.any());
     }
 
     @Test
@@ -102,12 +103,13 @@ public class JobManagerServiceTest {
         LoadTask task = LoadTask.builder().status(LoadStatus.FAILED).build();
         Mockito.when(taskService.taskListByJob(1))
                .thenReturn(Collections.singletonList(task));
-        Mockito.when(mapper.updateById(job)).thenReturn(1);
+        Mockito.when(mapper.selectById(1)).thenReturn(job);
+        Mockito.when(mapper.update(Mockito.isNull(), Mockito.any())).thenReturn(1);
 
         service.refreshStatus(job);
 
         Assert.assertEquals(JobStatus.FAILED, job.getJobStatus());
-        Mockito.verify(mapper).updateById(job);
+        Mockito.verify(mapper).update(Mockito.isNull(), Mockito.any());
     }
 
     @Test
@@ -126,11 +128,12 @@ public class JobManagerServiceTest {
         LoadTask task = LoadTask.builder().status(LoadStatus.RUNNING).build();
         Mockito.when(taskService.taskListByJob(1))
                .thenReturn(Collections.singletonList(task));
+        Mockito.when(mapper.selectById(1)).thenReturn(job);
 
         service.refreshStatus(job);
 
         Assert.assertEquals(JobStatus.LOADING, job.getJobStatus());
-        Mockito.verify(mapper, Mockito.never()).updateById(Mockito.any(JobManager.class));
+        Mockito.verify(mapper, Mockito.never()).update(Mockito.isNull(), Mockito.any());
     }
 
     @Test

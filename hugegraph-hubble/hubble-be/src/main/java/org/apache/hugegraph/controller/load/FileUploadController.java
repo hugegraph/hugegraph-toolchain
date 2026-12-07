@@ -310,9 +310,7 @@ public class FileUploadController extends BaseController {
         Ex.check(jobEntity.getJobStatus() == JobStatus.UPLOADING,
                  "job.manager.status.unexpected",
                  JobStatus.UPLOADING, jobEntity.getJobStatus());
-        jobEntity.setJobStatus(JobStatus.MAPPING);
-        this.jobService.update(jobEntity);
-        return jobEntity;
+        return this.jobService.advanceStatus(jobEntity, JobStatus.MAPPING);
     }
 
     private Map<String, ReadWriteLock> uploadingTokenLocks() {

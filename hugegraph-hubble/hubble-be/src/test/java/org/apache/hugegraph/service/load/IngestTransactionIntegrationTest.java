@@ -18,10 +18,13 @@
 
 package org.apache.hugegraph.service.load;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -32,6 +35,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
+
+import jakarta.servlet.ServletException;
 
 import org.junit.After;
 import org.junit.Rule;
@@ -51,16 +56,21 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.junit4.SpringRunner;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import org.apache.hugegraph.config.HugeConfig;
 import org.apache.hugegraph.controller.ingest.IngestController;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.test.util.ReflectionTestUtils;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import org.apache.hugegraph.common.Constant;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.GraphConnection;
 import org.apache.hugegraph.entity.enums.FileMappingStatus;
@@ -77,6 +87,7 @@ import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.options.HubbleOptions;
+import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.service.schema.EdgeLabelService;
 import org.apache.hugegraph.service.schema.VertexLabelService;
 import org.apache.hugegraph.testutil.Assert;
@@ -139,6 +150,7 @@ public class IngestTransactionIntegrationTest {
         this.cleanup();
         this.executor.reset();
         this.taskService.failTaskInsert(false);
+        this.taskService.useNativeStart(false);
         this.taskService.afterTaskSnapshot(null);
         this.taskService.afterStopCertificate(null);
         this.taskService.stubReconnect(false);
@@ -211,6 +223,301 @@ public class IngestTransactionIntegrationTest {
                                                              .getStatus());
         Assert.assertEquals(JobStatus.LOADING,
                             this.jobService.get(task.getJobId()).getJobStatus());
+    }
+
+    @Test
+    public void testLegacyBatchWithMissingMappingDoesNotDispatchAndCanRetry() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping first = this.persistedMapping(job.getId(), "first.csv");
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+
+        Throwable failure = Assert.assertThrows(ServletException.class,
+                () -> mvc.perform(post(endpoint + "/start")
+                        .param("file_mapping_ids", first.getId().toString(), "-1")));
+        Assert.assertTrue(failure.getCause() instanceof ExternalException);
+
+        this.assertTableCounts(1, 1, 0);
+        Assert.assertEquals(0, this.executor.executions());
+        Assert.assertEquals(JobStatus.SETTING, this.jobService.get(job.getId()).getJobStatus());
+
+        FileMapping second = this.persistedMapping(job.getId(), "second.csv");
+        mvc.perform(post(endpoint + "/start")
+                   .param("file_mapping_ids", first.getId().toString(), second.getId().toString()))
+           .andExpect(status().isOk())
+           .andExpect(jsonPath("$.length()").value(2));
+        this.assertTableCounts(1, 2, 2);
+        Assert.assertEquals(2, this.executor.executions());
+        Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+    }
+
+    @Test
+    public void testLegacyBatchDispatchRejectionKeepsAcceptedTasksQueryableAndStoppable() throws Exception {
+        this.assertLegacyBatchDispatchOutcome(false);
+    }
+
+    @Test
+    public void testLegacyBatchEarlyDispatchErrorDoesNotSkipLaterChild() throws Exception {
+        this.assertLegacyBatchDispatchOutcome(true);
+    }
+
+    private void assertLegacyBatchDispatchOutcome(boolean earlyError) throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping first = this.persistedMapping(job.getId(), "first.csv");
+        FileMapping second = this.persistedMapping(job.getId(), "second.csv");
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        if (!earlyError) {
+            this.executor.rejectAt(2);
+        }
+        AtomicInteger committedRows = new AtomicInteger();
+        AtomicReference<JobStatus> committedParent = new AtomicReference<>();
+        TransactionTemplate observer = new TransactionTemplate(this.transactionManager);
+        observer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.executor.onDispatch(task -> {
+            if (first.getId().equals(task.getFileId())) {
+                observer.executeWithoutResult(transaction -> {
+                    committedRows.set(this.count("load_task"));
+                    committedParent.set(this.jobService.get(job.getId()).getJobStatus());
+                });
+                if (earlyError) {
+                    throw new AssertionError("test first executor dispatch fails");
+                }
+            }
+        });
+
+        var accepted = mvc.perform(post(endpoint + "/start")
+                          .param("file_mapping_ids", first.getId().toString(), second.getId().toString()))
+                          .andExpect(status().isOk())
+                          .andExpect(jsonPath("$.length()").value(2));
+        List<LoadTask> tasks = this.taskService.taskListByJob(job.getId());
+        int firstId = tasks.stream().filter(task -> first.getId().equals(task.getFileId()))
+                           .findFirst().orElseThrow().getId();
+        int secondId = tasks.stream().filter(task -> second.getId().equals(task.getFileId()))
+                            .findFirst().orElseThrow().getId();
+        int activeId = earlyError ? secondId : firstId;
+        int rejectedId = earlyError ? firstId : secondId;
+        accepted.andExpect(jsonPath("$[0].id").value(firstId))
+                .andExpect(jsonPath("$[1].id").value(secondId));
+        mvc.perform(get(endpoint + "/" + activeId)).andExpect(status().isOk())
+           .andExpect(jsonPath("$.id").value(activeId));
+        mvc.perform(get(endpoint + "/" + rejectedId)).andExpect(status().isOk())
+           .andExpect(jsonPath("$.id").value(rejectedId));
+        Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(activeId).getStatus());
+        Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(rejectedId).getStatus());
+        Assert.assertEquals(2, this.executor.executions());
+        Assert.assertEquals(2, committedRows.get());
+        Assert.assertEquals(JobStatus.LOADING, committedParent.get());
+        Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+
+        HugeGraphLoader loader = this.stopOnNativeSignal(this.taskService.retainedTask(activeId));
+        mvc.perform(post(endpoint + "/stop").param("task_id", String.valueOf(activeId)))
+           .andExpect(status().isOk());
+        Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+        Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(activeId).getStatus());
+        Assert.assertNull(this.taskService.retainedTask(activeId));
+        Mockito.verify(loader).shutdown();
+    }
+
+    @Test
+    public void testLegacyBatchFailedSecondInsertRollsBackNativeLoaders() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping first = this.persistedNativeMapping(job.getId(), "first.csv");
+        FileMapping second = this.persistedNativeMapping(job.getId(), "second.csv");
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_second_mapping CHECK (file_id <> " +
+                          second.getId() + ")");
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            Throwable failure = Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/start")
+                    .param("file_mapping_ids", first.getId().toString(), second.getId().toString())));
+            while (failure.getCause() != null) {
+                failure = failure.getCause();
+            }
+            Assert.assertTrue(failure instanceof java.sql.SQLException);
+            Assert.assertEquals("23513", ((java.sql.SQLException) failure).getSQLState());
+            Assert.assertEquals(2, loaders.constructed().size());
+            this.assertTableCounts(1, 2, 0);
+            Assert.assertEquals(0, this.executor.executions());
+            Assert.assertEquals(JobStatus.SETTING, this.jobService.get(job.getId()).getJobStatus());
+            loaders.constructed().forEach(loader -> Mockito.verify(loader).shutdown());
+        } finally {
+            this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_second_mapping");
+        }
+    }
+
+    @Test
+    public void testLegacyStopCanRecoverActiveChildOfFailedParent() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping mapping = this.persistedMapping(job.getId(), "first.csv");
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
+           .andExpect(status().isOk());
+        LoadTask task = this.taskService.createdTask();
+        job.setJobStatus(JobStatus.FAILED);
+        this.jobService.update(job);
+
+        HugeGraphLoader loader = this.stopOnNativeSignal(task);
+        mvc.perform(post(endpoint + "/stop").param("task_id", task.getId().toString()))
+           .andExpect(status().isOk());
+        Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(task.getId()).getStatus());
+        Mockito.verify(loader).shutdown();
+    }
+
+    @Test
+    public void testLegacyStopWaitsForQueuedSiblingDispatch() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping first = this.persistedMapping(job.getId(), "first.csv");
+        FileMapping second = this.persistedMapping(job.getId(), "second.csv");
+        String endpoint = this.legacyTaskPath(job.getId());
+        CountDownLatch firstDispatch = new CountDownLatch(1);
+        CountDownLatch releaseDispatch = new CountDownLatch(1);
+        CountDownLatch stopEntered = new CountDownLatch(1);
+        AtomicReference<HugeGraphLoader> secondLoader = new AtomicReference<>();
+        this.executor.onDispatch(task -> {
+            if (first.getId().equals(task.getFileId())) {
+                firstDispatch.countDown();
+                try {
+                    if (!releaseDispatch.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Timed out waiting to release the first dispatch");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            } else {
+                secondLoader.set(this.stopOnNativeSignal(task));
+            }
+        });
+        MockMvc startApi = this.loadTaskEndpoint();
+        MockMvc stopApi = this.loadTaskEndpoint(stopEntered::countDown);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<ResultActions> start = pool.submit(() -> startApi.perform(post(endpoint + "/start")
+                    .param("file_mapping_ids", first.getId().toString(), second.getId().toString())));
+            Assert.assertTrue(firstDispatch.await(5, TimeUnit.SECONDS));
+            int secondId = this.taskService.taskListByJob(job.getId()).stream()
+                               .filter(task -> second.getId().equals(task.getFileId()))
+                               .findFirst().orElseThrow().getId();
+            Assert.assertNull(this.taskService.retainedTask(secondId));
+            Future<ResultActions> stop = pool.submit(() -> stopApi.perform(post(endpoint + "/stop")
+                    .param("task_id", String.valueOf(secondId))));
+            try {
+                Assert.assertTrue(stopEntered.await(5, TimeUnit.SECONDS));
+                Assert.assertThrows(TimeoutException.class, () -> stop.get(300, TimeUnit.MILLISECONDS));
+            } finally {
+                releaseDispatch.countDown();
+                start.get(5, TimeUnit.SECONDS).andExpect(status().isOk());
+                stop.get(5, TimeUnit.SECONDS).andExpect(status().isOk());
+            }
+            Assert.assertEquals(2, this.executor.executions());
+            Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(secondId).getStatus());
+            Assert.assertNull(this.taskService.retainedTask(secondId));
+            Mockito.verify(secondLoader.get()).shutdown();
+        } finally {
+            releaseDispatch.countDown();
+            pool.shutdownNow();
+            Assert.assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void testLegacyBatchParentKeepsLoadingRegardlessOfFailedChildOrder() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping first = this.persistedMapping(job.getId(), "first.csv");
+        FileMapping second = this.persistedMapping(job.getId(), "second.csv");
+        this.loadTaskEndpoint().perform(post(this.legacyTaskPath(job.getId()) + "/start")
+                .param("file_mapping_ids", first.getId().toString(), second.getId().toString()))
+            .andExpect(status().isOk());
+        List<LoadTask> tasks = this.taskService.taskListByJob(job.getId());
+        for (int failedIndex : new int[]{1, 0}) {
+            tasks.get(failedIndex).setStatus(LoadStatus.FAILED);
+            tasks.get(1 - failedIndex).setStatus(LoadStatus.PAUSED);
+            tasks.forEach(this.taskService::update);
+            this.jobService.refreshStatus(this.jobService.get(job.getId()));
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+        }
+    }
+
+    @Test
+    public void testLegacyRefreshWaitsForRetryBeforeReadingChildren() throws Exception {
+        this.executor.rejectAt(1);
+        LoadTask task = this.jobService.createIngestTask(this.job(), this.mapping(),
+                                                       this.connection(), this.client());
+        JobManager job = this.jobService.get(task.getJobId());
+        job.setJobStatus(JobStatus.LOADING);
+        this.jobService.update(job);
+        Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(task.getId()).getStatus());
+
+        CountDownLatch retryEntered = new CountDownLatch(1);
+        CountDownLatch releaseRetry = new CountDownLatch(1);
+        CountDownLatch refreshEntered = new CountDownLatch(1);
+        this.taskService.stubReconnect(true);
+        this.taskService.beforeRestartRead(() -> {
+            retryEntered.countDown();
+            try {
+                Assert.assertTrue(releaseRetry.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        });
+        MockMvc mvc = this.loadTaskEndpoint();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<ResultActions> retry = pool.submit(() -> mvc.perform(post(this.legacyTaskPath(job.getId()) +
+                                                                             "/retry")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", task.getId().toString())));
+            Assert.assertTrue(retryEntered.await(5, TimeUnit.SECONDS));
+            Future<?> refresh = pool.submit(() -> {
+                refreshEntered.countDown();
+                this.jobService.refreshStatus(job);
+            });
+            try {
+                Assert.assertTrue(refreshEntered.await(5, TimeUnit.SECONDS));
+                Assert.assertThrows(TimeoutException.class, () -> refresh.get(300, TimeUnit.MILLISECONDS));
+            } finally {
+                releaseRetry.countDown();
+                retry.get(5, TimeUnit.SECONDS).andExpect(status().isOk());
+                refresh.get(5, TimeUnit.SECONDS);
+            }
+            Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(task.getId()).getStatus());
+            Assert.assertEquals(JobStatus.LOADING, job.getJobStatus());
+            Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
+            Assert.assertEquals(2, this.executor.executions());
+        } finally {
+            releaseRetry.countDown();
+            pool.shutdownNow();
+            Assert.assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void testLegacyBatchCannotBeReopenedByStaleJobEdits() throws Exception {
+        JobManager job = this.job();
+        job.setJobStatus(JobStatus.MAPPING);
+        this.jobService.save(job);
+        JobManager staleWizard = this.jobService.get(job.getId());
+        this.jobService.advanceStatus(job, JobStatus.SETTING);
+        JobManager staleEdit = this.jobService.get(job.getId());
+        FileMapping mapping = this.persistedMapping(job.getId(), "first.csv");
+        this.loadTaskEndpoint().perform(post(this.legacyTaskPath(job.getId()) + "/start")
+                .param("file_mapping_ids", mapping.getId().toString()))
+            .andExpect(status().isOk());
+
+        staleEdit.setJobName("renamed");
+        staleEdit.setJobRemarks("updated remarks");
+        this.jobService.updateDetails(staleEdit);
+        Assert.assertThrows(ExternalException.class,
+                            () -> this.jobService.advanceStatus(staleWizard, JobStatus.SETTING));
+        JobManager persisted = this.jobService.get(job.getId());
+        Assert.assertEquals("renamed", persisted.getJobName());
+        Assert.assertEquals("updated remarks", persisted.getJobRemarks());
+        Assert.assertEquals(JobStatus.LOADING, persisted.getJobStatus());
+        Assert.assertEquals(1, this.executor.executions());
     }
 
     @Test
@@ -816,15 +1123,49 @@ public class IngestTransactionIntegrationTest {
     }
 
     private MockMvc loadTaskEndpoint() {
+        return this.loadTaskEndpoint(() -> {});
+    }
+
+    private MockMvc loadTaskEndpoint(Runnable onAuthorization) {
         org.apache.hugegraph.controller.load.LoadTaskController controller =
                 new org.apache.hugegraph.controller.load.LoadTaskController(this.taskService) {
                     @Override
                     protected HugeClient requireGraphSpaceWrite(String graphSpace) {
+                        onAuthorization.run();
                         return null;
+                    }
+
+                    @Override
+                    protected HugeClient authClient(String graphSpace, String graph) {
+                        return IngestTransactionIntegrationTest.this.client();
                     }
                 };
         ReflectionTestUtils.setField(controller, "jobService", this.jobService);
+        ReflectionTestUtils.setField(controller, "fmService", this.mappingService);
+        ReflectionTestUtils.setField(controller, "config", this.config);
+        Mockito.when(this.config.get(HubbleOptions.PD_ENABLED)).thenReturn(true);
         return MockMvcBuilders.standaloneSetup(controller).build();
+    }
+
+    private JobManager saveLegacyJob() {
+        JobManager job = this.job();
+        job.setJobStatus(JobStatus.SETTING);
+        this.jobService.save(job);
+        return job;
+    }
+
+    private String legacyTaskPath(int jobId) {
+        return Constant.API_VERSION + "graphspaces/DEFAULT/graphs/hugegraph/job-manager/" +
+               jobId + "/load-tasks";
+    }
+
+    private FileMapping persistedNativeMapping(int jobId, String name) throws Exception {
+        FileMapping mapping = this.mapping();
+        mapping.setJobId(jobId);
+        mapping.setName(name);
+        mapping.setPath(this.nativeFolder.newFolder().toPath().resolve(name).toString());
+        this.mappingService.save(mapping);
+        return mapping;
     }
 
     @Test
@@ -1060,6 +1401,7 @@ public class IngestTransactionIntegrationTest {
     public static class TestLoadTaskService extends LoadTaskService {
 
         private boolean failTaskInsert;
+        private boolean nativeStart;
         private LoadTask createdTask;
         private Runnable afterTaskSnapshot;
         private Runnable afterStopCertificate;
@@ -1133,8 +1475,12 @@ public class IngestTransactionIntegrationTest {
             this.failTaskInsert = fail;
         }
 
+        public void useNativeStart(boolean enabled) {
+            this.nativeStart = enabled;
+        }
+
         public LoadTask startLoader(GraphConnection connection, FileMapping mapping, HugeClient client) {
-            this.createdTask = super.start(connection, mapping, client);
+            this.createdTask = super.start(connection, mapping, client, false);
             return this.createdTask;
         }
 
@@ -1151,6 +1497,15 @@ public class IngestTransactionIntegrationTest {
         @Override
         public LoadTask start(GraphConnection connection, FileMapping mapping,
                               HugeClient client) {
+            return this.start(connection, mapping, client, false);
+        }
+
+        @Override
+        LoadTask start(GraphConnection connection, FileMapping mapping, HugeClient client,
+                       boolean returnAcceptedTask) {
+            if (this.nativeStart) {
+                return super.start(connection, mapping, client, returnAcceptedTask);
+            }
             LoadOptions options = new LoadOptions();
             options.token = connection.getToken();
             LoadTask task = LoadTask.builder()
@@ -1170,7 +1525,7 @@ public class IngestTransactionIntegrationTest {
                                     .createTime(new Date())
                                     .build();
             this.save(task);
-            this.executeAfterCommit(task);
+            this.executeAfterCommit(task, returnAcceptedTask);
             return task;
         }
     }
@@ -1181,11 +1536,14 @@ public class IngestTransactionIntegrationTest {
         private final java.util.Map<LoadTask, Runnable> callbacks =
                 Collections.synchronizedMap(new java.util.IdentityHashMap<>());
         private volatile boolean reject;
+        private volatile int rejectAt;
+        private Consumer<LoadTask> onDispatch = task -> {};
 
         @Override
         public void execute(LoadTask task, Runnable callback) {
-            this.executions.incrementAndGet();
-            if (this.reject) {
+            int execution = this.executions.incrementAndGet();
+            this.onDispatch.accept(task);
+            if (this.reject || this.rejectAt == execution) {
                 throw new org.springframework.core.task.TaskRejectedException(
                         "test executor queue is full");
             }
@@ -1213,10 +1571,20 @@ public class IngestTransactionIntegrationTest {
             this.reject = reject;
         }
 
+        public void rejectAt(int execution) {
+            this.rejectAt = execution;
+        }
+
+        public void onDispatch(Consumer<LoadTask> observer) {
+            this.onDispatch = observer;
+        }
+
         public void reset() {
             this.executions.set(0);
             this.callbacks.clear();
             this.reject = false;
+            this.rejectAt = 0;
+            this.onDispatch = task -> {};
         }
     }
 }

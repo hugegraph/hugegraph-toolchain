@@ -409,6 +409,11 @@ public class LoadTaskService {
 
     public LoadTask start(GraphConnection connection, FileMapping fileMapping,
                           HugeClient client) {
+        return this.start(connection, fileMapping, client, false);
+    }
+
+    LoadTask start(GraphConnection connection, FileMapping fileMapping,
+                   HugeClient client, boolean returnAcceptedTask) {
         synchronized (this.admissionLock) {
             this.checkAcceptingLoads();
         }
@@ -429,7 +434,7 @@ public class LoadTaskService {
                 LoadTask task = this.buildLoadTask(connection, current, client);
                 try {
                     this.insertTask(task);
-                    this.executeAfterCommit(task);
+                    this.executeAfterCommit(task, returnAcceptedTask);
                     return task;
                 } catch (RuntimeException | Error failure) {
                     this.closeUnscheduled(task, failure);
@@ -440,6 +445,10 @@ public class LoadTaskService {
     }
 
     protected void executeAfterCommit(LoadTask task) {
+        this.executeAfterCommit(task, false);
+    }
+
+    protected void executeAfterCommit(LoadTask task, boolean returnAcceptedTask) {
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
             this.executeSafely(task);
             return;
@@ -451,7 +460,7 @@ public class LoadTaskService {
                         new TransactionSynchronization() {
                             @Override
                             public void afterCommit() {
-                                dispatchCommitted(run);
+                                dispatchCommitted(run, returnAcceptedTask);
                             }
 
                             @Override
@@ -479,8 +488,7 @@ public class LoadTaskService {
     }
 
     private boolean markDispatchFailed(LoadTask task, Throwable cause) {
-        log.error("Failed to dispatch load task {}, marking task and job " +
-                  "as FAILED", task.getId(), cause);
+        log.error("Failed to dispatch load task {}", task.getId(), cause);
         try {
             this.cleanupUnstarted(task);
         } catch (RuntimeException | Error cleanupFailure) {
@@ -519,9 +527,12 @@ public class LoadTaskService {
                 if (job == null) {
                     return null;
                 }
-                job.setJobStatus(JobStatus.FAILED);
-                job.setUpdateTime(HubbleUtil.nowDate());
-                if (this.jobManagerMapper.updateById(job) != 1) {
+                JobStatus jobStatus = JobManagerService.statusFromChildren(this.taskListByJob(job.getId()));
+                if (job.getJobStatus() != jobStatus &&
+                    this.jobManagerMapper.update(null, Wrappers.<JobManager>update()
+                                         .eq("id", job.getId())
+                                         .set("job_status", jobStatus.getValue())
+                                         .set("update_time", HubbleUtil.nowDate())) != 1) {
                     throw new InternalException("entity.update.failed", job);
                 }
                 return null;
@@ -648,7 +659,7 @@ public class LoadTaskService {
         }
     }
 
-    private void dispatchCommitted(AcceptedRun run) {
+    private void dispatchCommitted(AcceptedRun run, boolean returnAcceptedTask) {
         try {
             // This run was admitted before close. The pause hook keeps the
             // executor and metadata dependencies alive until its ticket ends.
@@ -656,7 +667,9 @@ public class LoadTaskService {
             this.taskExecutor.execute(run.task, () -> this.complete(run));
         } catch (RuntimeException | Error failure) {
             this.failDispatch(run, failure);
-            if (failure instanceof Error) {
+            // A legacy batch is committed. One failure must not skip the later
+            // dispatch callbacks or hide the accepted task IDs from the caller.
+            if (!returnAcceptedTask && failure instanceof Error) {
                 throw (Error) failure;
             }
         }
