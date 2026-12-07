@@ -1720,7 +1720,13 @@ public class LoadTaskService {
         task.setDispatchRetryable(false);
         task.setDispatchCleanupUnconfirmed(true);
         if (checkpoint) {
-            this.syncDispatchMetadata();
+            try {
+                this.syncDispatchMetadata();
+            } catch (RuntimeException | Error failure) {
+                // The failed checkpoint preceded construction, so there is no new Loader to close.
+                this.restoreDispatchRetry(task, failure);
+                throw failure;
+            }
         }
         AtomicBoolean cleanupConfirmed = new AtomicBoolean();
         try {

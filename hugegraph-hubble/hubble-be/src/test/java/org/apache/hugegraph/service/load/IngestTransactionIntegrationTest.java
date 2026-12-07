@@ -3325,6 +3325,9 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertEquals(Boolean.TRUE, tasks.get(task.getId()).getDispatchRetryable());
             }
 
+            if ("retry".equals(kind)) {
+                assertPreConstructionCheckpointFailureIsRetryable(fixture, task.getId());
+            }
             LoadStatus denied = resumed ? LoadStatus.PAUSED : LoadStatus.FAILED;
             executor.onDispatch(pending -> {
                 Assert.assertEquals(task.getId(), pending.getId());
@@ -3358,8 +3361,45 @@ public class IngestTransactionIntegrationTest {
                 throws Exception {
             Object service = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(fixture.taskService);
             Connection original = (Connection) ReflectionTestUtils.getField(service, "dispatchMetadataConnection");
-            Connection fault = Mockito.mock(Connection.class, org.mockito.AdditionalAnswers.delegatesTo(original));
             AtomicInteger checkpoints = new AtomicInteger();
+            Connection fault = failFirstCheckpoint(original, checkpoints);
+            ReflectionTestUtils.setField(service, "dispatchMetadataConnection", fault);
+            try {
+                Assert.assertThrows(CompletionException.class,
+                                    () -> jobs.changeScheduleStatus(jobs.get(jobId), JobStatus.SETTING));
+                Assert.assertEquals(JobStatus.SETTING, jobs.get(jobId).getJobStatus());
+                // No retryable rows change now, but the previous failed checkpoint is still pending.
+                assertCheckpointWhenCommonPoolIsBusy(jobs, jobId);
+                Assert.assertEquals(2, checkpoints.get());
+            } finally {
+                ReflectionTestUtils.setField(service, "dispatchMetadataConnection", original);
+            }
+        }
+
+        private static void assertPreConstructionCheckpointFailureIsRetryable(
+                IngestTransactionIntegrationTest fixture, int taskId) throws Exception {
+            TestLoadTaskService tasks = fixture.taskService;
+            Object service = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(tasks);
+            Connection original = (Connection) ReflectionTestUtils.getField(service, "dispatchMetadataConnection");
+            AtomicInteger checkpoints = new AtomicInteger();
+            int executions = fixture.executor.executions();
+            ReflectionTestUtils.setField(service, "dispatchMetadataConnection",
+                                         failFirstCheckpoint(original, checkpoints));
+            try {
+                Assert.assertThrows(CompletionException.class, () -> tasks.retryFailedBatch(taskId, "fixture-token"));
+                LoadTask saved = tasks.get(taskId);
+                Assert.assertEquals(LoadStatus.FAILED, saved.getStatus());
+                Assert.assertEquals(Boolean.TRUE, saved.getDispatchRetryable());
+                Assert.assertEquals(Boolean.FALSE, saved.getDispatchCleanupUnconfirmed());
+                Assert.assertEquals(executions, fixture.executor.executions());
+            } finally {
+                ReflectionTestUtils.setField(service, "dispatchMetadataConnection", original);
+            }
+        }
+
+        private static Connection failFirstCheckpoint(Connection original, AtomicInteger checkpoints)
+                throws SQLException {
+            Connection fault = Mockito.mock(Connection.class, org.mockito.AdditionalAnswers.delegatesTo(original));
             Mockito.doAnswer(call -> {
                 Statement statement = original.createStatement();
                 Statement probe = Mockito.mock(Statement.class,
@@ -3372,17 +3412,7 @@ public class IngestTransactionIntegrationTest {
                 }).when(probe).execute("CHECKPOINT SYNC");
                 return probe;
             }).when(fault).createStatement();
-            ReflectionTestUtils.setField(service, "dispatchMetadataConnection", fault);
-            try {
-                Assert.assertThrows(CompletionException.class,
-                                    () -> jobs.changeScheduleStatus(jobs.get(jobId), JobStatus.SETTING));
-                Assert.assertEquals(JobStatus.SETTING, jobs.get(jobId).getJobStatus());
-                // No retryable rows change now, but the previous failed checkpoint is still pending.
-                assertCheckpointWhenCommonPoolIsBusy(jobs, jobId);
-                Assert.assertEquals(2, checkpoints.get());
-            } finally {
-                ReflectionTestUtils.setField(service, "dispatchMetadataConnection", original);
-            }
+            return fault;
         }
 
         private static void assertCheckpointWhenCommonPoolIsBusy(JobManagerService jobs, int jobId) throws Exception {
