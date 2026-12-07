@@ -738,6 +738,73 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test
+    public void testMaintenanceRestoresRetryEligibilityAfterWriteRecovers() throws Exception {
+        this.assertRetryRestorationAfterWriteRecovers(false);
+    }
+
+    @Test
+    public void testDisablingJobCancelsPendingRetryEligibilityRestore() throws Exception {
+        this.assertRetryRestorationAfterWriteRecovers(true);
+    }
+
+    private void assertRetryRestorationAfterWriteRecovers(boolean disable) throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping mapping = this.persistedNativeMapping(job.getId(), "retry.csv",
+                writeOrphanCleanupSource(uploadRoot, "retry"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            mvc.perform(post(endpoint + "/start").param("file_mapping_ids", mapping.getId().toString()))
+               .andExpect(status().isOk());
+            LoadTask child = this.taskService.taskListByJob(job.getId()).get(0);
+            Assert.assertEquals(Boolean.TRUE, child.getDispatchRetryable());
+            this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_running_for_restore CHECK (id <> " +
+                              child.getId() + " OR load_status <> " + LoadStatus.RUNNING.getValue() + ")");
+            this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_eligibility_restore CHECK (id <> " +
+                              child.getId() + " OR dispatch_retryable = FALSE) NOCHECK");
+            try {
+                Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                        .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                        .param("task_id", child.getId().toString())));
+                Assert.assertEquals(1, this.executor.executions());
+                Assert.assertEquals(2, loaders.constructed().size());
+                Mockito.verify(loaders.constructed().get(1)).shutdown();
+                Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(child.getId()).getStatus());
+                Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+                this.taskService.retryPendingRestoration();
+                Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchRetryable());
+                if (disable) {
+                    this.ingestEndpoint().perform(put(Constant.API_VERSION + "ingest/tasks/" + job.getId() + "/disable"))
+                        .andExpect(status().isOk());
+                }
+            } finally {
+                this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_eligibility_restore");
+                this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_running_for_restore");
+            }
+
+            this.taskService.retryPendingRestoration();
+            Assert.assertEquals(!disable, this.taskService.get(child.getId()).getDispatchRetryable());
+            if (disable) {
+                Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                        .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                        .param("task_id", child.getId().toString())));
+                Assert.assertEquals(1, this.executor.executions());
+            } else {
+                mvc.perform(post(endpoint + "/retry").sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                           .param("task_id", child.getId().toString())).andExpect(status().isOk());
+                Assert.assertEquals(2, this.executor.executions());
+                this.stopOnNativeSignal(this.taskService.retainedTask(child.getId()));
+                mvc.perform(post(endpoint + "/stop").param("task_id", child.getId().toString()))
+                   .andExpect(status().isOk());
+            }
+        }
+    }
+
     private void assertLegacyRetryAfterAllDispatchesRejected(boolean disable) throws Exception {
         JobManager job = this.saveLegacyJob();
         Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();

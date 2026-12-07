@@ -135,6 +135,8 @@ public class LoadTaskService {
     // A process-local view while a legacy dispatch failure is awaiting publication.
     private final Map<Integer, AcceptedRun> pendingDispatchFailures =
             Collections.synchronizedMap(new LinkedHashMap<>());
+    private final Map<Integer, RetryRestoration> pendingRetryRestorations =
+            Collections.synchronizedMap(new LinkedHashMap<>());
     private boolean closing;
     private final Striped<Lock> taskControls = Striped.lock(Runtime.getRuntime().availableProcessors() << 2);
 
@@ -277,9 +279,17 @@ public class LoadTaskService {
                 public void afterCommit() {
                     forget.run();
                 }
+
+                @Override
+                public void afterCompletion(int status) {
+                    if (status == STATUS_COMMITTED) {
+                        pendingRetryRestorations.remove(taskId);
+                    }
+                }
             });
         } else {
             forget.run();
+            this.pendingRetryRestorations.remove(taskId);
         }
     }
 
@@ -797,17 +807,67 @@ public class LoadTaskService {
 
     private void restoreDispatchRetry(LoadTask task, Throwable originalFailure) {
         try {
-            // Do not alter a row whose RUNNING write may already have committed.
-            this.mapper.update(null, Wrappers.<LoadTask>update()
-                            .eq("id", task.getId())
-                            .eq("load_status", LoadStatus.FAILED.getValue())
-                            .eq("dispatch_retryable", false)
-                            .set("dispatch_retryable", true));
+            this.writeRetryEligibility(task.getId(), task.getJobId());
         } catch (RuntimeException | Error restoreFailure) {
+            if (restoreFailure instanceof RuntimeException && task.getJobId() != null) {
+                this.pendingRetryRestorations.put(task.getId(),
+                                                  new RetryRestoration(task.getId(), task.getJobId()));
+            }
             if (originalFailure != restoreFailure) {
                 originalFailure.addSuppressed(restoreFailure);
             }
         }
+    }
+
+    private void writeRetryEligibility(int taskId, Integer jobId) {
+        // Do not alter a row whose RUNNING write may already have committed.
+        this.mapper.update(null, Wrappers.<LoadTask>update()
+                        .eq("id", taskId)
+                        .eq(jobId != null, "job_id", jobId)
+                        .eq("load_status", LoadStatus.FAILED.getValue())
+                        .eq("dispatch_retryable", false)
+                        .set("dispatch_retryable", true));
+    }
+
+    void retryPendingRestoration() {
+        RetryRestoration pending;
+        synchronized (this.pendingRetryRestorations) {
+            if (this.pendingRetryRestorations.isEmpty()) {
+                return;
+            }
+            pending = this.pendingRetryRestorations.values().iterator().next();
+            this.pendingRetryRestorations.remove(pending.taskId());
+            this.pendingRetryRestorations.put(pending.taskId(), pending);
+        }
+        try (TaskReservation job = this.tryReserveJob(pending.jobId())) {
+            if (job == null) {
+                return;
+            }
+            Lock task = this.taskControls.get(pending.taskId());
+            if (!task.tryLock()) {
+                return;
+            }
+            try {
+                synchronized (this.admissionLock) {
+                    if (this.closing || this.pendingRetryRestorations.get(pending.taskId()) != pending) {
+                        return;
+                    }
+                }
+                JobManager current = this.jobManagerMapper.selectById(pending.jobId());
+                if (current != null && (current.getJobStatus() == JobStatus.LOADING ||
+                                        current.getJobStatus() == JobStatus.FAILED)) {
+                    this.writeRetryEligibility(pending.taskId(), pending.jobId());
+                }
+                this.pendingRetryRestorations.remove(pending.taskId(), pending);
+            } finally {
+                task.unlock();
+            }
+        } catch (RuntimeException failure) {
+            log.debug("Could not restore eligibility for load task {}", pending.taskId(), failure);
+        }
+    }
+
+    private record RetryRestoration(int taskId, int jobId) {
     }
 
     private void closeUnscheduled(LoadTask task, Throwable failure) {
@@ -1219,6 +1279,7 @@ public class LoadTaskService {
                         }
                     }
                 }
+                LoadTaskService.this.pendingRetryRestorations.values().removeIf(pending -> pending.jobId() == jobId);
             }
         });
     }
@@ -1275,6 +1336,8 @@ public class LoadTaskService {
     }
 
     private boolean reconnectForRetry(LoadTask task, String token, boolean requireRetryEligibility, String denied) {
+        // Preserve the cleanup proof for this attempt until maintenance can publish it.
+        Ex.check(!this.pendingRetryRestorations.containsKey(task.getId()), denied);
         if (!Boolean.TRUE.equals(task.getDispatchRetryable())) {
             Ex.check(!requireRetryEligibility, denied);
             task.reconnect(token);
@@ -1531,6 +1594,7 @@ public class LoadTaskService {
     public void updateLoadTaskProgress() {
         // Retry takes the job reservation before borrowing a database connection.
         this.retryDispatchFailure();
+        this.retryPendingRestoration();
         TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         transaction.executeWithoutResult(status -> this.persistLoadTaskProgress());
