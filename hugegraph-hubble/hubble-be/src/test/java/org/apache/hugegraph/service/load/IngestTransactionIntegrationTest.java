@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -334,7 +335,8 @@ public class IngestTransactionIntegrationTest {
     private static Process startCrashProcess(Path storage, String phase) throws Exception {
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         return new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx384m", "-XX:ActiveProcessorCount=2", "-cp", classpath, LegacyDispatchCrashProcess.class.getName(),
+                "-Xmx384m", "-XX:ActiveProcessorCount=2", "-Djava.util.concurrent.ForkJoinPool.common.parallelism=2",
+                "-cp", classpath, LegacyDispatchCrashProcess.class.getName(),
                 phase, storage.toString()).redirectErrorStream(true)
                 .redirectOutput(storage.resolve(phase + ".log").toFile()).start();
     }
@@ -3376,10 +3378,35 @@ public class IngestTransactionIntegrationTest {
                                     () -> jobs.changeScheduleStatus(jobs.get(jobId), JobStatus.SETTING));
                 Assert.assertEquals(JobStatus.SETTING, jobs.get(jobId).getJobStatus());
                 // No retryable rows change now, but the previous failed checkpoint is still pending.
-                jobs.changeScheduleStatus(jobs.get(jobId), JobStatus.LOADING);
+                assertCheckpointWhenCommonPoolIsBusy(jobs, jobId);
                 Assert.assertEquals(2, checkpoints.get());
             } finally {
                 ReflectionTestUtils.setField(service, "dispatchMetadataConnection", original);
+            }
+        }
+
+        private static void assertCheckpointWhenCommonPoolIsBusy(JobManagerService jobs, int jobId) throws Exception {
+            CountDownLatch busy = new CountDownLatch(2);
+            CountDownLatch release = new CountDownLatch(1);
+            Runnable occupy = () -> {
+                busy.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            CompletableFuture<?> first = CompletableFuture.runAsync(occupy);
+            CompletableFuture<?> second = CompletableFuture.runAsync(occupy);
+            ExecutorService caller = Executors.newSingleThreadExecutor();
+            try {
+                Assert.assertTrue(busy.await(5, TimeUnit.SECONDS));
+                caller.submit(() -> jobs.changeScheduleStatus(jobs.get(jobId), JobStatus.LOADING))
+                      .get(5, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+                caller.shutdownNow();
+                CompletableFuture.allOf(first, second).join();
             }
         }
 

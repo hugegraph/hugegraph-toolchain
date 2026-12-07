@@ -107,6 +107,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -154,6 +156,8 @@ public class LoadTaskService {
     private DataSource dataSource;
     private volatile boolean previousDispatchesReconciled;
     private Connection dispatchMetadataConnection;
+    private final ExecutorService dispatchCheckpointExecutor = Executors.newSingleThreadExecutor(
+            task -> new Thread(task, "hubble-import-checkpoint"));
     private boolean dispatchMetadataClosed;
     private boolean dispatchCheckpointUnavailable;
 
@@ -799,15 +803,19 @@ public class LoadTaskService {
             } catch (SQLException e) {
                 throw new InternalException("Could not checkpoint import metadata (H2 error %s)", e.getErrorCode());
             }
-        }).join();
+        }, this.dispatchCheckpointExecutor).join();
     }
 
     @PreDestroy
     synchronized void closeDispatchMetadataConnection() throws SQLException {
         this.dispatchMetadataClosed = true;
-        if (this.dispatchMetadataConnection != null) {
-            this.dispatchMetadataConnection.close();
+        try {
+            if (this.dispatchMetadataConnection != null) {
+                this.dispatchMetadataConnection.close();
+            }
+        } finally {
             this.dispatchMetadataConnection = null;
+            this.dispatchCheckpointExecutor.shutdown();
         }
     }
 
