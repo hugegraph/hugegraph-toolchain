@@ -47,6 +47,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+
 import org.apache.hugegraph.config.AsyncConfig;
 import org.apache.hugegraph.entity.enums.LoadStatus;
 import org.apache.hugegraph.entity.GraphConnection;
@@ -636,6 +638,13 @@ public class AsyncLoadShutdownTest {
         LoadTaskMapper mapper = Mockito.mock(LoadTaskMapper.class);
         AtomicReference<LoadStatus> written = new AtomicReference<>();
         Mockito.when(mapper.selectList(null)).thenReturn(Collections.emptyList());
+        Mockito.when(mapper.update(Mockito.any(LoadTask.class), Mockito.any())).thenAnswer(invocation -> {
+            LoadTask row = invocation.getArgument(0);
+            UpdateWrapper<?> write = invocation.getArgument(1);
+            assertTrue(write.getSqlSet().contains("dispatch_cleanup_unconfirmed"));
+            written.set(row.getStatus());
+            return 1;
+        });
         Mockito.when(mapper.updateById(Mockito.any(LoadTask.class))).thenAnswer(invocation -> {
             written.set(((LoadTask) invocation.getArgument(0)).getStatus());
             return 1;

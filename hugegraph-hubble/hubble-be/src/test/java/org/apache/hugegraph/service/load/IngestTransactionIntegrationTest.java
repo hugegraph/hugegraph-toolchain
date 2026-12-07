@@ -2588,6 +2588,36 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test
+    @DirtiesContext
+    public void testPauseAndStopPersistUnconfirmedCleanupBeforeCallback() {
+        for (boolean pause : new boolean[]{true, false}) {
+            LoadTask task = this.jobService.createIngestTask(this.job(), this.mapping(),
+                                                            this.connection(), this.client());
+            HugeGraphLoader loader = Mockito.mock(HugeGraphLoader.class);
+            LoadContext context = Mockito.mock(LoadContext.class, Mockito.RETURNS_DEEP_STUBS);
+            Mockito.when(loader.context()).thenReturn(context);
+            Mockito.when(context.stopped()).thenReturn(true);
+            Mockito.doThrow(new IllegalStateException("fixture shutdown failed")).when(loader).shutdown();
+            Mockito.doAnswer(invocation -> {
+                task.run();
+                return null;
+            }).when(context).stopLoading();
+            task.setLoader(loader);
+            try {
+                if (pause) {
+                    this.taskService.pause(task.getId());
+                } else {
+                    this.taskService.stop(task.getId());
+                }
+                Assert.assertTrue(task.isCleanupFailed());
+                this.assertFreshServiceBlocksUnconfirmedCleanup(task.getId());
+            } finally {
+                this.executor.complete(task);
+            }
+        }
+    }
+
     private void assertFreshServiceBlocksUnconfirmedCleanup(int taskId) {
         LoadTaskService fresh = new LoadTaskService();
         this.applicationContext.getAutowireCapableBeanFactory().autowireBean(fresh);

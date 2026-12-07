@@ -433,10 +433,17 @@ public class LoadTaskService {
     }
 
     private void update(LoadTask entity, UpdateWrapper<LoadTask> condition) {
+        UpdateWrapper<LoadTask> write = condition;
+        if (entity.isCleanupFailed()) {
+            if (write == null) {
+                write = Wrappers.<LoadTask>update().eq("id", entity.getId());
+            }
+            write.set("dispatch_cleanup_unconfirmed", true);
+        }
         LoadOptions runtimeOptions = entity.getOptions();
         entity.setOptions(withoutCredentials(runtimeOptions));
         try {
-            int updated = condition == null ? this.mapper.updateById(entity) : this.mapper.update(entity, condition);
+            int updated = write == null ? this.mapper.updateById(entity) : this.mapper.update(entity, write);
             if (updated != 1) {
                 throw new InternalException("entity.update.failed");
             }
@@ -1579,14 +1586,7 @@ public class LoadTaskService {
         Throwable failure = run.task.getCleanupFailure();
         run.task.lock();
         try {
-            // Publish an unconfirmed close in the same write as the final status.
-            if (run.task.isCleanupFailed()) {
-                this.update(run.task, Wrappers.<LoadTask>update()
-                            .eq("id", run.task.getId())
-                            .set("dispatch_cleanup_unconfirmed", true));
-            } else {
-                this.update(run.task);
-            }
+            this.update(run.task);
         } catch (RuntimeException | Error metadataFailure) {
             if (failure == null) {
                 failure = metadataFailure;
