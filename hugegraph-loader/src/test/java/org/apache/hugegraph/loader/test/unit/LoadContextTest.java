@@ -1400,6 +1400,12 @@ public class LoadContextTest {
                             response = JsonUtil.toJson(Collections.singletonMap("mode", this.mode.name()));
                         }
                     }
+                } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/propertykeys")) {
+                    response = "{\"propertykeys\":[]}";
+                } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/vertexlabels")) {
+                    response = "{\"vertexlabels\":[]}";
+                } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/edgelabels")) {
+                    response = "{\"edgelabels\":[]}";
                 } else {
                     status = 404;
                     response = "{}";
