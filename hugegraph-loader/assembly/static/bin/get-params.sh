@@ -32,7 +32,8 @@ function get_params() {
       -g | --graph | -s | --schema | -h | -i | --host | -p | --port | --username | --password | --token | --protocol | \
       --pd-peers | --pd-token | --meta-endpoints | --direct | --route-type | --cluster | --graphspace | --create-graph | \
       --trust-store-file | --trust-store-password | --clear-all-data | --clear-timeout | \
-      --incremental-mode | --failure-mode | --batch-insert-threads | --single-insert-threads | \
+      --incremental-mode | --trust-legacy-hdfs-file | --failure-mode | \
+      --batch-insert-threads | --single-insert-threads | \
       --max-conn | --max-conn-per-route | --batch-size | --parallel-count | --parser-threads | \
       --start-file | --end-file | --scatter-sources | --cdc-flush-interval | --cdc-sink-parallelism | \
       --max-read-errors | --max-parse-errors | --max-insert-errors | --max-read-lines | \
