@@ -55,13 +55,13 @@ public class KafkaWindowAcknowledgementTest {
             CompletableFuture<Boolean> secondWrite = new CompletableFuture<>();
             consumer.schedulePollTask(() -> {
                 Assert.assertEquals(Set.of(FIRST, SECOND), consumer.paused());
-                Assert.assertNull(consumer.committed(Set.of(FIRST)).get(FIRST));
-                Assert.assertNull(consumer.committed(Set.of(SECOND)).get(SECOND));
+                Assert.assertEquals(7L, consumer.committed(Set.of(FIRST)).get(FIRST).offset());
+                Assert.assertEquals(13L, consumer.committed(Set.of(SECOND)).get(SECOND).offset());
                 firstWrite.complete(true);
             });
             consumer.schedulePollTask(() -> {
-                Assert.assertNull(consumer.committed(Set.of(FIRST)).get(FIRST));
-                Assert.assertNull(consumer.committed(Set.of(SECOND)).get(SECOND));
+                Assert.assertEquals(7L, consumer.committed(Set.of(FIRST)).get(FIRST).offset());
+                Assert.assertEquals(13L, consumer.committed(Set.of(SECOND)).get(SECOND).offset());
                 secondWrite.complete(true);
             });
 
