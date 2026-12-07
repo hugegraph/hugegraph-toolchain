@@ -378,6 +378,58 @@ public class IngestTransactionIntegrationTest {
     }
 
     @Test
+    @DirtiesContext
+    public void testExecutorRejectedRetryPersistsUnconfirmedCleanup() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
+        FileMapping rejected = this.persistedNativeMapping(job.getId(), "rejected.csv",
+                writeOrphanCleanupSource(uploadRoot, "rejected"));
+        FileMapping sibling = this.persistedNativeMapping(job.getId(), "sibling.csv",
+                writeOrphanCleanupSource(uploadRoot, "sibling"));
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.taskService.useNativeStart(true);
+        this.executor.rejectAt(1);
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class,
+                (loader, construction) -> {
+                    if (construction.getCount() == 3) {
+                        Mockito.doThrow(new IllegalStateException("retry loader shutdown failed"))
+                               .doNothing().when(loader).shutdown();
+                    }
+                })) {
+            mvc.perform(post(endpoint + "/start")
+                       .param("file_mapping_ids", rejected.getId().toString(), sibling.getId().toString()))
+               .andExpect(status().isOk());
+            List<LoadTask> children = this.taskService.taskListByJob(job.getId());
+            LoadTask child = children.stream().filter(task -> rejected.getId().equals(task.getFileId()))
+                                     .findFirst().orElseThrow();
+            LoadTask running = children.stream().filter(task -> sibling.getId().equals(task.getFileId()))
+                                       .findFirst().orElseThrow();
+            Assert.assertEquals(Boolean.TRUE, child.getDispatchRetryable());
+            Assert.assertEquals(LoadStatus.RUNNING, running.getStatus());
+
+            this.executor.rejectAt(3);
+            Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
+                    .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
+                    .param("task_id", child.getId().toString())),
+                    e -> Assert.assertTrue(e.getCause() instanceof java.util.concurrent.RejectedExecutionException));
+            Assert.assertEquals(3, loaders.constructed().size());
+            Mockito.verify(loaders.constructed().get(2)).shutdown();
+            Assert.assertTrue(this.taskService.retainedTask(child.getId()).isCleanupFailed());
+
+            this.stopOnNativeSignal(this.taskService.retainedTask(running.getId()));
+            mvc.perform(post(endpoint + "/stop").param("task_id", running.getId().toString()))
+               .andExpect(status().isOk());
+            Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(running.getId()).getStatus());
+
+            this.assertFreshServiceBlocksUnconfirmedCleanup(child.getId());
+            Assert.assertEquals(3, loaders.constructed().size());
+            Assert.assertEquals(3, this.executor.executions());
+            this.assertTableCounts(1, 2, 2);
+        }
+    }
+
+    @Test
     public void testLegacyRetryRestoresEligibilityAfterFailedRunningWrite() throws Exception {
         this.assertLegacyRetryAfterFailedRunningWrite(false);
     }
@@ -2515,6 +2567,41 @@ public class IngestTransactionIntegrationTest {
                 boundary.get().close();
             }
         }
+    }
+
+    @Test
+    @DirtiesContext
+    public void testWorkerShutdownFailurePersistsUnconfirmedCleanup() throws Exception {
+        LoadTask task = this.jobService.createIngestTask(this.job(), this.mapping(),
+                                                       this.connection(), this.client());
+        try (NativeCleanupTestSupport cleanup = new NativeCleanupTestSupport(
+                task, this.nativeFolder.newFile("worker-mode-reset.json").toPath(), true, LoadStatus.RUNNING)) {
+            task.run();
+            this.executor.complete(task);
+            Assert.assertTrue(task.isCleanupFailed());
+            Assert.assertEquals("LOADING", cleanup.mode());
+            cleanup.assertResourcesClosed();
+
+            this.assertFreshServiceBlocksUnconfirmedCleanup(task.getId());
+            Assert.assertEquals(1, this.executor.executions());
+            this.assertTableCounts(1, 1, 1);
+        }
+    }
+
+    private void assertFreshServiceBlocksUnconfirmedCleanup(int taskId) {
+        LoadTaskService fresh = new LoadTaskService();
+        this.applicationContext.getAutowireCapableBeanFactory().autowireBean(fresh);
+        LoadTask task = fresh.get(taskId);
+        Assert.assertEquals(LoadStatus.FAILED, task.getStatus());
+        Assert.assertEquals(Boolean.FALSE, task.getDispatchRetryable());
+        Assert.assertEquals(Boolean.TRUE, task.getDispatchCleanupUnconfirmed());
+        String message = "Task cleanup is incomplete";
+        Assert.assertThrows(ExternalException.class, () -> fresh.retry(taskId, "fixture-current-token"),
+                            e -> Assert.assertTrue(e.getMessage().startsWith(message)));
+        Assert.assertThrows(ExternalException.class, () -> fresh.resume(taskId, "fixture-current-token"),
+                            e -> Assert.assertTrue(e.getMessage().startsWith(message)));
+        Assert.assertThrows(ExternalException.class, () -> fresh.remove(taskId),
+                            e -> Assert.assertTrue(e.getMessage().startsWith(message)));
     }
 
     @Test

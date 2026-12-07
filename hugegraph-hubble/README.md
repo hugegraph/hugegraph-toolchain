@@ -585,19 +585,15 @@ Token issuance does not create upload directories; a failed mapping reservation 
 Mappings needed by running, paused, failed or stopped tasks remain attached. Cleanup failures before a task INSERT
 or after transaction rollback keep their runtime handle and prevent parent-job deletion even if no task row remains.
 Retry/resume refuse to replace unfinished or cleanup-failed runtimes. After native cleanup, they wait for the previous
-status callback; its failure is surfaced without starting a replacement Loader. Stop and drain all imports, have an administrator
-inspect and recover the graph mode, then restart Hubble before retrying.
+status callback. If Hubble cannot confirm shutdown, it preserves the task and source files for investigation and blocks
+retry, resume, and deletion. A recorded cleanup guard remains in effect after restart. Recovering the Server graph
+mode or loading owner does not clear that guard. Stop and drain related imports, retain the metadata and log evidence,
+and have an administrator inspect the affected graph and loading ownership before starting new imports.
 
-Database failures during progress polling or after rejected dispatch require operator recovery; this change does not
-add automatic per-task persistence repair. A failed final write can leave a task RUNNING or its job LOADING in metadata.
-While a runtime remains in this Hubble process, unresolved callback/cleanup evidence blocks unsafe replacement or deletion.
-After an abnormal process exit, the old runtime is gone: a leftover RUNNING task can be deleted directly. This removes
-Hubble metadata only; it does not restore Server graph mode or release any leftover Server loading owner.
-Server recovery is a separate operation. Restore the metadata database; before starting new imports, stop related imports
-and have an administrator inspect and recover the Server graph mode/owner. If keeping the task for another attempt,
-restart Hubble with the same metadata and source files, use the existing Pause action for a persisted RUNNING row,
-then Resume (or Stop followed by Retry when old checkpoints are unsafe) with current authentication. These actions
-do not repair a database that is still unavailable.
+A database failure during final status publication can leave a task RUNNING or its job LOADING. Restore access to the
+metadata database first. Hubble retries pending writes for known dispatch failures while the same process is alive.
+After a process exit, a leftover RUNNING row without recorded cleanup evidence may require operator investigation.
+Hubble metadata actions do not recover the Server graph mode or release a leftover Server loading owner.
 
 ## Local development feedback loop
 

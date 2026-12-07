@@ -706,6 +706,7 @@ public class LoadTaskService {
                                      .eq("id", task.getId())
                                      .eq(onlyRunning, "load_status", LoadStatus.RUNNING.getValue())
                                      .set("dispatch_retryable", retryable)
+                                     .set(task.isCleanupFailed(), "dispatch_cleanup_unconfirmed", true)
                                      .set("load_status", LoadStatus.FAILED.getValue()));
             if (updated != 1) {
                 if (onlyRunning) {
@@ -1578,9 +1579,14 @@ public class LoadTaskService {
         Throwable failure = run.task.getCleanupFailure();
         run.task.lock();
         try {
-            // Native cleanup has already run in LoadTask.run(). Still attempt
-            // metadata persistence when cleanup failed, retaining both causes.
-            this.update(run.task);
+            // Publish an unconfirmed close in the same write as the final status.
+            if (run.task.isCleanupFailed()) {
+                this.update(run.task, Wrappers.<LoadTask>update()
+                            .eq("id", run.task.getId())
+                            .set("dispatch_cleanup_unconfirmed", true));
+            } else {
+                this.update(run.task);
+            }
         } catch (RuntimeException | Error metadataFailure) {
             if (failure == null) {
                 failure = metadataFailure;
