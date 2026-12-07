@@ -60,7 +60,10 @@ import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import com.sun.net.httpserver.HttpServer;
 
 public class LoadTaskServiceTest {
@@ -386,6 +389,7 @@ public class LoadTaskServiceTest {
 
     @Test
     public void testListByIdsAppliesGraphScope() throws Exception {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), LoadTask.class);
         LoadTaskService service = new LoadTaskService();
         LoadTaskMapper mapper = Mockito.mock(LoadTaskMapper.class);
         Field field = LoadTaskService.class.getDeclaredField("mapper");
@@ -398,6 +402,7 @@ public class LoadTaskServiceTest {
                 ArgumentCaptor.forClass(QueryWrapper.class);
         Mockito.verify(mapper).selectList(query.capture());
         Assert.assertContains("job_id", query.getValue().getSqlSegment());
+        Assert.assertFalse(query.getValue().getSqlSelect().contains("options"));
         Mockito.verify(mapper, Mockito.never()).selectBatchIds(Mockito.any());
     }
 
