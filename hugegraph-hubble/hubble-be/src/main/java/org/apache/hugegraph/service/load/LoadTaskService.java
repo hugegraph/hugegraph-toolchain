@@ -296,29 +296,30 @@ public class LoadTaskService {
     }
 
     void ensureJobCleanupComplete(int jobId) {
-        List<LoadTask> failures = new ArrayList<>();
+        List<AcceptedRun> runs;
         synchronized (this.admissionLock) {
-            for (AcceptedRun run : this.acceptedRuns) {
-                if (!Objects.equals(run.task.getJobId(), jobId)) {
-                    continue;
+            runs = this.acceptedRuns.stream().filter(run -> Objects.equals(run.task.getJobId(), jobId)).toList();
+        }
+        for (AcceptedRun run : runs) {
+            ensureJobTaskCleanupComplete(jobId, run.task);
+        }
+        for (LoadTask task : this.runningTaskContainer.values()) {
+            ensureJobTaskCleanupComplete(jobId, task);
+        }
+        for (AcceptedRun run : runs) {
+            if (run.completed.isCompletedExceptionally()) {
+                try {
+                    run.completed.join();
+                } catch (CompletionException e) {
+                    throwFailure(e.getCause() == null ? e : e.getCause());
                 }
-                if (run.completed.isCompletedExceptionally()) {
-                    try {
-                        run.completed.join();
-                    } catch (CompletionException e) {
-                        throwFailure(e.getCause() == null ? e : e.getCause());
-                    }
-                }
-                failures.add(run.task);
             }
         }
-        failures.addAll(this.runningTaskContainer.values());
-        for (LoadTask task : failures) {
-            if (Objects.equals(task.getJobId(), jobId)) {
-                Ex.check(!task.isCleanupFailed(),
-                         "Task cleanup is incomplete; inspect graph mode and recover before deleting the job");
-            }
-        }
+    }
+
+    private static void ensureJobTaskCleanupComplete(int jobId, LoadTask task) {
+        Ex.check(!Objects.equals(task.getJobId(), jobId) || !task.isCleanupFailed(),
+                 "Task cleanup is incomplete; inspect graph mode and recover before deleting the job");
     }
 
     void ensureRuntimeCleanupComplete(int taskId) {
@@ -1105,6 +1106,14 @@ public class LoadTaskService {
     }
 
     public LoadTask resume(int taskId, String token) {
+        return this.resume(taskId, token, false);
+    }
+
+    public LoadTask resumeLegacyTask(int taskId, String token) {
+        return this.resume(taskId, token, true);
+    }
+
+    private LoadTask resume(int taskId, String token, boolean legacyResume) {
         try (TaskReservation reservation = this.reserveTasks(Collections.singletonList(taskId))) {
             synchronized (this.admissionLock) {
                 this.checkAcceptingLoads();
@@ -1126,8 +1135,8 @@ public class LoadTaskService {
                 try {
                     // Resume loading from the last breakpoint.
                     task.getOptions().incrementalMode = true;
-                    RetryMode mode = task.getStatus() == LoadStatus.PAUSED ? RetryMode.RESUME_PAUSED :
-                                     RetryMode.STANDARD;
+                    RetryMode mode = legacyResume && task.getStatus() == LoadStatus.PAUSED ?
+                                     RetryMode.RESUME_PAUSED : RetryMode.STANDARD;
                     boolean retryUndispatched = this.reconnectForRetry(task, token, false,
                                                                          "load.task.resume.no-permission");
                     task.setStatus(LoadStatus.RUNNING);

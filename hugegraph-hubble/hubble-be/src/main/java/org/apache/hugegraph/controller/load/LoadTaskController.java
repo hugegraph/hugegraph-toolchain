@@ -196,7 +196,7 @@ public class LoadTaskController extends BaseController {
                            @RequestParam("task_id") int taskId) {
         return this.controlTask(graphSpace, graph, jobId, taskId,
                                 "load.task.resume.no-permission", FailedBatchAction.DENY,
-                                () -> this.service.resume(taskId, this.getToken()));
+                                () -> this.service.resumeLegacyTask(taskId, this.getToken()));
     }
 
     @PostMapping("stop")
