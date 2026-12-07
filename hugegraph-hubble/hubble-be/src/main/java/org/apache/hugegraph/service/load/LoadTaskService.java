@@ -367,7 +367,7 @@ public class LoadTaskService {
 
     public IPage<LoadTask> list(String graphSpace, String graph, int jobId,
                                 int pageNo, int pageSize) {
-        QueryWrapper<LoadTask> query = Wrappers.query();
+        QueryWrapper<LoadTask> query = metadataQuery();
         query.eq("graphspace", graphSpace);
         query.eq("graph", graph);
         query.eq("job_id", jobId);
@@ -379,12 +379,17 @@ public class LoadTaskService {
 
     public List<LoadTask> list(String graphSpace, String graph, int jobId,
                                List<Integer> taskIds) {
-        QueryWrapper<LoadTask> query = Wrappers.query();
+        QueryWrapper<LoadTask> query = metadataQuery();
         query.eq("graphspace", graphSpace)
              .eq("graph", graph)
              .eq("job_id", jobId)
              .in("id", taskIds);
         return this.mapper.selectList(query);
+    }
+
+    private static QueryWrapper<LoadTask> metadataQuery() {
+        // Options are write-only on the API and may contain malformed legacy data.
+        return Wrappers.<LoadTask>query().select(LoadTask.class, field -> !"options".equals(field.getProperty()));
     }
 
     public int count() {
@@ -401,6 +406,10 @@ public class LoadTaskService {
         QueryWrapper<LoadTask> query = Wrappers.query();
         query.eq("job_id", jobId);
         return this.mapper.selectList(query);
+    }
+
+    public List<LoadTask> taskMetadataByJob(int jobId) {
+        return this.mapper.selectList(metadataQuery().eq("job_id", jobId));
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -740,7 +749,7 @@ public class LoadTaskService {
             if (job == null || (onlyRunning && job.getJobStatus() != JobStatus.LOADING)) {
                 return;
             }
-            JobStatus jobStatus = JobManagerService.statusFromChildren(this.taskListByJob(job.getId()));
+            JobStatus jobStatus = JobManagerService.statusFromChildren(this.taskMetadataByJob(job.getId()));
             if (job.getJobStatus() == jobStatus) {
                 return;
             }

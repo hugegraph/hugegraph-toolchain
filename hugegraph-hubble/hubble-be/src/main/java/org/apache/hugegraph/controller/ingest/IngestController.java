@@ -311,7 +311,7 @@ public class IngestController extends BaseController {
             vo.ingestionOption = option;
 
             // Build ingestion_mapping with structs from file mappings
-            List<LoadTask> tasks = loadTaskService.taskListByJob(job.getId());
+            List<LoadTask> tasks = loadTaskService.taskMetadataByJob(job.getId());
             tasks.forEach(loadTaskService::presentDispatchStatus);
             List<Map<String, Object>> structs = tasks.stream().map(t -> {
                 Map<String, Object> struct = new HashMap<>();
@@ -413,7 +413,7 @@ public class IngestController extends BaseController {
                            .message("Task not found: " + taskId).build();
         }
         this.requireJobAccess(job);
-        List<LoadTask> tasks = loadTaskService.taskListByJob(taskId);
+        List<LoadTask> tasks = loadTaskService.taskMetadataByJob(taskId);
 
         // Manual pagination
         int total = tasks.size();

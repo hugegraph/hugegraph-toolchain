@@ -1292,6 +1292,43 @@ public class IngestTransactionIntegrationTest {
     }
 
     @Test
+    public void testLoadTaskListsIncludeLegacyRowsWithTrailingOptionsJson() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping first = this.persistedMapping(job.getId(), "legacy.csv");
+        FileMapping second = this.persistedMapping(job.getId(), "normal.csv");
+        String endpoint = this.legacyTaskPath(job.getId());
+        MockMvc mvc = this.loadTaskEndpoint();
+        this.executor.reject(true);
+        mvc.perform(post(endpoint + "/start")
+                    .param("file_mapping_ids", first.getId().toString(), second.getId().toString()))
+           .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(2));
+
+        List<LoadTask> tasks = this.taskService.taskListByJob(job.getId());
+        int legacyId = tasks.stream().filter(task -> first.getId().equals(task.getFileId()))
+                            .findFirst().orElseThrow().getId();
+        int normalId = tasks.stream().filter(task -> second.getId().equals(task.getFileId()))
+                            .findFirst().orElseThrow().getId();
+        String selectOptions = "SELECT options FROM load_task WHERE id = ?";
+        String legacyOptions = this.jdbc.queryForObject(selectOptions, String.class, legacyId) +
+                               " {\"password\":\"legacy-list-canary\"}";
+        String normalOptions = this.jdbc.queryForObject(selectOptions, String.class, normalId);
+        Assert.assertEquals(1, this.jdbc.update("UPDATE load_task SET options = ? WHERE id = ?",
+                                                legacyOptions, legacyId));
+
+        var expectedIds = org.hamcrest.Matchers.containsInAnyOrder(legacyId, normalId);
+        mvc.perform(get(endpoint)).andExpect(status().isOk())
+           .andExpect(jsonPath("$.records[*].id").value(expectedIds))
+           .andExpect(jsonPath("$.records[*].options").isEmpty());
+        mvc.perform(get(endpoint + "/ids").param("task_ids", String.valueOf(legacyId), String.valueOf(normalId)))
+           .andExpect(status().isOk()).andExpect(jsonPath("$[*].id").value(expectedIds));
+        this.ingestReadEndpoint().perform(get(Constant.API_VERSION + "ingest/jobs/list")
+                                         .param("taskid", job.getId().toString()))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.data.records[*].job_id").value(expectedIds));
+        Assert.assertEquals(legacyOptions, this.jdbc.queryForObject(selectOptions, String.class, legacyId));
+        Assert.assertEquals(normalOptions, this.jdbc.queryForObject(selectOptions, String.class, normalId));
+    }
+
+    @Test
     public void testIngestTaskListShowsRejectedDispatchWhileFailureWriteIsUnavailable() throws Exception {
         JobManager job = this.saveLegacyJob();
         FileMapping mapping = this.persistedMapping(job.getId(), "rejected.csv");

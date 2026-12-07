@@ -76,7 +76,7 @@ public class JobManagerServiceTest {
                                    .jobStatus(JobStatus.LOADING)
                                    .build();
         LoadTask task = LoadTask.builder().status(LoadStatus.SUCCEED).build();
-        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskListByJob(1);
+        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskMetadataByJob(1);
         Mockito.when(mapper.selectById(1)).thenReturn(job);
         Mockito.when(mapper.update(Mockito.isNull(), Mockito.any())).thenReturn(1);
 
@@ -100,7 +100,7 @@ public class JobManagerServiceTest {
                                    .jobStatus(JobStatus.LOADING)
                                    .build();
         LoadTask task = LoadTask.builder().status(LoadStatus.FAILED).build();
-        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskListByJob(1);
+        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskMetadataByJob(1);
         Mockito.when(mapper.selectById(1)).thenReturn(job);
         Mockito.when(mapper.update(Mockito.isNull(), Mockito.any())).thenReturn(1);
 
@@ -124,7 +124,7 @@ public class JobManagerServiceTest {
                                    .jobStatus(JobStatus.LOADING)
                                    .build();
         LoadTask task = LoadTask.builder().status(LoadStatus.RUNNING).build();
-        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskListByJob(1);
+        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskMetadataByJob(1);
         Mockito.when(mapper.selectById(1)).thenReturn(job);
 
         service.refreshStatus(job);

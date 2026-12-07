@@ -186,7 +186,7 @@ public class JobManagerService {
                 return;
             }
             if (current.getJobStatus() == JobStatus.LOADING) {
-                JobStatus status = statusFromChildren(this.taskService.taskListByJob(task.getId()));
+                JobStatus status = statusFromChildren(this.taskService.taskMetadataByJob(task.getId()));
                 if (status == JobStatus.SUCCESS || status == JobStatus.FAILED) {
                     this.transitionStatus(current, status);
                 }
