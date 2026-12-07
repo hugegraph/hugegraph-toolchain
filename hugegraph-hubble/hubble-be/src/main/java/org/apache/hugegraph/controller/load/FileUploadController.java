@@ -518,8 +518,7 @@ public class FileUploadController extends BaseController {
             Ex.check(requested > 0L, "load.upload.file.cannot-be-empty");
             return requested;
         }
-        Ex.check(reservedFileSize > 0L,
-                 "load.upload.file.size.missing-before-reserve");
+        Ex.check(mapping != null, "load.upload.file.size.missing-before-reserve");
         return reservedFileSize;
     }
 

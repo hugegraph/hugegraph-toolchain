@@ -18,6 +18,8 @@
 
 package org.apache.hugegraph.service.load;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -37,6 +39,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
+
+import jakarta.servlet.ServletException;
 
 import org.junit.After;
 import org.junit.Before;
@@ -60,10 +64,14 @@ import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.test.context.junit4.SpringRunner;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import org.apache.hugegraph.common.Constant;
 import org.apache.hugegraph.config.HugeConfig;
 import org.apache.hugegraph.controller.load.LoadTaskController;
 import org.apache.hugegraph.controller.load.FileUploadController;
@@ -673,6 +681,41 @@ public class JobAdmissionIntegrationTest {
         Files.writeString(output.resolveSibling(name + "-0"), "name\nperson\n");
         Files.createFile(output.resolveSibling("..upload-parts"));
         return output;
+    }
+
+    @Test
+    public void testMultipartCanRetryOmittedSizeAfterFirstWriteFails() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController upload = this.uploadController();
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(upload).build();
+        String name = "retry.csv";
+        String token = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        var second = new MockMultipartFile("file", name, "text/csv", "person\n".getBytes());
+        Assert.assertThrows(ServletException.class, () -> this.multipartUpload(mvc, job, second, token, 2, 1));
+        var failedFirst = new MockMultipartFile("file", name, "text/csv", "name\n".getBytes()) {
+            @Override
+            public void transferTo(File destination) throws IOException {
+                throw new IOException("Interrupted first chunk");
+            }
+        };
+        this.multipartUpload(mvc, job, failedFirst, token, 2, 0).andExpect(jsonPath("$.status").value("FAILURE"));
+        Assert.assertEquals(0L, this.mappings.get("DEFAULT", "hugegraph", job.getId(), name).getTotalSize());
+
+        this.multipartUpload(mvc, job, second, token, 2, 1).andExpect(jsonPath("$.status").value("SUCCESS"));
+        var first = new MockMultipartFile("file", name, "text/csv", "name\n".getBytes());
+        this.multipartUpload(mvc, job, first, token, 2, 0).andExpect(jsonPath("$.status").value("SUCCESS"));
+        var completed = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(FileMappingStatus.COMPLETED, completed.getFileStatus());
+        Assert.assertEquals("name\nperson\n", Files.readString(Path.of(completed.getPath())));
+    }
+
+    private ResultActions multipartUpload(MockMvc mvc, JobManager job, MockMultipartFile part,
+                                          String token, int total, int index) throws Exception {
+        String endpoint = Constant.API_VERSION + "graphspaces/DEFAULT/graphs/hugegraph/job-manager/" +
+                          job.getId() + "/upload-file";
+        return mvc.perform(multipart(endpoint).file(part).param("name", part.getOriginalFilename())
+                          .param("token", token).param("total", Integer.toString(total))
+                          .param("index", Integer.toString(index)));
     }
 
     @Test
