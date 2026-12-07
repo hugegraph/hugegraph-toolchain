@@ -81,7 +81,7 @@ public class ClientBatchBenchmark {
                                            .build()) {
             Measurement measurement = measure(client, "client_batch_bench", settings);
             Assert.assertEquals(settings.totalBatches(), requests.get());
-            writeReport("loopback", settings, measurement);
+            writeReport("loopback", settings, measurement, reportDirectory());
         } finally {
             server.stop(0);
         }
@@ -97,20 +97,30 @@ public class ClientBatchBenchmark {
                                            .configTimeout(CLIENT_TIMEOUT_SECONDS)
                                            .configUser("admin", "pa")
                                            .build()) {
-            Assert.assertTrue("The benchmark graph must be empty",
-                              client.graph().listVertices(1).isEmpty() &&
-                              client.graph().listEdges(1).isEmpty());
-            client.schema().vertexLabel(label).useCustomizeNumberId().create();
-            Measurement measurement;
+            benchmarkServer(client, label, settings, reportDirectory());
+        }
+    }
+
+    static void benchmarkServer(HugeClient client, String label, Settings settings, Path reportDirectory)
+                                throws IOException {
+        Assert.assertTrue("The benchmark graph must be empty",
+                          client.graph().listVertices(1).isEmpty() &&
+                          client.graph().listEdges(1).isEmpty());
+        client.schema().vertexLabel(label).useCustomizeNumberId().create();
+        Measurement measurement;
+        try {
+            measurement = measure(client, label, settings);
+            verifyWrittenVertices(client, label, settings.totalBatches() * settings.batchSize());
+        } finally {
             try {
-                measurement = measure(client, label, settings);
-                verifyWrittenVertices(client, label, settings.totalBatches() * settings.batchSize());
-            } finally {
                 long task = client.schema().removeVertexLabelAsync(label);
                 client.task().waitUntilTaskCompleted(task, 5L);
+            } catch (RuntimeException e) {
+                // The runner tears down its disposable Server even when label removal fails.
+                LOG.warn("Could not clean up benchmark label {}", label, e);
             }
-            writeReport("server", settings, measurement);
         }
+        writeReport("server", settings, measurement, reportDirectory);
     }
 
     private static Measurement measure(HugeClient client, String label, Settings settings) {
@@ -163,8 +173,8 @@ public class ClientBatchBenchmark {
         Assert.assertFalse("Unexpected extra vertices", vertices.hasNext());
     }
 
-    private static void writeReport(String mode, Settings settings, Measurement measurement)
-                                    throws IOException {
+    private static void writeReport(String mode, Settings settings, Measurement measurement,
+                                    Path directory) throws IOException {
         long[] sorted = measurement.latencies().clone();
         Arrays.sort(sorted);
         double duration = measurement.wallNanos() / 1_000_000_000.0;
@@ -179,7 +189,6 @@ public class ClientBatchBenchmark {
                 "p95_ns", percentile(sorted, 0.95),
                 "requests_per_second", settings.samples() / duration,
                 "vertices_per_second", settings.samples() * settings.batchSize() / duration);
-        Path directory = Path.of(System.getProperty("hugegraph.bench.reportDir", "target"));
         Path path = Files.createTempFile(directory, "client-batch-" + mode + "-", ".json");
         Files.writeString(path, JsonUtil.toJson(report) + "\n");
         LOG.info("Client batch benchmark report: {}", path.toAbsolutePath());
@@ -201,7 +210,11 @@ public class ClientBatchBenchmark {
         }
     }
 
-    private record Settings(int batchSize, int warmup, int samples) {
+    private static Path reportDirectory() {
+        return Path.of(System.getProperty("hugegraph.bench.reportDir", "target"));
+    }
+
+    record Settings(int batchSize, int warmup, int samples) {
 
         Settings() {
             this(readSetting("batchSize", 16, 100), readSetting("warmup", 4, 100),

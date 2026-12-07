@@ -17,6 +17,7 @@
 
 package org.apache.hugegraph.unit;
 
+import org.apache.hugegraph.benchmark.ClientBatchBenchmarkTest;
 import org.apache.hugegraph.driver.GremlinManagerTest;
 import org.apache.hugegraph.driver.HugeClientCompatibilityTest;
 import org.apache.hugegraph.driver.ServerCompatibilityTest;
@@ -31,6 +32,7 @@ import org.junit.runners.Suite;
         RestClientStatusTest.class,
         AuthApiPathTest.class,
         BatchElementRequestTest.class,
+        ClientBatchBenchmarkTest.class,
         PropertyKeyTest.class,
         IndexLabelTest.class,
         GraphSpaceAPITest.class,
