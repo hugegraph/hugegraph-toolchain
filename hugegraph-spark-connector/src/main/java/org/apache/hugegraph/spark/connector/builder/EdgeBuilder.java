@@ -18,6 +18,7 @@
 package org.apache.hugegraph.spark.connector.builder;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -179,11 +180,19 @@ public class EdgeBuilder extends ElementBuilder<Edge> {
             int match = -1;
             for (int pos = 0; pos < names.length; pos++) {
                 if (field.equals(names[pos])) {
-                    E.checkArgument(match == -1, "Duplicate edge endpoint field '%s'", field);
+                    if (match != -1) {
+                        throw new IllegalArgumentException(String.format(
+                                "Duplicate input columns for edge endpoint field '%s'. Available input columns: %s",
+                                field, Arrays.toString(names)));
+                    }
                     match = pos;
                 }
             }
-            E.checkArgument(match != -1, "Missing edge endpoint field '%s'", field);
+            if (match == -1) {
+                throw new IllegalArgumentException(String.format(
+                        "Missing edge endpoint field '%s'. Available input columns: %s",
+                        field, Arrays.toString(names)));
+            }
             indexes[i] = match;
         }
         return indexes;

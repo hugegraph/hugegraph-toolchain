@@ -39,7 +39,8 @@ public class EdgeBuilderFieldIndexesTest {
                 IllegalArgumentException.class,
                 () -> EdgeBuilder.findFieldIndexes(Arrays.asList("source", "missing"),
                                                    new String[]{"source", "target"}),
-                e -> Assert.assertTrue(e.getMessage().contains("missing")));
+                e -> Assert.assertEquals("Missing edge endpoint field 'missing'. " +
+                                         "Available input columns: [source, target]", e.getMessage()));
     }
 
     @Test
@@ -48,7 +49,8 @@ public class EdgeBuilderFieldIndexesTest {
                 IllegalArgumentException.class,
                 () -> EdgeBuilder.findFieldIndexes(Collections.singletonList("source"),
                                                    new String[]{"source", "source"}),
-                e -> Assert.assertTrue(e.getMessage().contains("source")));
+                e -> Assert.assertEquals("Duplicate input columns for edge endpoint field 'source'. " +
+                                         "Available input columns: [source, source]", e.getMessage()));
     }
 
     @Test

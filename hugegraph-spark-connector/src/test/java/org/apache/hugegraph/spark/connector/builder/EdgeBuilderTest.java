@@ -92,7 +92,9 @@ public class EdgeBuilderTest {
         Assert.assertThrows(IllegalArgumentException.class,
                             () -> builder.build(new String[]{"name", "weight"},
                                                 new Object[]{"lop", 0.4}),
-                            e -> Assert.assertContains("v1-name", e.getMessage()));
+                            e -> Assert.assertEquals("Missing edge endpoint field 'v1-name'. " +
+                                                     "Available input columns: [name, weight]",
+                                                     e.getMessage()));
     }
 
     @Test
@@ -105,7 +107,9 @@ public class EdgeBuilderTest {
         Assert.assertThrows(IllegalArgumentException.class,
                             () -> builder.build(new String[]{"v1-name", "weight"},
                                                 new Object[]{"josh", 0.4}),
-                            e -> Assert.assertContains("name", e.getMessage()));
+                            e -> Assert.assertEquals("Missing edge endpoint field 'name'. " +
+                                                     "Available input columns: [v1-name, weight]",
+                                                     e.getMessage()));
     }
 
     @Test
@@ -118,7 +122,9 @@ public class EdgeBuilderTest {
         Assert.assertThrows(IllegalArgumentException.class,
                             () -> builder.build(new String[]{"v1-name", "name", "name"},
                                                 new Object[]{"josh", "lop", "ripple"}),
-                            e -> Assert.assertContains("name", e.getMessage()));
+                            e -> Assert.assertEquals("Duplicate input columns for edge endpoint field 'name'. " +
+                                                     "Available input columns: [v1-name, name, name]",
+                                                     e.getMessage()));
     }
 
     @NotNull
