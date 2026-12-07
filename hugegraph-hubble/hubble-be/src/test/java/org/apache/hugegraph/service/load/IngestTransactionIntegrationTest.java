@@ -68,6 +68,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.junit4.SpringRunner;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -810,6 +811,7 @@ public class IngestTransactionIntegrationTest {
     }
 
     @Test
+    @DirtiesContext
     public void testLegacyRetryRejectsUnconfirmedClientShutdownWhileSiblingRuns() throws Exception {
         JobManager job = this.saveLegacyJob();
         Path uploadRoot = this.temporaryMappingArtifactRoot().getParent();
