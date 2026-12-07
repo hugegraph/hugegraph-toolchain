@@ -755,7 +755,6 @@ public class JobAdmissionIntegrationTest {
     public void testUnderdeclaredPartsRespectFileAndJobLimitsBeforeWriting() throws Exception {
         JobManager job = this.seedJob();
         Mockito.when(this.config.get(HubbleOptions.UPLOAD_SINGLE_FILE_SIZE_LIMIT)).thenReturn(12L);
-        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(15L);
         var upload = this.uploadController();
         var tokens = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of("data.csv", "other.csv"));
         var first = new MockMultipartFile("file", "data.csv", "text/csv", "name\n".getBytes());
@@ -764,10 +763,15 @@ public class JobAdmissionIntegrationTest {
         FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), "data.csv");
         Assert.assertEquals(5L, pending.getTotalSize());
         for (int size : new int[]{10, 7}) {
+            boolean exceedsFileLimit = size == 10;
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT))
+                   .thenReturn(exceedsFileLimit ? 20L : 15L);
             var part = new MockMultipartFile("file", "data.csv", "text/csv", new byte[size]);
-            Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+            var rejection = Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
                     upload.upload("DEFAULT", "hugegraph", job.getId(), part, "data.csv", 2L,
                                   tokens.get("data.csv"), 2, 1));
+            Assert.assertEquals(exceedsFileLimit ? "load.upload.file.exceed-single-size" :
+                                                  "load.upload.file.exceed-total-size", rejection.getMessage());
             Assert.assertFalse(Files.exists(Path.of(pending.getPath()).resolve("data.csv-1")));
         }
     }
@@ -827,13 +831,16 @@ public class JobAdmissionIntegrationTest {
     @Test
     public void testMultipartCanRetryOmittedSizeAfterFirstWriteFails() throws Exception {
         JobManager job = this.seedJob();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(15L);
         FileUploadController upload = this.uploadController();
         MockMvc mvc = MockMvcBuilders.standaloneSetup(upload).build();
         String name = "retry.csv";
-        String token = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
-        var second = new MockMultipartFile("file", name, "text/csv", "person\n".getBytes());
+        String sibling = "other.csv";
+        var tokens = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name, sibling));
+        String token = tokens.get(name);
+        var second = new MockMultipartFile("file", name, "text/csv", "x".getBytes());
         Assert.assertThrows(ServletException.class, () -> this.multipartUpload(mvc, job, second, token, 2, 1));
-        var failedFirst = new MockMultipartFile("file", name, "text/csv", "name\n".getBytes()) {
+        var failedFirst = new MockMultipartFile("file", name, "text/csv", "namex\n".getBytes()) {
             @Override
             public void transferTo(File destination) throws IOException {
                 throw new IOException("Interrupted first chunk");
@@ -842,12 +849,21 @@ public class JobAdmissionIntegrationTest {
         this.multipartUpload(mvc, job, failedFirst, token, 2, 0).andExpect(jsonPath("$.status").value("FAILURE"));
         Assert.assertEquals(0L, this.mappings.get("DEFAULT", "hugegraph", job.getId(), name).getTotalSize());
 
+        var other = new MockMultipartFile("file", sibling, "text/csv", "name\n".getBytes());
+        this.multipartUpload(mvc, job, other, tokens.get(sibling), 1, 0).andExpect(jsonPath("$.status").value("SUCCESS"));
         this.multipartUpload(mvc, job, second, token, 2, 1).andExpect(jsonPath("$.status").value("SUCCESS"));
-        var first = new MockMultipartFile("file", name, "text/csv", "name\n".getBytes());
+        var first = new MockMultipartFile("file", name, "text/csv", "namex\n".getBytes());
+        var invalid = Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+                upload.upload("DEFAULT", "hugegraph", job.getId(), first, name, -1L, token, 2, 0));
+        Assert.assertEquals("load.upload.file.cannot-be-empty", invalid.getMessage());
+        var oversized = Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+                upload.upload("DEFAULT", "hugegraph", job.getId(), first, name, 11L, token, 2, 0));
+        Assert.assertEquals("load.upload.file.exceed-total-size", oversized.getMessage());
         this.multipartUpload(mvc, job, first, token, 2, 0).andExpect(jsonPath("$.status").value("SUCCESS"));
         var completed = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
         Assert.assertEquals(FileMappingStatus.COMPLETED, completed.getFileStatus());
-        Assert.assertEquals("name\nperson\n", Files.readString(Path.of(completed.getPath())));
+        Assert.assertEquals(12L, this.jobs.get(job.getId()).getJobSize());
+        Assert.assertEquals("namex\nx", Files.readString(Path.of(completed.getPath())));
     }
 
     private ResultActions multipartUpload(MockMvc mvc, JobManager job, MockMultipartFile part,

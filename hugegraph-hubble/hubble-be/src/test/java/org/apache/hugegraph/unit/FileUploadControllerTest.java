@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.Rule;
@@ -405,6 +406,7 @@ public class FileUploadControllerTest {
                     Assert.assertEquals(11L, size);
                     Assert.assertTrue(Files.isRegularFile(first));
                     Assert.assertTrue(Files.isRegularFile(second));
+                    Assert.assertEquals(Set.of("data.csv-0", "data.csv-1"), Set.of(directory.toFile().list()));
                     throw new ExternalException("load.upload.file.exceed-single-size");
                 }));
         try (var children = Files.list(parent)) {
@@ -494,11 +496,11 @@ public class FileUploadControllerTest {
         Method method = FileUploadController.class.getDeclaredMethod(
                         "reserveUploadQuota", String.class, String.class,
                         int.class, String.class, String.class, Long.class,
-                        int.class, long.class);
+                        int.class, int.class, long.class);
         method.setAccessible(true);
         try {
             Object reservation = method.invoke(controller, graphSpace, graph, jobId, fileName,
-                                               filePath, sourceFileSize, -1, 0L);
+                                               filePath, sourceFileSize, 2, -1, 0L);
             Method mapping = reservation.getClass().getDeclaredMethod("mapping");
             mapping.setAccessible(true);
             return (FileMapping) mapping.invoke(reservation);

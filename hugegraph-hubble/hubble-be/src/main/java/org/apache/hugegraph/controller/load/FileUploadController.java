@@ -142,8 +142,6 @@ public class FileUploadController extends BaseController {
             this.checkFileNameValid(fileName);
             this.checkFileNameMatchToken(jobId, fileName, token);
             JobManager jobEntity = this.jobService.get(graphSpace, graph, jobId);
-            Long sourceFileSize = this.resolveSourceFileSize(file, fileSize,
-                                                             total, index);
             this.checkFileValid(graphSpace, graph, jobId, jobEntity, file, fileName);
             // Check this file deleted before
             ReadWriteLock lock = this.uploadingTokenLocks().get(token);
@@ -166,8 +164,8 @@ public class FileUploadController extends BaseController {
                 UploadReservation reserved;
                 synchronized (this.service) {
                     reserved = this.reserveUploadQuota(graphSpace, graph, jobId,
-                                                       fileName, legacyPath, sourceFileSize,
-                                                       index, file.getSize());
+                                                       fileName, legacyPath, fileSize,
+                                                       total, index, file.getSize());
                 }
                 String filePath = reserved.mapping().getPath();
                 result = this.service.uploadFile(file, fileName, index, filePath);
@@ -367,7 +365,7 @@ public class FileUploadController extends BaseController {
     private UploadReservation reserveUploadQuota(String graphSpace, String graph,
                                            int jobId,
                                            String fileName, String filePath,
-                                           Long sourceFileSize, int index,
+                                           Long fileSize, int total, int index,
                                            long chunkSize) {
         JobManager currentJob = this.jobService.get(graphSpace, graph, jobId);
         Ex.check(currentJob != null, "job-manager.not-exist.id", jobId);
@@ -384,7 +382,7 @@ public class FileUploadController extends BaseController {
         long projected = mapping == null ? chunkSize :
                          this.service.projectedPartSize(directory, fileName, index, chunkSize);
         long reservedFileSize = Math.max(projected,
-                                         this.resolveReservedFileSize(mapping, sourceFileSize));
+                                         this.resolveReservedFileSize(mapping, fileSize, total, index, chunkSize));
         Integer mappingId = mapping == null ? null : mapping.getId();
         long previousSize = mapping == null ? 0L : mapping.getTotalSize();
         long reservedUploadingSize = this.sumReservedUploadingSize(jobId,
@@ -486,21 +484,6 @@ public class FileUploadController extends BaseController {
         }
     }
 
-    private Long resolveSourceFileSize(MultipartFile file, Long fileSize,
-                                       int total, int index) {
-        if (total == 1) {
-            return file.getSize();
-        }
-        if (fileSize != null) {
-            return fileSize;
-        }
-        if (index == 0) {
-            return this.estimateChunkedFileSizeUpperBound(file.getSize(),
-                                                          total);
-        }
-        return null;
-    }
-
     private void checkFileSizeLimit(long fileSize, long currentJobSize,
                                     long reservedUploadingSize) {
         Ex.check(fileSize > 0L, "load.upload.file.cannot-be-empty");
@@ -520,16 +503,21 @@ public class FileUploadController extends BaseController {
                  FileUtils.byteCountToDisplaySize(totalFileSizeLimit));
     }
 
-    private long resolveReservedFileSize(FileMapping mapping,
-                                         Long sourceFileSize) {
+    private long resolveReservedFileSize(FileMapping mapping, Long fileSize,
+                                         int total, int index, long chunkSize) {
+        Ex.check(fileSize == null || fileSize > 0L, "load.upload.file.cannot-be-empty");
         long reservedFileSize = mapping == null ? 0L : mapping.getTotalSize();
-        if (sourceFileSize != null) {
-            long requested = Math.max(reservedFileSize, sourceFileSize);
-            Ex.check(requested > 0L, "load.upload.file.cannot-be-empty");
-            return requested;
+        if (total == 1) {
+            return Math.max(reservedFileSize, chunkSize);
         }
-        Ex.check(mapping != null, "load.upload.file.size.missing-before-reserve");
-        return reservedFileSize;
+        if (fileSize != null) {
+            return Math.max(reservedFileSize, fileSize);
+        }
+        if (mapping != null) {
+            return reservedFileSize;
+        }
+        Ex.check(index == 0, "load.upload.file.size.missing-before-reserve");
+        return this.estimateChunkedFileSizeUpperBound(chunkSize, total);
     }
 
     private void fillUploadingReservation(FileMapping mapping,
