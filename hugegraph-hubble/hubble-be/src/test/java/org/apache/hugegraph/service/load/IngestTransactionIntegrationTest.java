@@ -3074,6 +3074,7 @@ public class IngestTransactionIntegrationTest {
                 LoadTask revoked = storedTask(jdbc, tasks, "revoked.csv");
                 Assert.assertEquals(LoadStatus.RUNNING, retry.getStatus());
                 Assert.assertEquals(LoadStatus.RUNNING, resume.getStatus());
+                assertRecoverySkipsBusyTask(tasks, id, List.of(retry.getId(), resume.getId(), revoked.getId()));
                 tasks.updateLoadTaskProgress();
                 LoadTask recovered = tasks.get(id);
                 Assert.assertEquals("A fresh process must reconcile the rejected dispatch",
@@ -3120,6 +3121,26 @@ public class IngestTransactionIntegrationTest {
                                .sessionAttr(Constant.TOKEN_KEY, "fixture-token")).andExpect(status().isOk());
                 }
                 Assert.assertEquals(2, executor.executions());
+            }
+        }
+
+        private static void assertRecoverySkipsBusyTask(TestLoadTaskService tasks, int id,
+                                                        List<Integer> otherIds) throws Exception {
+            Striped<?> controls = (Striped<?>) ReflectionTestUtils.getField(tasks, "taskControls");
+            Object stripe = controls.get(id);
+            int collidingId = id + 1;
+            while (controls.get(collidingId) != stripe) {
+                collidingId++;
+            }
+            ExecutorService maintenance = Executors.newSingleThreadExecutor();
+            try (LoadTaskService.TaskReservation ignored = tasks.reserveTasks(List.of(collidingId))) {
+                maintenance.submit(tasks::updateLoadTaskProgress).get(5, TimeUnit.SECONDS);
+                Assert.assertEquals(LoadStatus.RUNNING, tasks.get(id).getStatus());
+                Assert.assertTrue("Other task stripes must still reconcile",
+                                  otherIds.stream().filter(other -> controls.get(other) != stripe)
+                                          .anyMatch(other -> tasks.get(other).getQueuedDispatchOwner() == null));
+            } finally {
+                maintenance.shutdownNow();
             }
         }
 

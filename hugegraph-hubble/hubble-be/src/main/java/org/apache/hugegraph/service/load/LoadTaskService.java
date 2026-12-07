@@ -793,8 +793,15 @@ public class LoadTaskService {
                     finished = false;
                     continue;
                 }
-                try (TaskReservation ignored = this.reserveTasks(Collections.singletonList(task.getId()))) {
+                Lock taskControl = this.taskControls.get(task.getId());
+                if (!taskControl.tryLock()) {
+                    finished = false;
+                    continue;
+                }
+                try {
                     finished &= this.reconcileQueuedDispatch(task);
+                } finally {
+                    taskControl.unlock();
                 }
             }
         }
