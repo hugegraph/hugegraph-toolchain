@@ -136,6 +136,11 @@ public class LoadTaskService {
         return this.reserve(Collections.singletonList(this.jobControls.get(id).writeLock()));
     }
 
+    TaskReservation tryReserveJob(int id) {
+        Lock lock = this.jobControls.get(id).writeLock();
+        return lock.tryLock() ? new TaskReservation(Collections.singletonList(lock)) : null;
+    }
+
     TaskReservation reserveUpload(int id) {
         return this.reserve(Collections.singletonList(this.jobControls.get(id).readLock()));
     }
@@ -409,11 +414,11 @@ public class LoadTaskService {
 
     public LoadTask start(GraphConnection connection, FileMapping fileMapping,
                           HugeClient client) {
-        return this.start(connection, fileMapping, client, false);
+        return this.start(connection, fileMapping, client, null);
     }
 
     LoadTask start(GraphConnection connection, FileMapping fileMapping,
-                   HugeClient client, boolean returnAcceptedTask) {
+                   HugeClient client, List<Runnable> committedDispatches) {
         synchronized (this.admissionLock) {
             this.checkAcceptingLoads();
         }
@@ -434,7 +439,7 @@ public class LoadTaskService {
                 LoadTask task = this.buildLoadTask(connection, current, client);
                 try {
                     this.insertTask(task);
-                    this.executeAfterCommit(task, returnAcceptedTask);
+                    this.executeAfterCommit(task, committedDispatches);
                     return task;
                 } catch (RuntimeException | Error failure) {
                     this.closeUnscheduled(task, failure);
@@ -445,22 +450,28 @@ public class LoadTaskService {
     }
 
     protected void executeAfterCommit(LoadTask task) {
-        this.executeAfterCommit(task, false);
+        this.executeAfterCommit(task, null);
     }
 
-    protected void executeAfterCommit(LoadTask task, boolean returnAcceptedTask) {
+    protected void executeAfterCommit(LoadTask task, List<Runnable> committedDispatches) {
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            Ex.check(committedDispatches == null, "Legacy batch admission requires a transaction");
             this.executeSafely(task);
             return;
         }
         synchronized (this.admissionLock) {
             AcceptedRun run = this.accept(task);
             try {
+                if (committedDispatches != null) {
+                    committedDispatches.add(() -> this.dispatchCommitted(run, true));
+                }
                 TransactionSynchronizationManager.registerSynchronization(
                         new TransactionSynchronization() {
                             @Override
                             public void afterCommit() {
-                                dispatchCommitted(run, returnAcceptedTask);
+                                if (committedDispatches == null) {
+                                    dispatchCommitted(run, false);
+                                }
                             }
 
                             @Override

@@ -176,7 +176,11 @@ public class JobManagerService {
             return;
         }
 
-        try (LoadTaskService.TaskReservation reservation = this.reserveJob(task.getId())) {
+        try (LoadTaskService.TaskReservation reservation = this.taskService.tryReserveJob(task.getId())) {
+            // List requests can show their last read while a loader is stopping.
+            if (reservation == null) {
+                return;
+            }
             JobManager current = this.get(task.getId());
             if (current == null) {
                 return;
@@ -225,33 +229,46 @@ public class JobManagerService {
         return this.taskService.start(connection, mapping, client);
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public List<LoadTask> startLegacyBatch(GraphConnection connection, int jobId,
                                           List<Integer> fileIds, HugeClient client) {
-        String graphSpace = connection.getGraphSpace();
-        String graph = connection.getGraph();
         try (LoadTaskService.TaskReservation reservation = this.reserveJob(jobId)) {
-            JobManager job = this.get(graphSpace, graph, jobId);
-            Ex.check(job != null, "job-manager.not-exist.id", jobId);
-            Ex.check(job.getJobStatus() == JobStatus.SETTING, "load.task.start.no-permission");
-
-            List<FileMapping> mappings = new ArrayList<>(fileIds.size());
-            for (int fileId : fileIds) {
-                FileMapping mapping = this.fileMappingService.get(graphSpace, graph, jobId, fileId);
-                if (mapping == null) {
-                    throw new ExternalException("file-mapping.not-exist.id", fileId);
-                }
-                mappings.add(mapping);
-            }
-
-            // Claim the batch in the same transaction as the child inserts.
-            Ex.check(this.transitionStatus(job, JobStatus.LOADING), "load.task.start.no-permission");
-            List<LoadTask> tasks = new ArrayList<>(mappings.size());
-            for (FileMapping mapping : mappings) {
-                tasks.add(this.taskService.start(connection, mapping, client, true));
-            }
+            List<Runnable> committedDispatches = new ArrayList<>(fileIds.size());
+            TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+            transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+            transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            List<LoadTask> tasks = transaction.execute(status ->
+                    this.admitLegacyBatch(connection, jobId, fileIds, client, committedDispatches));
+            // A rejected dispatch needs a fresh connection for its failure marker.
+            committedDispatches.forEach(Runnable::run);
             return tasks;
         }
+    }
+
+    private List<LoadTask> admitLegacyBatch(GraphConnection connection, int jobId,
+                                           List<Integer> fileIds, HugeClient client,
+                                           List<Runnable> committedDispatches) {
+        String graphSpace = connection.getGraphSpace();
+        String graph = connection.getGraph();
+        JobManager job = this.get(graphSpace, graph, jobId);
+        Ex.check(job != null, "job-manager.not-exist.id", jobId);
+        Ex.check(job.getJobStatus() == JobStatus.SETTING, "load.task.start.no-permission");
+
+        List<FileMapping> mappings = new ArrayList<>(fileIds.size());
+        for (int fileId : fileIds) {
+            FileMapping mapping = this.fileMappingService.get(graphSpace, graph, jobId, fileId);
+            if (mapping == null) {
+                throw new ExternalException("file-mapping.not-exist.id", fileId);
+            }
+            mappings.add(mapping);
+        }
+
+        // Claim the batch in the same transaction as the child inserts.
+        Ex.check(this.transitionStatus(job, JobStatus.LOADING), "load.task.start.no-permission");
+        List<LoadTask> tasks = new ArrayList<>(mappings.size());
+        for (FileMapping mapping : mappings) {
+            tasks.add(this.taskService.start(connection, mapping, client, committedDispatches));
+        }
+        return tasks;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)

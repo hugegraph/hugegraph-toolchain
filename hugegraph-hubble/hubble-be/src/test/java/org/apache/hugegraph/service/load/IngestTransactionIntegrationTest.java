@@ -31,12 +31,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
 
 import jakarta.servlet.ServletException;
+
+import com.zaxxer.hikari.HikariDataSource;
 
 import org.junit.After;
 import org.junit.Rule;
@@ -58,6 +61,7 @@ import org.springframework.test.context.junit4.SpringRunner;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import org.apache.hugegraph.config.HugeConfig;
@@ -272,10 +276,12 @@ public class IngestTransactionIntegrationTest {
         }
         AtomicInteger committedRows = new AtomicInteger();
         AtomicReference<JobStatus> committedParent = new AtomicReference<>();
+        AtomicBoolean boundConnection = new AtomicBoolean();
         TransactionTemplate observer = new TransactionTemplate(this.transactionManager);
         observer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.executor.onDispatch(task -> {
             if (first.getId().equals(task.getFileId())) {
+                boundConnection.set(TransactionSynchronizationManager.hasResource(this.dataSource));
                 observer.executeWithoutResult(transaction -> {
                     committedRows.set(this.count("load_task"));
                     committedParent.set(this.jobService.get(job.getId()).getJobStatus());
@@ -308,6 +314,7 @@ public class IngestTransactionIntegrationTest {
         Assert.assertEquals(2, this.executor.executions());
         Assert.assertEquals(2, committedRows.get());
         Assert.assertEquals(JobStatus.LOADING, committedParent.get());
+        Assert.assertFalse("Dispatch must not retain the batch database connection", boundConnection.get());
         Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
 
         HugeGraphLoader loader = this.stopOnNativeSignal(this.taskService.retainedTask(activeId));
@@ -442,7 +449,7 @@ public class IngestTransactionIntegrationTest {
     }
 
     @Test
-    public void testLegacyRefreshWaitsForRetryBeforeReadingChildren() throws Exception {
+    public void testLegacyRefreshUsesCachedStatusWhileRetryHoldsJob() throws Exception {
         this.executor.rejectAt(1);
         LoadTask task = this.jobService.createIngestTask(this.job(), this.mapping(),
                                                        this.connection(), this.client());
@@ -453,7 +460,7 @@ public class IngestTransactionIntegrationTest {
 
         CountDownLatch retryEntered = new CountDownLatch(1);
         CountDownLatch releaseRetry = new CountDownLatch(1);
-        CountDownLatch refreshEntered = new CountDownLatch(1);
+        AtomicInteger childReads = new AtomicInteger();
         this.taskService.stubReconnect(true);
         this.taskService.beforeRestartRead(() -> {
             retryEntered.countDown();
@@ -472,18 +479,19 @@ public class IngestTransactionIntegrationTest {
                     .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
                     .param("task_id", task.getId().toString())));
             Assert.assertTrue(retryEntered.await(5, TimeUnit.SECONDS));
-            Future<?> refresh = pool.submit(() -> {
-                refreshEntered.countDown();
-                this.jobService.refreshStatus(job);
-            });
+            this.taskService.afterTaskSnapshot(childReads::incrementAndGet);
+            Future<?> refresh = pool.submit(() -> this.jobService.refreshStatus(job));
             try {
-                Assert.assertTrue(refreshEntered.await(5, TimeUnit.SECONDS));
-                Assert.assertThrows(TimeoutException.class, () -> refresh.get(300, TimeUnit.MILLISECONDS));
+                refresh.get(1, TimeUnit.SECONDS);
+                Assert.assertEquals(JobStatus.LOADING, job.getJobStatus());
+                Assert.assertEquals(0, childReads.get());
             } finally {
                 releaseRetry.countDown();
                 retry.get(5, TimeUnit.SECONDS).andExpect(status().isOk());
                 refresh.get(5, TimeUnit.SECONDS);
             }
+            this.jobService.refreshStatus(job);
+            Assert.assertEquals(1, childReads.get());
             Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(task.getId()).getStatus());
             Assert.assertEquals(JobStatus.LOADING, job.getJobStatus());
             Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
@@ -492,6 +500,54 @@ public class IngestTransactionIntegrationTest {
             releaseRetry.countDown();
             pool.shutdownNow();
             Assert.assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void testLegacyConcurrentStartDoesNotHoldPoolConnectionWhileWaiting() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping mapping = this.persistedMapping(job.getId(), "first.csv");
+        String endpoint = this.legacyTaskPath(job.getId()) + "/start";
+        var poolStatus = this.dataSource.unwrap(HikariDataSource.class).getHikariPoolMXBean();
+        CountDownLatch dispatchHeld = new CountDownLatch(1);
+        CountDownLatch releaseDispatch = new CountDownLatch(1);
+        CountDownLatch secondRequest = new CountDownLatch(1);
+        this.executor.onDispatch(task -> {
+            dispatchHeld.countDown();
+            try {
+                Assert.assertTrue(releaseDispatch.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        });
+        MockMvc firstApi = this.loadTaskEndpoint();
+        MockMvc secondApi = this.loadTaskEndpoint(secondRequest::countDown);
+        ExecutorService requests = Executors.newFixedThreadPool(2);
+        try {
+            Future<ResultActions> first = requests.submit(() -> firstApi.perform(post(endpoint)
+                    .param("file_mapping_ids", mapping.getId().toString())));
+            Assert.assertTrue(dispatchHeld.await(5, TimeUnit.SECONDS));
+            int activeBefore = poolStatus.getActiveConnections();
+            Future<ResultActions> second = requests.submit(() -> secondApi.perform(post(endpoint)
+                    .param("file_mapping_ids", mapping.getId().toString())));
+            try {
+                Assert.assertTrue(secondRequest.await(5, TimeUnit.SECONDS));
+                Assert.assertThrows(TimeoutException.class, () -> second.get(300, TimeUnit.MILLISECONDS));
+                Assert.assertEquals(activeBefore, poolStatus.getActiveConnections());
+            } finally {
+                releaseDispatch.countDown();
+                first.get(5, TimeUnit.SECONDS).andExpect(status().isOk());
+                Throwable rejected = Assert.assertThrows(java.util.concurrent.ExecutionException.class,
+                                                         () -> second.get(5, TimeUnit.SECONDS));
+                Assert.assertTrue(rejected.getCause().getCause() instanceof ExternalException);
+            }
+            this.assertTableCounts(1, 1, 1);
+            Assert.assertEquals(1, this.executor.executions());
+        } finally {
+            releaseDispatch.countDown();
+            requests.shutdownNow();
+            Assert.assertTrue(requests.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 
@@ -1480,7 +1536,7 @@ public class IngestTransactionIntegrationTest {
         }
 
         public LoadTask startLoader(GraphConnection connection, FileMapping mapping, HugeClient client) {
-            this.createdTask = super.start(connection, mapping, client, false);
+            this.createdTask = super.start(connection, mapping, client, null);
             return this.createdTask;
         }
 
@@ -1497,14 +1553,14 @@ public class IngestTransactionIntegrationTest {
         @Override
         public LoadTask start(GraphConnection connection, FileMapping mapping,
                               HugeClient client) {
-            return this.start(connection, mapping, client, false);
+            return this.start(connection, mapping, client, null);
         }
 
         @Override
         LoadTask start(GraphConnection connection, FileMapping mapping, HugeClient client,
-                       boolean returnAcceptedTask) {
+                       List<Runnable> committedDispatches) {
             if (this.nativeStart) {
-                return super.start(connection, mapping, client, returnAcceptedTask);
+                return super.start(connection, mapping, client, committedDispatches);
             }
             LoadOptions options = new LoadOptions();
             options.token = connection.getToken();
@@ -1525,7 +1581,7 @@ public class IngestTransactionIntegrationTest {
                                     .createTime(new Date())
                                     .build();
             this.save(task);
-            this.executeAfterCommit(task, returnAcceptedTask);
+            this.executeAfterCommit(task, committedDispatches);
             return task;
         }
     }
