@@ -792,6 +792,7 @@ public class IngestTransactionIntegrationTest {
 
             this.taskService.retryPendingRestoration();
             Assert.assertEquals(!disable, this.taskService.get(child.getId()).getDispatchRetryable());
+            Assert.assertEquals(Boolean.FALSE, this.taskService.get(child.getId()).getDispatchCleanupUnconfirmed());
             if (disable) {
                 Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/retry")
                         .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
@@ -830,6 +831,20 @@ public class IngestTransactionIntegrationTest {
         Assert.assertEquals(Boolean.TRUE, child.getDispatchRetryable());
         Assert.assertEquals(JobStatus.LOADING, this.jobService.get(job.getId()).getJobStatus());
 
+        LoadTask running = this.taskService.taskListByJob(job.getId()).stream()
+                               .filter(task -> sibling.getId().equals(task.getFileId())).findFirst().orElseThrow();
+        this.stopOnNativeSignal(this.taskService.retainedTask(running.getId()));
+        // Simulate a persisted guard with no failed runtime ticket for the child.
+        this.jdbc.update("UPDATE load_task SET dispatch_retryable = FALSE, dispatch_cleanup_unconfirmed = TRUE " +
+                         "WHERE id = ?", child.getId());
+        try {
+            Assert.assertThrows(ExternalException.class, () -> this.jobService.deleteJob(job.getId()));
+            Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(running.getId()).getStatus());
+        } finally {
+            this.jdbc.update("UPDATE load_task SET dispatch_retryable = TRUE, dispatch_cleanup_unconfirmed = FALSE " +
+                             "WHERE id = ?", child.getId());
+        }
+
         try (MockedConstruction<RestClient> clients = Mockito.mockConstruction(RestClient.class,
                 (client, ignored) -> {
                     Mockito.when(client.getVersions(Mockito.anyString()))
@@ -866,9 +881,6 @@ public class IngestTransactionIntegrationTest {
             Assert.assertTrue(loaders.constructed().isEmpty());
             Assert.assertEquals(2, this.executor.executions());
         }
-        LoadTask running = this.taskService.taskListByJob(job.getId()).stream()
-                               .filter(task -> sibling.getId().equals(task.getFileId())).findFirst().orElseThrow();
-        this.stopOnNativeSignal(this.taskService.retainedTask(running.getId()));
         mvc.perform(post(endpoint + "/stop").param("task_id", running.getId().toString()))
            .andExpect(status().isOk());
     }

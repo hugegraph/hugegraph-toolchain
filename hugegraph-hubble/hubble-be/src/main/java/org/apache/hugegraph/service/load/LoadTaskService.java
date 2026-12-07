@@ -1379,7 +1379,7 @@ public class LoadTaskService {
         }
     }
 
-    private static void ensureDispatchCleanupConfirmed(LoadTask task) {
+    static void ensureDispatchCleanupConfirmed(LoadTask task) {
         Ex.check(task == null || !Boolean.TRUE.equals(task.getDispatchCleanupUnconfirmed()),
                  "Task cleanup is incomplete; stop imports, inspect graph mode and recover before continuing");
     }

@@ -439,6 +439,7 @@ public class JobManagerService {
                 List<LoadTask> currentTasks = loadTasks.stream()
                                                       .map(task -> this.taskService.get(task.getId()))
                                                       .toList();
+                currentTasks.forEach(LoadTaskService::ensureDispatchCleanupConfirmed);
                 for (LoadTask task : loadTasks) {
                     this.taskService.checkCallbackWaitAllowed(task.getId());
                 }
