@@ -439,7 +439,7 @@ public class JobManagerService {
                                                       .map(task -> this.taskService.get(task.getId()))
                                                       .toList();
                 this.taskService.ensureJobCleanupComplete(id);
-                currentTasks.forEach(LoadTaskService::ensureDispatchCleanupConfirmed);
+                currentTasks.forEach(this.taskService::ensureDispatchCleanupConfirmed);
                 for (LoadTask task : loadTasks) {
                     this.taskService.checkCallbackWaitAllowed(task.getId());
                 }

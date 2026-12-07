@@ -52,6 +52,7 @@ import jakarta.servlet.ServletException;
 
 import com.google.common.util.concurrent.Striped;
 import com.sun.net.httpserver.HttpServer;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zaxxer.hikari.HikariDataSource;
 
 import org.h2.api.ErrorCode;
@@ -116,6 +117,7 @@ import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.util.LoadUtil;
+import org.apache.hugegraph.mapper.load.LoadTaskMapper;
 import org.apache.hugegraph.options.HubbleOptions;
 import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.service.schema.EdgeLabelService;
@@ -3064,10 +3066,14 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertThrows(ExternalException.class, () -> tasks.stop(id));
                 Assert.assertThrows(ExternalException.class, () -> tasks.pause(id));
                 Assert.assertEquals(LoadStatus.RUNNING, tasks.get(id).getStatus());
-                jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT crash_retry_reject_failed");
-                int retryId = jdbc.queryForObject("SELECT id FROM load_task WHERE file_name = 'retry.csv'",
-                                                  Integer.class);
-                Assert.assertEquals(LoadStatus.RUNNING, tasks.get(retryId).getStatus());
+                for (String name : List.of("retry", "resume", "revoked")) {
+                    jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT crash_reject_" + name);
+                }
+                LoadTask retry = storedTask(jdbc, tasks, "retry.csv");
+                LoadTask resume = storedTask(jdbc, tasks, "resume.csv");
+                LoadTask revoked = storedTask(jdbc, tasks, "revoked.csv");
+                Assert.assertEquals(LoadStatus.RUNNING, retry.getStatus());
+                Assert.assertEquals(LoadStatus.RUNNING, resume.getStatus());
                 tasks.updateLoadTaskProgress();
                 LoadTask recovered = tasks.get(id);
                 Assert.assertEquals("A fresh process must reconcile the rejected dispatch",
@@ -3083,15 +3089,37 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertNull(claimed.getQueuedDispatchOwner());
                 JobManagerService jobs = context.getBean(JobManagerService.class);
                 Assert.assertEquals(JobStatus.LOADING, jobs.get(recovered.getJobId()).getJobStatus());
-                LoadTask clean = tasks.get(retryId);
-                Assert.assertEquals(LoadStatus.FAILED, clean.getStatus());
-                Assert.assertEquals(Boolean.FALSE, clean.getDispatchCleanupUnconfirmed());
-                Assert.assertEquals(Boolean.FALSE, clean.getDispatchRetryable());
-                Assert.assertNull(clean.getQueuedDispatchOwner());
-                Assert.assertEquals(JobStatus.FAILED, jobs.get(clean.getJobId()).getJobStatus());
-                tasks.remove(retryId);
-                Assert.assertNull(tasks.get(retryId));
+                retry = tasks.get(retry.getId());
+                resume = tasks.get(resume.getId());
+                revoked = tasks.get(revoked.getId());
+                Assert.assertEquals(LoadStatus.FAILED, retry.getStatus());
+                Assert.assertEquals(Boolean.FALSE, retry.getDispatchCleanupUnconfirmed());
+                Assert.assertEquals(Boolean.TRUE, retry.getDispatchRetryable());
+                Assert.assertEquals(JobStatus.FAILED, jobs.get(retry.getJobId()).getJobStatus());
+                Assert.assertEquals(LoadStatus.PAUSED, resume.getStatus());
+                Assert.assertEquals(Boolean.FALSE, resume.getDispatchCleanupUnconfirmed());
+                Assert.assertEquals(JobStatus.LOADING, jobs.get(resume.getJobId()).getJobStatus());
+                Assert.assertEquals(LoadStatus.FAILED, revoked.getStatus());
+                Assert.assertEquals(Boolean.FALSE, revoked.getDispatchRetryable());
+                Assert.assertEquals(Boolean.FALSE, revoked.getDispatchCleanupUnconfirmed());
+                tasks.remove(revoked.getId());
+                Assert.assertNull(tasks.get(revoked.getId()));
                 Assert.assertEquals(0, executor.executions());
+
+                IngestTransactionIntegrationTest fixture = new IngestTransactionIntegrationTest();
+                fixture.taskService = tasks;
+                fixture.jobService = jobs;
+                fixture.config = config;
+                MockMvc mvc = fixture.loadTaskEndpoint();
+                try (MockedConstruction<HugeGraphLoader> ignored = Mockito.mockConstruction(HugeGraphLoader.class)) {
+                    mvc.perform(post(fixture.legacyTaskPath(retry.getJobId()) + "/retry")
+                               .param("task_id", retry.getId().toString())
+                               .sessionAttr(Constant.TOKEN_KEY, "fixture-token")).andExpect(status().isOk());
+                    mvc.perform(post(fixture.legacyTaskPath(resume.getJobId()) + "/resume")
+                               .param("task_id", resume.getId().toString())
+                               .sessionAttr(Constant.TOKEN_KEY, "fixture-token")).andExpect(status().isOk());
+                }
+                Assert.assertEquals(2, executor.executions());
             }
         }
 
@@ -3153,35 +3181,114 @@ public class IngestTransactionIntegrationTest {
                 Assert.assertEquals(LoadStatus.RUNNING, tasks.get(worker.get().getId()).getStatus());
 
                 jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT crash_reject_failed");
-                JobManager retryJob = fixture.job();
-                retryJob.setJobName("retry-job");
-                retryJob.setJobStatus(JobStatus.SETTING);
-                jobs.save(retryJob);
                 fixture.vertexLabelService = context.getBean(VertexLabelService.class);
                 fixture.mappingService = mappings;
-                FileMapping retryFile = fixture.persistedNativeMapping(retryJob.getId(), "retry.csv",
-                        Files.writeString(storage.resolve("retry.csv"), "name\nretry\n"));
-                executor.rejectAt(3);
-                LoadTask first = jobs.startLegacyBatch(fixture.connection(), retryJob.getId(),
-                                                       List.of(retryFile.getId()), fixture.client()).get(0);
-                LoadTask failed = tasks.get(first.getId());
-                Assert.assertEquals(LoadStatus.FAILED, failed.getStatus());
-                Assert.assertEquals(Boolean.TRUE, failed.getDispatchRetryable());
-                Assert.assertNull(failed.getQueuedDispatchOwner());
+                fixture.jobService = jobs;
+                fixture.taskService = tasks;
+                fixture.executor = executor;
+                admitCleanRejectedAttempt(fixture, jdbc, storage, "retry");
+                admitCleanRejectedAttempt(fixture, jdbc, storage, "resume");
+                admitCleanRejectedAttempt(fixture, jdbc, storage, "revoked");
+                verifyCleanupProofErrorDoesNotSkipSibling(context, fixture, storage);
+            }
+        }
 
-                executor.onDispatch(task -> {
-                    Assert.assertEquals(first.getId(), task.getId());
-                    Assert.assertNotNull(tasks.get(task.getId()).getQueuedDispatchOwner());
-                    jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT crash_retry_reject_failed CHECK (id <> " +
-                                 first.getId() + " OR load_status <> " + LoadStatus.FAILED.getValue() + ")");
+        private static void verifyCleanupProofErrorDoesNotSkipSibling(ConfigurableApplicationContext context,
+                                                                     IngestTransactionIntegrationTest fixture,
+                                                                     Path storage) throws Exception {
+            LoadTaskMapper mapper = context.getBean(LoadTaskMapper.class);
+            LoadTaskMapper fault = Mockito.mock(LoadTaskMapper.class, org.mockito.AdditionalAnswers.delegatesTo(mapper));
+            Mockito.doAnswer(call -> {
+                UpdateWrapper<?> update = call.getArgument(1);
+                if (update.getParamNameValuePairs().values().stream()
+                          .anyMatch(value -> value instanceof String token && token.endsWith(":closed"))) {
+                    throw new AssertionError("fixture cleanup proof write interrupted");
+                }
+                return mapper.update(null, call.getArgument(1));
+            }).when(fault).update(Mockito.isNull(), Mockito.any());
+
+            JobManager job = fixture.job();
+            job.setJobName("proof-error");
+            job.setJobStatus(JobStatus.SETTING);
+            fixture.jobService.save(job);
+            FileMapping first = fixture.persistedNativeMapping(job.getId(), "proof-error.csv",
+                    Files.writeString(storage.resolve("proof-error.csv"), "name\nerror\n"));
+            FileMapping second = fixture.persistedNativeMapping(job.getId(), "next.csv",
+                    Files.writeString(storage.resolve("next.csv"), "name\nnext\n"));
+            Object taskService = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(
+                    fixture.taskService);
+            int attempts = fixture.executor.executions();
+            ReflectionTestUtils.setField(taskService, "mapper", fault);
+            try {
+                fixture.executor.rejectAt(attempts + 1);
+                List<LoadTask> accepted = fixture.jobService.startLegacyBatch(fixture.connection(), job.getId(),
+                        List.of(first.getId(), second.getId()), fixture.client());
+                Assert.assertEquals(2, accepted.size());
+                Assert.assertEquals(attempts + 2, fixture.executor.executions());
+                Assert.assertEquals(LoadStatus.FAILED, fixture.taskService.get(accepted.get(0).getId()).getStatus());
+                Assert.assertEquals(LoadStatus.RUNNING, fixture.taskService.get(accepted.get(1).getId()).getStatus());
+            } finally {
+                ReflectionTestUtils.setField(taskService, "mapper", mapper);
+            }
+        }
+
+        private static LoadTask storedTask(JdbcTemplate jdbc, LoadTaskService tasks, String fileName) {
+            int id = jdbc.queryForObject("SELECT id FROM load_task WHERE file_name = ?", Integer.class, fileName);
+            return tasks.get(id);
+        }
+
+        private static void admitCleanRejectedAttempt(IngestTransactionIntegrationTest fixture, JdbcTemplate jdbc,
+                                                      Path storage, String kind) throws Exception {
+            TestLoadTaskService tasks = fixture.taskService;
+            JobManagerService jobs = fixture.jobService;
+            RecordingLoadTaskExecutor executor = fixture.executor;
+            boolean resumed = "resume".equals(kind);
+            JobManager job = fixture.job();
+            job.setJobName(kind);
+            job.setJobStatus(JobStatus.SETTING);
+            jobs.save(job);
+            String name = kind + ".csv";
+            FileMapping file = fixture.persistedNativeMapping(job.getId(), name,
+                    Files.writeString(storage.resolve(name), "name\nexample\n"));
+
+            executor.rejectAt(resumed ? 0 : executor.executions() + 1);
+            LoadTask task = jobs.startLegacyBatch(fixture.connection(), job.getId(),
+                                                 List.of(file.getId()), fixture.client()).get(0);
+            if (resumed) {
+                fixture.stopOnNativeSignal(task);
+                tasks.pause(task.getId());
+                Assert.assertEquals(LoadStatus.PAUSED, tasks.get(task.getId()).getStatus());
+            } else {
+                Assert.assertEquals(LoadStatus.FAILED, tasks.get(task.getId()).getStatus());
+                Assert.assertEquals(Boolean.TRUE, tasks.get(task.getId()).getDispatchRetryable());
+            }
+
+            LoadStatus denied = resumed ? LoadStatus.PAUSED : LoadStatus.FAILED;
+            executor.onDispatch(pending -> {
+                Assert.assertEquals(task.getId(), pending.getId());
+                Assert.assertNotNull(tasks.get(pending.getId()).getQueuedDispatchOwner());
+                jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT crash_reject_" + kind + " CHECK (id <> " +
+                             task.getId() + " OR load_status <> " + denied.getValue() + ")");
+            });
+            executor.rejectAt(executor.executions() + 1);
+            try {
+                Assert.assertThrows(org.springframework.core.task.TaskRejectedException.class, () -> {
+                    if (resumed) {
+                        tasks.resumeLegacyTask(task.getId(), "fixture-token");
+                    } else {
+                        tasks.retryFailedBatch(task.getId(), "fixture-token");
+                    }
                 });
-                executor.rejectAt(4);
-                Assert.assertThrows(org.springframework.core.task.TaskRejectedException.class,
-                                    () -> tasks.retryFailedBatch(first.getId(), "fixture-token"));
-                LoadTask retry = tasks.get(first.getId());
-                Assert.assertEquals(LoadStatus.RUNNING, retry.getStatus());
-                Assert.assertTrue(retry.getQueuedDispatchOwner().endsWith(":closed"));
-                Mockito.verify(loaders.constructed().get(3)).shutdown();
+            } finally {
+                executor.onDispatch(ignored -> {});
+            }
+            LoadTask pending = tasks.get(task.getId());
+            Assert.assertEquals(LoadStatus.RUNNING, pending.getStatus());
+            Assert.assertTrue(pending.getQueuedDispatchOwner().endsWith(resumed ? ":paused" : ":closed"));
+            if ("revoked".equals(kind)) {
+                jobs.changeScheduleStatus(jobs.get(job.getId()), JobStatus.SETTING);
+                jobs.changeScheduleStatus(jobs.get(job.getId()), JobStatus.LOADING);
+                Assert.assertEquals(Boolean.FALSE, tasks.get(task.getId()).getDispatchRetryable());
             }
         }
 

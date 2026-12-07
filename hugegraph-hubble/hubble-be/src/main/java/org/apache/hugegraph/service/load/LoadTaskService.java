@@ -144,6 +144,7 @@ public class LoadTaskService {
 
     private static final String DISPATCH_OWNER_PREFIX = UUID.randomUUID().toString() + ":";
     private static final String CLEANUP_CONFIRMED_SUFFIX = ":closed";
+    private static final String PAUSED_AFTER_CLEANUP_SUFFIX = ":paused";
 
     @Autowired
     private DataSource dataSource;
@@ -793,31 +794,38 @@ public class LoadTaskService {
                     continue;
                 }
                 try (TaskReservation ignored = this.reserveTasks(Collections.singletonList(task.getId()))) {
-                    this.reconcileQueuedDispatch(task);
+                    finished &= this.reconcileQueuedDispatch(task);
                 }
             }
         }
         this.previousDispatchesReconciled = finished;
     }
 
-    private void reconcileQueuedDispatch(LoadTask task) {
+    private boolean reconcileQueuedDispatch(LoadTask task) {
         TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
-        transaction.executeWithoutResult(status -> {
+        return Boolean.TRUE.equals(transaction.execute(status -> {
             JobManager job = this.jobManagerMapper.selectById(task.getJobId());
+            String attempt = task.getQueuedDispatchOwner();
+            boolean paused = attempt.endsWith(PAUSED_AFTER_CLEANUP_SUFFIX);
+            boolean closed = paused || attempt.endsWith(CLEANUP_CONFIRMED_SUFFIX);
+            boolean permitted = Boolean.TRUE.equals(task.getDispatchRetryable());
+            boolean retry = closed && permitted && job != null && job.getJobStatus() == JobStatus.LOADING;
+            LoadStatus recovered = retry && paused ? LoadStatus.PAUSED : LoadStatus.FAILED;
             int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
                                      .eq("id", task.getId())
                                      .eq("job_id", task.getJobId())
-                                     .eq("queued_dispatch_owner", task.getQueuedDispatchOwner())
+                                     .eq("queued_dispatch_owner", attempt)
                                      .eq("load_status", LoadStatus.RUNNING.getValue())
+                                     .eq("dispatch_retryable", permitted)
                                      .set("queued_dispatch_owner", null)
-                                     .set("dispatch_retryable", false)
-                                     .set("dispatch_cleanup_unconfirmed",
-                                          !task.getQueuedDispatchOwner().endsWith(CLEANUP_CONFIRMED_SUFFIX))
-                                     .set("load_status", LoadStatus.FAILED.getValue()));
+                                     .set("dispatch_retryable", retry && !paused)
+                                     .set("dispatch_cleanup_unconfirmed", !closed)
+                                     .set("load_status", recovered.getValue()));
             if (updated == 1) {
                 this.refreshJobAfterDispatchFailure(job, true);
             }
-        });
+            return updated == 1;
+        }));
     }
 
     private void executeSafely(LoadTask task) {
@@ -1153,11 +1161,11 @@ public class LoadTaskService {
         LoadTask task = run.task;
         try {
             this.markDispatchFailed(task, failure);
-            if (task.getQueuedDispatchOwner() != null && !task.isCleanupFailed()) {
-                this.confirmQueuedCleanup(task, failure);
-            }
             if (restorePaused && !task.isCleanupFailed()) {
                 task.setStatus(LoadStatus.PAUSED);
+            }
+            if (task.getQueuedDispatchOwner() != null && !task.isCleanupFailed()) {
+                this.confirmQueuedCleanup(task, failure, repairable && !run.dispatchRetryRevoked);
             }
             if (repairable) {
                 synchronized (this.admissionLock) {
@@ -1189,9 +1197,10 @@ public class LoadTaskService {
         }
     }
 
-    private void confirmQueuedCleanup(LoadTask task, Throwable dispatchFailure) {
+    private void confirmQueuedCleanup(LoadTask task, Throwable dispatchFailure, boolean permitRecovery) {
         String attempt = task.getQueuedDispatchOwner();
-        String closed = attempt + CLEANUP_CONFIRMED_SUFFIX;
+        String closed = attempt + (task.getStatus() == LoadStatus.PAUSED ?
+                                   PAUSED_AFTER_CLEANUP_SUFFIX : CLEANUP_CONFIRMED_SUFFIX);
         TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         try {
@@ -1200,11 +1209,12 @@ public class LoadTaskService {
                                          .eq("id", task.getId())
                                          .eq("queued_dispatch_owner", attempt)
                                          .eq("load_status", LoadStatus.RUNNING.getValue())
-                                         .set("queued_dispatch_owner", closed));
+                                         .set("queued_dispatch_owner", closed)
+                                         .set("dispatch_retryable", permitRecovery));
                 Ex.check(updated == 1, "Could not record cleanup for load task %s", task.getId());
             });
             task.setQueuedDispatchOwner(closed);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             // Still publish the outcome if the metadata store recovers on the next write.
             if (dispatchFailure != e) {
                 dispatchFailure.addSuppressed(e);
@@ -1595,10 +1605,14 @@ public class LoadTaskService {
         }
     }
 
-    static void ensureDispatchCleanupConfirmed(LoadTask task) {
-        Ex.check(task == null || (!Boolean.TRUE.equals(task.getDispatchCleanupUnconfirmed()) &&
+    void ensureDispatchCleanupConfirmed(LoadTask task) {
+        if (task == null) {
+            return;
+        }
+        LoadTask runtime = this.runningTaskContainer.get(task.getId());
+        Ex.check(!Boolean.TRUE.equals(task.getDispatchCleanupUnconfirmed()) &&
                  (task.getQueuedDispatchOwner() == null ||
-                  task.getQueuedDispatchOwner().startsWith(DISPATCH_OWNER_PREFIX))),
+                  (runtime != null && task.getQueuedDispatchOwner().equals(runtime.getQueuedDispatchOwner()))),
                  "Task cleanup is incomplete; stop imports, inspect graph mode and recover before continuing");
     }
 
