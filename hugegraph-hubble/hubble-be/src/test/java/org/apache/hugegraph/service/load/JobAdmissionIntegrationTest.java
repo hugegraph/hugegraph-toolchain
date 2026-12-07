@@ -680,6 +680,36 @@ public class JobAdmissionIntegrationTest {
     }
 
     @Test
+    public void testDetachedUploadCannotShareItsDirectoryWithANewUpload() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "canceled.csv";
+        String token = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        controller.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, 20L, token, 2, 0);
+        FileMapping old = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        old.setUpdateTime(new Date(System.currentTimeMillis() - 10000));
+        this.mappings.update(old);
+        this.mappings.detachFromJob(old.getId(), job.getId());
+        String replacement = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+        Assert.assertThrows(RuntimeException.class, () -> controller.upload("DEFAULT", "hugegraph", job.getId(),
+                            this.file(name), name, 20L, replacement, 2, 0));
+
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_MAX_TIME_CONSUMING)).thenReturn(1L);
+        GateMappingService target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(this.mappings);
+        target.deleteUnfinishedFile();
+        Path directory = Path.of(old.getPath());
+        Assert.assertTrue(Files.isRegularFile(directory.resolve(name + "-0")));
+        Assert.assertNotNull(this.mappings.get(old.getId()));
+
+        Files.delete(directory.resolve(name + "-0"));
+        Files.delete(directory);
+        target.deleteUnfinishedFile();
+        Assert.assertNull(this.mappings.get(old.getId()));
+        controller.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, 20L, replacement, 2, 0);
+        Assert.assertTrue(Files.isRegularFile(directory.resolve(name + "-0")));
+    }
+
+    @Test
     public void testExpiredUploadRevokesOnlyItsJobEvenWhenDiskCleanupFails() throws Exception {
         JobManager job = this.seedJob();
         JobManager other = this.seedJob();

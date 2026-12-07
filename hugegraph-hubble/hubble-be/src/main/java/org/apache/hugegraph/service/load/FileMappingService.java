@@ -588,7 +588,7 @@ public class FileMappingService {
     }
 
     private void tryDeleteUnfinishedMapping(FileMapping mapping) {
-        if (mapping.getJobId() == null) {
+        if (mapping.getJobId() == null || mapping.getJobId() < 0) {
             this.tryCleanupMapping(mapping);
             return;
         }
