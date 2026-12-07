@@ -551,24 +551,28 @@ public class FileMappingService {
         Integer id = mapping.getId();
         boolean detached = id != null && Integer.valueOf(-id).equals(mapping.getJobId());
         return id != null && name.startsWith(UPLOAD_ATTEMPT_PREFIX + id + "-") &&
-               UPLOAD_ATTEMPT.matcher(name).matches() &&
-               (sameJob || detached && UPLOAD_JOB.matcher(job.getFileName().toString()).matches());
+               UPLOAD_ATTEMPT.matcher(name).matches() && UPLOAD_JOB.matcher(job.getFileName().toString()).matches() &&
+               (sameJob || detached);
     }
 
     private Path generatedUploadDirectory(FileMapping mapping) {
-        Path path = Path.of(mapping.getPath()).toAbsolutePath().normalize();
-        Path directory = path;
-        if (path.getFileName() == null || !path.getFileName().toString().startsWith(UPLOAD_ATTEMPT_PREFIX)) {
-            directory = path.getParent();
-            if (directory == null || directory.getFileName() == null ||
-                !directory.getFileName().toString().startsWith(UPLOAD_ATTEMPT_PREFIX)) {
-                return null;
-            }
-        }
         Path root = Path.of(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).toAbsolutePath().normalize();
-        if (!UPLOAD_ATTEMPT.matcher(directory.getFileName().toString()).matches() ||
-            !this.isMultipartUploadDirectory(root, directory, mapping) ||
-            (!path.equals(directory) && !path.getFileName().toString().equals(mapping.getName()))) {
+        Path path = Path.of(mapping.getPath()).toAbsolutePath().normalize();
+        if (!path.startsWith(root)) {
+            return null;
+        }
+        Path relative = root.relativize(path);
+        if (relative.getNameCount() < 3 || !relative.getName(0).toString().startsWith(CONN_PREIFX) ||
+            !relative.getName(1).toString().startsWith(JOB_PREIFX) ||
+            !relative.getName(2).toString().startsWith(UPLOAD_ATTEMPT_PREFIX)) {
+            return null;
+        }
+
+        Path directory = root.resolve(relative.subpath(0, 3));
+        boolean completedFile = directory.equals(path.getParent()) &&
+                                path.getFileName().toString().equals(mapping.getName());
+        if (!this.isMultipartUploadDirectory(root, directory, mapping) ||
+            (!path.equals(directory) && !completedFile)) {
             throw new InternalException("Invalid upload directory for mapping %s", mapping.getId());
         }
 

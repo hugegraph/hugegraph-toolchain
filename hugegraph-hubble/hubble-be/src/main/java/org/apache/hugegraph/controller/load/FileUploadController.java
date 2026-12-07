@@ -395,7 +395,8 @@ public class FileUploadController extends BaseController {
         // Later chunks use the persisted directory, including a previous fresh attempt.
         Path createdDirectory = null;
         if (mapping == null || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-            createdDirectory = this.reservePhysicalUploadDirectory(jobId, fileName, uploadPath, directory);
+            createdDirectory = this.reservePhysicalUploadDirectory(jobId, fileName, uploadPath,
+                                                                   directory, mapping == null);
         }
         try {
             if (mapping == null) {
@@ -436,14 +437,15 @@ public class FileUploadController extends BaseController {
     }
 
     private Path reservePhysicalUploadDirectory(int jobId, String fileName, Path uploadPath,
-                                                Path directory) {
+                                                Path directory, boolean newMapping) {
         Path created = null;
         try {
             try {
                 Files.createDirectory(directory);
                 created = uploadPath;
             } catch (FileAlreadyExistsException existing) {
-                Ex.check(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS),
+                Ex.check(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) ||
+                         newMapping && Files.isRegularFile(directory, LinkOption.NOFOLLOW_LINKS),
                          "load.upload.file.existed", fileName);
             }
             // Compare native filesystem identity before adopting a spelling alias.
@@ -452,7 +454,8 @@ public class FileUploadController extends BaseController {
                     continue;
                 }
                 Path existing = this.service.requirePathUnderUploadRoot(current.getPath()).toPath();
-                if (current.getFileStatus() == FileMappingStatus.COMPLETED) {
+                if (current.getFileStatus() == FileMappingStatus.COMPLETED &&
+                    Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
                     existing = existing.getParent();
                 }
                 Ex.check(existing == null || !Files.exists(existing) || !Files.isSameFile(directory, existing),

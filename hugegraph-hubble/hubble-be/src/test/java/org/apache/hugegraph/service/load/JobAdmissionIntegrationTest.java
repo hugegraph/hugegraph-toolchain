@@ -545,6 +545,42 @@ public class JobAdmissionIntegrationTest {
     }
 
     @Test
+    public void testUploadRetryLeavesAnUnownedLegacyFileUntouched() throws Exception {
+        JobManager job = this.seedJob();
+        FileUploadController controller = this.uploadController();
+        String name = "legacy.csv";
+        Path jobDirectory = this.uploads.resolve("graph-connection-DEFAULT-hugegraph").resolve("job-" + job.getId());
+        Path legacyFile = Files.writeString(Files.createDirectories(jobDirectory).resolve(name), "old finished upload");
+        String token = controller.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name)).get(name);
+
+        controller.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, null, token, 1, 0);
+
+        FileMapping completed = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(FileMappingStatus.COMPLETED, completed.getFileStatus());
+        Assert.assertEquals("name\nperson\n", Files.readString(Path.of(completed.getPath())));
+        Assert.assertEquals("old finished upload", Files.readString(legacyFile));
+        this.mappingController().delete("DEFAULT", "hugegraph", job.getId(), completed.getId());
+        Assert.assertFalse(Files.exists(Path.of(completed.getPath()).getParent()));
+        Assert.assertEquals("old finished upload", Files.readString(legacyFile));
+    }
+
+    @Test
+    public void testDirectIngestCleanupAcceptsAnUploadPrefixInItsFilename() throws Exception {
+        FileMapping mapping = this.seed();
+        String name = ".upload..report.csv";
+        Path directory = Files.createDirectories(this.uploads.resolve("ingest").resolve(UUID.randomUUID().toString()));
+        Path file = Files.writeString(directory.resolve(name), "name\nperson\n");
+        mapping.setName(name);
+        mapping.setPath(file.toString());
+        this.mappings.update(mapping);
+
+        this.mappingController().delete("DEFAULT", "hugegraph", mapping.getJobId(), mapping.getId());
+
+        Assert.assertFalse(Files.exists(directory));
+        Assert.assertTrue(this.mappings.get(mapping.getId()) == null);
+    }
+
+    @Test
     public void testFreshUploadRollsBackMappingAndRemovesOnlyItsDirectory() throws Exception {
         JobManager job = this.seedJob();
         FileUploadController controller = this.uploadController();
