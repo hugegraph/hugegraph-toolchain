@@ -509,7 +509,7 @@ public class FileMappingService {
                 return;
             }
 
-            try (LoadTaskService.TaskReservation reservation = this.taskService.tryReserveJob(mapping.getJobId())) {
+            try (var reservation = this.taskService.tryReserveJobForPartCleanup(mapping.getJobId())) {
                 if (reservation == null) {
                     return;
                 }

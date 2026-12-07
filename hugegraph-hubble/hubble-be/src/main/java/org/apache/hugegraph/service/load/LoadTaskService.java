@@ -136,7 +136,7 @@ public class LoadTaskService {
         return this.reserve(Collections.singletonList(this.jobControls.get(id).writeLock()));
     }
 
-    TaskReservation tryReserveJob(int id) {
+    TaskReservation tryReserveJobForPartCleanup(int id) {
         Lock lock = this.jobControls.get(id).writeLock();
         return lock.tryLock() ? new TaskReservation(Collections.singletonList(lock)) : null;
     }

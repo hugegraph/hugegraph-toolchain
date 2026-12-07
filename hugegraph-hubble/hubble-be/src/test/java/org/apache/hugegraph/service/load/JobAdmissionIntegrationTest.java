@@ -656,8 +656,9 @@ public class JobAdmissionIntegrationTest {
         } finally {
             stop(maintenance);
         }
-        Assert.assertFalse(Files.exists(part));
-        Assert.assertFalse(Files.exists(marker));
+        Assert.assertFalse(Files.exists(part) || Files.exists(marker));
+        this.mappings.deleteOrphanedJobFiles();
+        Assert.assertFalse(Files.exists(busyPart));
         Assert.assertEquals("name\nperson\n", Files.readString(output));
         Assert.assertEquals("keep", Files.readString(unrelatedPart));
     }
