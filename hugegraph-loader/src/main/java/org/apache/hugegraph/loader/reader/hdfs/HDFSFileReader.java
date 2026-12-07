@@ -80,7 +80,11 @@ public class HDFSFileReader extends FileReader {
     private static boolean hasLogin = false;
 
     public static final ScheduledExecutorService RELOGIN_EXECUTOR =
-            Executors.newSingleThreadScheduledExecutor();
+            Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "hdfs-kerberos-relogin");
+                thread.setDaemon(true);
+                return thread;
+            });
     private static boolean isCheckKerberos = false;
 
     public HDFSFileReader(HDFSSource source) {

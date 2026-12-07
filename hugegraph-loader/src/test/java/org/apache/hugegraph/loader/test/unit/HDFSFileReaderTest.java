@@ -27,6 +27,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.apache.hadoop.conf.Configuration;
@@ -63,6 +65,29 @@ public class HDFSFileReaderTest {
 
     @Rule
     public TemporaryFolder folder = new TemporaryFolder();
+
+    @Test
+    public void testKerberosReloginSchedulerAllowsJvmExit() throws Exception {
+        Path directory = this.folder.newFolder().toPath();
+        Path completed = directory.resolve("renewal-thread.txt");
+        Path output = directory.resolve("renewal.log");
+        Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        Process process = new ProcessBuilder(java.toString(), "-cp", classpath,
+                                             KerberosReloginProcess.class.getName(), completed.toString())
+                          .redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        try {
+            boolean exited = process.waitFor(10, TimeUnit.SECONDS);
+            Assert.assertTrue(Files.readString(output), Files.exists(completed));
+            Assert.assertTrue("The periodic relogin task ran twice but its JVM stayed alive", exited);
+            Assert.assertEquals(0, process.exitValue());
+            Assert.assertEquals("hdfs-kerberos-relogin", Files.readString(completed));
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+            }
+        }
+    }
 
     @Test
     public void testEachDirectFileIsScannedOnce() throws Exception {
@@ -378,6 +403,20 @@ public class HDFSFileReaderTest {
         }
         scanner.closeFileSystem(scanner.fileSystem());
         context.close(false);
+    }
+
+    public static final class KerberosReloginProcess {
+
+        public static void main(String[] args) throws Exception {
+            ArrayBlockingQueue<String> renewalThreads = new ArrayBlockingQueue<>(2);
+            HDFSFileReader.RELOGIN_EXECUTOR.scheduleAtFixedRate(
+                    () -> renewalThreads.offer(Thread.currentThread().getName()), 0L, 10L, TimeUnit.MILLISECONDS);
+            String workerName = renewalThreads.poll(5, TimeUnit.SECONDS);
+            if (workerName == null || !workerName.equals(renewalThreads.poll(5, TimeUnit.SECONDS))) {
+                throw new IllegalStateException("The relogin scheduler did not run both callbacks");
+            }
+            Files.writeString(Path.of(args[0]), workerName);
+        }
     }
 
     private static final class ScannableReader extends HDFSFileReader {
