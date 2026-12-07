@@ -232,7 +232,11 @@ public class LoadTaskController extends BaseController {
             boolean activeChildOfFailedBatch = recoverFailedBatch && job.getJobStatus() == JobStatus.FAILED &&
                                                (task.getStatus() == LoadStatus.RUNNING ||
                                                 task.getStatus() == LoadStatus.PAUSED);
-            Ex.check(job.getJobStatus() == JobStatus.LOADING || activeChildOfFailedBatch, denied);
+            if (activeChildOfFailedBatch) {
+                // Allow stopping work without reopening a possibly disabled job.
+                return action.get();
+            }
+            Ex.check(job.getJobStatus() == JobStatus.LOADING, denied);
             try {
                 return action.get();
             } finally {

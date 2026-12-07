@@ -424,10 +424,10 @@ public class IngestController extends BaseController {
         List<LoadTask> pageData = tasks.subList(fromIndex, toIndex);
 
         List<JobVO> records = pageData.stream().map(t -> {
-            loadTaskService.presentDispatchStatus(t);
             JobVO vo = new JobVO();
             vo.jobId = t.getId();
             vo.taskId = t.getJobId();
+            loadTaskService.presentDispatchStatus(t);
             vo.jobStatus = t.getStatus().name();
             vo.jobMessage = "";
             vo.createTime = t.getCreateTime();

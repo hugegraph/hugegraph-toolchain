@@ -282,6 +282,42 @@ public class IngestTransactionIntegrationTest {
         this.assertLegacyDispatchFailureRecovery(true);
     }
 
+    @Test
+    public void testLegacyFailureRetryPreservesConcurrentParentTransition() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping mapping = this.persistedMapping(job.getId(), "rejected.csv");
+        this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_failed_marker " +
+                          "CHECK (load_status <> " + LoadStatus.FAILED.getValue() + ")");
+        int childId;
+        try {
+            this.executor.onDispatch(task -> {
+                throw new AssertionError("test executor dispatch fails before FAILED marker write");
+            });
+            this.loadTaskEndpoint().perform(post(this.legacyTaskPath(job.getId()) + "/start")
+                                           .param("file_mapping_ids", mapping.getId().toString()))
+                .andExpect(status().isOk());
+            childId = this.taskService.taskListByJob(job.getId()).get(0).getId();
+            Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(childId).getStatus());
+        } finally {
+            this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_failed_marker");
+        }
+
+        this.taskService.afterTaskSnapshot(() -> {
+            TransactionTemplate concurrent = new TransactionTemplate(this.transactionManager);
+            concurrent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            concurrent.executeWithoutResult(status -> {
+                JobManager current = this.jobService.get(job.getId());
+                Assert.assertEquals(JobStatus.LOADING, current.getJobStatus());
+                Assert.assertTrue(this.jobService.transitionStatus(current, JobStatus.SUCCESS));
+            });
+        });
+        this.taskService.retryDispatchFailure();
+
+        Assert.assertEquals(JobStatus.SUCCESS, this.jobService.get(job.getId()).getJobStatus());
+        Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(childId).getStatus());
+        this.taskService.remove(childId);
+    }
+
     private void assertLegacyDispatchFailureRecovery(boolean recover) throws Exception {
         JobManager job = this.saveLegacyJob();
         FileMapping rejected = this.persistedMapping(job.getId(), "rejected.csv");
@@ -564,6 +600,7 @@ public class IngestTransactionIntegrationTest {
         mvc.perform(post(endpoint + "/stop").param("task_id", task.getId().toString()))
            .andExpect(status().isOk());
         Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(task.getId()).getStatus());
+        Assert.assertEquals(JobStatus.FAILED, this.jobService.get(job.getId()).getJobStatus());
         Mockito.verify(loader).shutdown();
     }
 

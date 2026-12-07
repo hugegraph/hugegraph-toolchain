@@ -613,11 +613,16 @@ public class LoadTaskService {
                 return;
             }
             JobStatus jobStatus = JobManagerService.statusFromChildren(this.taskListByJob(job.getId()));
-            if (job.getJobStatus() != jobStatus &&
-                this.jobManagerMapper.update(null, Wrappers.<JobManager>update()
-                                     .eq("id", job.getId())
-                                     .set("job_status", jobStatus.getValue())
-                                     .set("update_time", HubbleUtil.nowDate())) != 1) {
+            if (job.getJobStatus() == jobStatus) {
+                return;
+            }
+            int jobUpdated = this.jobManagerMapper.update(null, Wrappers.<JobManager>update()
+                                 .eq("id", job.getId())
+                                 .eq(onlyRunning, "job_status", job.getJobStatus().getValue())
+                                 .set("job_status", jobStatus.getValue())
+                                 .set("update_time", HubbleUtil.nowDate()));
+            // Let the child marker commit if another transition changed the parent first.
+            if (jobUpdated != 1 && !(onlyRunning && jobUpdated == 0)) {
                 throw new InternalException("entity.update.failed", job);
             }
         });
@@ -785,8 +790,7 @@ public class LoadTaskService {
         }
     }
 
-    @Scheduled(fixedDelay = 5 * 1000, scheduler = "maintenanceScheduler")
-    public void retryDispatchFailure() {
+    void retryDispatchFailure() {
         AcceptedRun run;
         synchronized (this.admissionLock) {
             if (this.closing) {
@@ -1330,8 +1334,15 @@ public class LoadTaskService {
      * Update progress periodically
      */
     @Scheduled(fixedDelay = 1 * 1000, scheduler = "maintenanceScheduler")
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void updateLoadTaskProgress() {
+        // Retry takes the job reservation before borrowing a database connection.
+        this.retryDispatchFailure();
+        TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+        transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        transaction.executeWithoutResult(status -> this.persistLoadTaskProgress());
+    }
+
+    private void persistLoadTaskProgress() {
         for (LoadTask task : this.runningTaskContainer.values()) {
             if (!task.getStatus().inRunning()) {
                 continue;
