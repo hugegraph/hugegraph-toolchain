@@ -148,6 +148,8 @@ If the original mapping named one file explicitly and you have verified the file
 `--incremental-mode true --trust-legacy-hdfs-file true`. Loader records the URI when saving resumed progress.
 For an old directory checkpoint, keep the original and restore verified progress or rebuild in a fresh graph.
 Skipping an HDFS input or selecting only part of its file range keeps the other files' checkpoints for a future run.
+When resuming from saved HDFS progress, a shutdown before the readers finish and Loader retains that progress
+leaves the previous checkpoint active. A later incremental run may reread data processed since that checkpoint.
 To clear the target graph, start a fresh import. Loader rejects graph clearing in incremental mode while an HDFS
 checkpoint contains saved progress.
 

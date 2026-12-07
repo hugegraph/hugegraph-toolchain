@@ -94,6 +94,7 @@ public final class HugeGraphLoader {
     private final LoadOptions options;
     private final Thread shutdownHook;
     private volatile boolean loadStarted;
+    private volatile boolean hdfsProgressRetained;
     private final boolean saveProgress;
 
     public static class InputTaskItem {
@@ -230,6 +231,7 @@ public final class HugeGraphLoader {
             this.createSchema();
             this.loadInputs();
             this.retainUnvisitedHdfsProgress();
+            this.hdfsProgressRetained = true;
             // Print load summary
             Printer.printSummary(this.context);
         } catch (Throwable t) {
@@ -259,9 +261,7 @@ public final class HugeGraphLoader {
         if (!this.options.incrementalMode) {
             return;
         }
-        if (this.options.clearAllData && this.context.oldProgress().inputProgress().values().stream()
-                                             .anyMatch(progress -> progress.type() == SourceType.HDFS &&
-                                                                   progress.hasItems())) {
+        if (this.options.clearAllData && this.hasSavedHdfsProgress()) {
             throw new LoadException("Cannot use --clear-all-data with --incremental-mode while an HDFS checkpoint " +
                                     "contains saved progress. Use a fresh import to clear the target graph.");
         }
@@ -270,6 +270,11 @@ public final class HugeGraphLoader {
                 HDFSFileReader.validateCheckpoint(this.context, struct);
             }
         }
+    }
+
+    private boolean hasSavedHdfsProgress() {
+        return this.context.oldProgress().inputProgress().values().stream()
+                   .anyMatch(progress -> progress.type() == SourceType.HDFS && progress.hasItems());
     }
 
     private void retainUnvisitedHdfsProgress() {
@@ -962,6 +967,9 @@ public final class HugeGraphLoader {
         if (this.context.closed()) {
             return;
         }
+        // Snapshot before stopping the readers. A newer checkpoint would hide saved HDFS entries.
+        boolean writeProgress = this.saveProgress && this.loadStarted &&
+                                (this.hdfsProgressRetained || !this.hasSavedHdfsProgress());
         LOG.info("Stop loading then shutdown HugeGraphLoader");
         boolean tasksStopped = this.manager == null;
         boolean interrupted = Thread.currentThread().isInterrupted();
@@ -985,7 +993,7 @@ public final class HugeGraphLoader {
                         this.context.unsetLoadingMode();
                     } catch (Throwable resetFailure) {
                         try {
-                            this.context.close(this.loadStarted && this.saveProgress);
+                            this.context.close(writeProgress);
                         } catch (Throwable closeFailure) {
                             if (closeFailure instanceof Error && !(resetFailure instanceof Error)) {
                                 suppressCleanupFailure(closeFailure, resetFailure);
@@ -995,7 +1003,7 @@ public final class HugeGraphLoader {
                         }
                         throw resetFailure;
                     }
-                    this.context.close(this.loadStarted && this.saveProgress);
+                    this.context.close(writeProgress);
                 }
             } finally {
                 if (interrupted) {
