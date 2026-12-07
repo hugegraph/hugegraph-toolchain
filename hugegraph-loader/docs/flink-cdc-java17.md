@@ -36,7 +36,11 @@ bin/hugegraph-flinkcdc-loader.sh -p 1 -- \
 
 Each mapping uses one source reader and one sink writer to preserve mutation order. `--cdc-sink-parallelism` defaults to 1 and other values are rejected before building the pipeline. Both operators explicitly use parallelism 1, including when Flink's global parallelism is unset or `-p 2` is supplied before `--`. This serial topology does not support parallel CDC writers. After `--`, Loader's `-p` is the HugeGraph server port, not Flink parallelism. The launcher and configuration serialization can transport other numeric values; the CDC entry point enforces the supported topology when it receives them. Both Flink submission and direct JVM invocation report invalid sink settings as failures.
 
-The submitting process validates the mapping file and Loader options. Sink configuration is serialized to workers without requiring that file to exist on each worker. The sink uses the public Sink V2 writer lifecycle. Checkpoint flush delegates to the existing graph output logic; this does not add transactional graph writes or an exactly-once guarantee.
+The submitting process validates the mapping file and Loader options. An input section marked `"skip": true` does not create a MySQL source or a HugeGraph sink. When all input sections are skipped, the Loader returns before constructing a Flink job. Child mappings marked `skip` within an enabled input remain disabled. The ordinary Loader also skips Graph source schema preparation for disabled inputs.
+
+The isolated acceptance fixture keeps enabled MySQL rows flowing through snapshot and binlog processing while checking that a disabled input has no MySQL access or graph writes. It checks a skipped child mapping on the enabled input separately.
+
+Sink configuration is serialized to workers without requiring that file to exist on each worker. The sink uses the public Sink V2 writer lifecycle. Checkpoint flush delegates to the existing graph output logic; this does not add transactional graph writes or an exactly-once guarantee.
 
 ## Remaining runtime coverage
 

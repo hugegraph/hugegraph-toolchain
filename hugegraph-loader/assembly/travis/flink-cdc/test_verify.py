@@ -26,7 +26,9 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-from verify import Acceptance, GRAPHS, normalize, redact, request, set_property, validate_candidate_sdk, validate_jdbc_driver
+from verify import Acceptance, GRAPHS, SKIPPED_CHILD_LABEL, SKIPPED_DATABASE, SKIPPED_EDGE_LABEL, SKIPPED_TABLE, \
+    SKIPPED_USER, SKIPPED_VERTEX_LABEL, cdc_mapping, normalize, redact, request, set_property, \
+    validate_candidate_sdk, validate_jdbc_driver
 
 
 class AcceptanceHelpersTest(unittest.TestCase):
@@ -148,6 +150,94 @@ class AcceptanceHelpersTest(unittest.TestCase):
         script = Path(__file__).with_name("verify.py")
         output = subprocess.check_output([sys.executable, str(script)], env={"PATH": ""}, text=True)
         self.assertEqual(json.loads(output)["mode"], "plan")
+
+
+class SkippedInputEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.acceptance = Acceptance(SimpleNamespace(work_root=directory, evidence=directory + "/evidence",
+                                                     server_sha="server", toolchain_sha="toolchain"))
+        self.baseline = {"connections": 1, "table_queries": 1}
+
+    def test_mapping_marks_the_second_input_skipped_with_distinct_credentials_and_labels(self):
+        enabled, skipped = cdc_mapping()["structs"]
+        self.assertFalse(enabled.get("skip", False))
+        self.assertEqual(enabled["vertices"][0]["label"], "cdc_person")
+        self.assertEqual(enabled["vertices"][1], {"label": SKIPPED_CHILD_LABEL, "id": "id", "skip": True})
+        self.assertTrue(skipped["skip"])
+        self.assertNotEqual(skipped["input"]["database"], enabled["input"]["database"])
+        self.assertEqual(skipped["input"]["database"], SKIPPED_DATABASE)
+        self.assertEqual(skipped["input"]["table"], SKIPPED_TABLE)
+        self.assertEqual(skipped["input"]["username"], SKIPPED_USER)
+        self.assertEqual(skipped["vertices"][0]["label"], SKIPPED_VERTEX_LABEL)
+        self.assertEqual(skipped["edges"][0]["label"], SKIPPED_EDGE_LABEL)
+
+    def test_audit_counts_distinct_signals_without_referring_to_skipped_table_itself(self):
+        with patch.object(self.acceptance, "mysql", return_value="3\t5\n") as mysql:
+            self.assertEqual(self.acceptance.skipped_mysql_activity(),
+                             {"connections": 3, "table_queries": 5})
+        sql = mysql.call_args.args[0]
+        self.assertIn("command_type = 'Connect'", sql)
+        self.assertIn("mysql.general_log", sql)
+        self.assertNotIn(SKIPPED_TABLE, sql)
+
+    def test_denied_select_proves_audit_sensitivity(self):
+        before = {"connections": 0, "table_queries": 0}
+        with patch.object(self.acceptance, "skipped_mysql_activity", side_effect=[before, self.baseline]), \
+                patch.object(self.acceptance, "mysql",
+                             side_effect=["", RuntimeError("ERROR 1142: SELECT denied")]) as mysql:
+            self.acceptance.prepare_skipped_input()
+        self.assertIn("INSERT INTO " + SKIPPED_DATABASE + "." + SKIPPED_TABLE, mysql.call_args_list[0].args[0])
+        self.assertEqual(mysql.call_args.kwargs, {"username": SKIPPED_USER})
+        self.assertEqual(self.acceptance.report["phases"]["skipped_input_control"]["mysql"], self.baseline)
+
+    def test_control_rejects_access_or_an_audit_missing_either_signal(self):
+        before = {"connections": 0, "table_queries": 0}
+        for read, after, message in (
+                ("901", self.baseline, "unexpectedly has SELECT access"),
+                (RuntimeError("ERROR 1142: SELECT denied"), {"connections": 1, "table_queries": 0},
+                 "missed the skipped-input control"),
+                (RuntimeError("ERROR 1142: SELECT denied"), {"connections": 0, "table_queries": 1},
+                 "missed the skipped-input control")):
+            with self.subTest(after=after, message=message), \
+                    patch.object(self.acceptance, "skipped_mysql_activity", side_effect=[before, after]), \
+                    patch.object(self.acceptance, "mysql", side_effect=["", read]), \
+                    self.assertRaisesRegex(AssertionError, message):
+                self.acceptance.prepare_skipped_input()
+
+    def test_successful_row_comparison_checks_both_skipped_graph_labels(self):
+        self.acceptance.skipped_activity_baseline = self.baseline
+        graph = GRAPHS[0]
+        rows = {"1": {"name": "one", "age": 21, "city": "a"}}
+        with patch.object(self.acceptance, "source_rows", return_value=rows), \
+                patch.object(self.acceptance, "graph_rows", return_value=rows), \
+                patch.object(self.acceptance, "skipped_mysql_activity", return_value=self.baseline), \
+                patch("verify.request", side_effect=[{"state": "RUNNING"}, {"vertices": []}, {"edges": []},
+                                                     {"vertices": []}]) as request:
+            self.acceptance.compare("snapshot", graph, "job")
+        base = self.acceptance.graph_url(graph) + "/graph/"
+        self.assertEqual([call.args[0] for call in request.call_args_list[1:]],
+                         [base + "vertices?label=" + SKIPPED_VERTEX_LABEL + "&limit=1",
+                          base + "edges?label=" + SKIPPED_EDGE_LABEL + "&limit=1",
+                          base + "vertices?label=" + SKIPPED_CHILD_LABEL + "&limit=1"])
+        self.assertEqual(self.acceptance.report["phases"]["snapshot"]["skipped_input"],
+                         {"mysql": self.baseline, "graph_rows": {SKIPPED_VERTEX_LABEL: [], SKIPPED_EDGE_LABEL: [],
+                                                                SKIPPED_CHILD_LABEL: []}})
+
+    def test_skipped_input_rejects_connections_table_queries_vertices_or_edges(self):
+        self.acceptance.skipped_activity_baseline = self.baseline
+        for activity, vertices, edges, child_vertices in (
+                ({"connections": 2, "table_queries": 1}, [], [], []),
+                ({"connections": 1, "table_queries": 2}, [], [], []),
+                (self.baseline, [{"id": 901}], [], []),
+                (self.baseline, [], [{"id": "skipped-edge"}], []),
+                (self.baseline, [], [], [{"id": 2}])):
+            with self.subTest(activity=activity, vertices=vertices, edges=edges, child_vertices=child_vertices), \
+                    patch.object(self.acceptance, "skipped_mysql_activity", return_value=activity), \
+                    patch("verify.request", side_effect=[{"vertices": vertices}, {"edges": edges},
+                                                         {"vertices": child_vertices}]), \
+                    self.assertRaisesRegex(AssertionError, "accessed or materialized"):
+                self.acceptance.assert_skipped_input(GRAPHS[0])
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import org.apache.flink.api.common.JobExecutionResult;
 import org.apache.flink.api.common.TaskInfo;
 import org.apache.flink.api.connector.sink2.Sink;
 import org.apache.flink.api.connector.sink2.SinkWriter;
@@ -395,6 +396,88 @@ public class HugeGraphSinkTest {
             }
         } finally {
             Files.deleteIfExists(mapping);
+        }
+    }
+
+    @Test
+    public void testCdcIgnoresSkippedInputBeforeBuildingItsSource() throws Exception {
+        Path mapping = Files.createTempFile("flink-input-skip", ".json");
+        try {
+            Files.writeString(mapping, cdcMapping(
+                    cdcInput("disabled", true) + "," + cdcInput("enabled", false)));
+            try (RecordingCdcEnvironment env = new RecordingCdcEnvironment()) {
+                this.runCdcPipeline(mapping, env);
+                Assert.assertEquals(List.of("enabled"), env.inputIds);
+                Assert.assertEquals(1, env.executions);
+                Assert.assertEquals(1, env.graph.getSourceIDs().size());
+                Assert.assertEquals(2, env.graph.getStreamNodes().size());
+            }
+        } finally {
+            Files.deleteIfExists(mapping);
+        }
+    }
+
+    @Test
+    public void testCdcDoesNotSubmitAnEmptyJobWhenAllInputsAreSkipped() throws Exception {
+        Path mapping = Files.createTempFile("flink-input-skip", ".json");
+        try {
+            Files.writeString(mapping, cdcMapping(
+                    cdcInput("disabled", true)));
+            try (RecordingCdcEnvironment env = new RecordingCdcEnvironment()) {
+                this.runCdcPipeline(mapping, env);
+                Assert.assertEquals(0, env.executions);
+                Assert.assertTrue(env.inputIds.isEmpty());
+                Assert.assertTrue(env.getTransformations().isEmpty());
+            }
+        } finally {
+            Files.deleteIfExists(mapping);
+        }
+    }
+
+    private void runCdcPipeline(Path mapping, RecordingCdcEnvironment env) {
+        HugeGraphFlinkCDCLoader loader = new HugeGraphFlinkCDCLoader(
+                new String[]{"--file", mapping.toString(), "--graph", "fixture"}) {
+            @Override
+            StreamExecutionEnvironment createEnvironment() {
+                return env;
+            }
+
+            @Override
+            void configureInput(StreamExecutionEnvironment environment, InputStruct struct) {
+                env.inputIds.add(struct.id());
+                this.configureSink(environment.addSource(new ParallelFixtureSource()), struct);
+            }
+        };
+        loader.load();
+    }
+
+    private static String cdcMapping(String inputs) {
+        return """
+               {"version":"2.0","structs":[%s]}
+               """.formatted(inputs);
+    }
+
+    private static String cdcInput(String id, boolean skip) {
+        return """
+               {"id":"%s","skip":%s,"input":{"type":"jdbc","vendor":"mysql",
+                "url":"jdbc:mysql://127.0.0.1:3306","database":"fixture","table":"%s",
+                "username":"fixture","password":""},
+                "vertices":[{"label":"person","id":"id"}]}
+               """.formatted(id, skip, id);
+    }
+
+    private static class RecordingCdcEnvironment extends StreamExecutionEnvironment {
+
+        private final List<String> inputIds = new ArrayList<>();
+        private int executions;
+        private StreamGraph graph;
+
+        @Override
+        public JobExecutionResult execute(String name) {
+            Assert.assertEquals("flink-cdc-hugegraph", name);
+            this.executions++;
+            this.graph = this.getStreamGraph();
+            return null;
         }
     }
 

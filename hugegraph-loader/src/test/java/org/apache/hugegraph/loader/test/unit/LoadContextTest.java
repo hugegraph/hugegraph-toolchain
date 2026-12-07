@@ -25,14 +25,18 @@ import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -441,6 +445,41 @@ public class LoadContextTest {
         Assert.assertEquals(1, indirect.closeCalls);
         Assert.assertEquals(0L, context.newProgress().vertexLoaded());
         Assert.assertFalse(new File(LoadProgress.format(context.options(), "test")).exists());
+    }
+
+    @Test
+    public void testGraphSchemaPreparationDoesNotOpenSkippedSources() throws Exception {
+        List<String> schemaSources = new ArrayList<>();
+        InputStruct skipped = graphSchemaInput("skipped", schemaSources);
+        set(skipped, "skip", true);
+        InputStruct enabled = graphSchemaInput("enabled", schemaSources);
+        HugeGraphLoader loader = loader(this.context(null, null), skipped, enabled);
+        Method createSchema = HugeGraphLoader.class.getDeclaredMethod("createSchema");
+        createSchema.setAccessible(true);
+
+        // The enabled fixture stops at the source client boundary.
+        try {
+            createSchema.invoke(loader);
+            Assert.fail("Expected the enabled source to reach schema preparation");
+        } catch (InvocationTargetException e) {
+            Assert.assertTrue(e.getCause() instanceof LoadException);
+            Assert.assertEquals("enabled", e.getCause().getCause().getMessage());
+        }
+        Assert.assertEquals(List.of("enabled"), schemaSources);
+    }
+
+    private static InputStruct graphSchemaInput(String name, List<String> sources) {
+        GraphSource graph = new GraphSource() {
+            @Override
+            public HugeClient createHugeClient() {
+                sources.add(name);
+                throw new IllegalStateException(name);
+            }
+        };
+        graph.setGraph(name);
+        InputStruct struct = new InputStruct(null, null);
+        struct.input(graph);
+        return struct;
     }
 
     @Test

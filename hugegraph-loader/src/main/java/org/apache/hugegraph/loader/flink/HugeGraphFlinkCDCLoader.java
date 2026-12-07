@@ -64,14 +64,16 @@ public class HugeGraphFlinkCDCLoader {
 
     public void load() {
         LoadMapping mapping = LoadMapping.of(this.loadOptions.file);
-        List<InputStruct> structs = mapping.structs();
-        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        List<InputStruct> structs = mapping.structs().stream()
+                                          .filter(struct -> !struct.skip()).toList();
+        if (structs.isEmpty()) {
+            LOG.info("All CDC inputs are skipped; no job will be submitted");
+            return;
+        }
+        StreamExecutionEnvironment env = this.createEnvironment();
 
         for (InputStruct struct : structs) {
-            MySqlSource<String> mysqlSource = buildMysqlSource(struct);
-            DataStreamSource<String> source =
-                    env.fromSource(mysqlSource, WatermarkStrategy.noWatermarks(), "MySQL Source");
-            this.configureSink(source, struct);
+            this.configureInput(env, struct);
         }
         env.enableCheckpointing(3000);
         try {
@@ -79,6 +81,17 @@ public class HugeGraphFlinkCDCLoader {
         } catch (Exception e) {
             throw new LoadException("Failed to execute flink", e);
         }
+    }
+
+    StreamExecutionEnvironment createEnvironment() {
+        return StreamExecutionEnvironment.getExecutionEnvironment();
+    }
+
+    void configureInput(StreamExecutionEnvironment env, InputStruct struct) {
+        MySqlSource<String> mysqlSource = this.buildMysqlSource(struct);
+        DataStreamSource<String> source =
+                env.fromSource(mysqlSource, WatermarkStrategy.noWatermarks(), "MySQL Source");
+        this.configureSink(source, struct);
     }
 
     void configureSink(DataStreamSource<String> source, InputStruct struct) {
