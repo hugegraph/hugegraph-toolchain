@@ -118,11 +118,20 @@ public class KafkaReader extends AbstractReader {
      * are eligible for acknowledgement.
      */
     public Window readWindow(long limit) {
+        return this.readWindow(this.pollWindow(), limit);
+    }
+
+    public PolledWindow pollWindow() {
         ConsumerRecords<String, String> records =
                 this.dataConsumer.poll(Duration.ofMillis(Constants.KAFKA_POLL_DURATION));
+        this.emptyPoll = records.isEmpty() && this.dataConsumer.groupMetadata().generationId() >= 0;
+        return new PolledWindow(records, this.assignmentVersion);
+    }
+
+    public Window readWindow(PolledWindow polled, long limit) {
         List<Line> lines = new ArrayList<>();
         Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
-        for (ConsumerRecord<String, String> record : records) {
+        for (ConsumerRecord<String, String> record : polled.records()) {
             if (lines.size() >= limit) {
                 break;
             }
@@ -137,8 +146,7 @@ public class KafkaReader extends AbstractReader {
             offsets.put(new TopicPartition(record.topic(), record.partition()),
                         new OffsetAndMetadata(record.offset() + 1L));
         }
-        this.emptyPoll = records.isEmpty() && this.dataConsumer.groupMetadata().generationId() >= 0;
-        return new Window(List.copyOf(lines), Map.copyOf(offsets), this.assignmentVersion);
+        return new Window(List.copyOf(lines), Map.copyOf(offsets), polled.assignmentVersion());
     }
 
     public void confirm(Window window, List<CompletableFuture<Boolean>> writes, BooleanSupplier stopped) {
@@ -172,6 +180,9 @@ public class KafkaReader extends AbstractReader {
             !this.dataConsumer.assignment().containsAll(window.offsets().keySet())) {
             throw new LoadException("Kafka window stopped or lost its partition assignment before confirmation");
         }
+    }
+
+    public record PolledWindow(ConsumerRecords<String, String> records, long assignmentVersion) {
     }
 
     public record Window(List<Line> lines, Map<TopicPartition, OffsetAndMetadata> offsets,
