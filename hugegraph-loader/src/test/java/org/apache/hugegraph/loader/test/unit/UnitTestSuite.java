@@ -17,6 +17,7 @@
 
 package org.apache.hugegraph.loader.test.unit;
 
+import org.apache.hugegraph.loader.reader.kafka.HugeGraphLoaderReadLimitTest;
 import org.apache.hugegraph.loader.reader.kafka.KafkaReaderTest;
 import org.apache.hugegraph.loader.reader.kafka.KafkaWindowAcknowledgementTest;
 import org.apache.hugegraph.loader.spark.SparkPartitionWriterTest;
@@ -30,6 +31,7 @@ import org.junit.runners.Suite;
         FileLineFetcherTest.class,
         FileReaderTest.class,
         GraphReaderTest.class,
+        HugeGraphLoaderReadLimitTest.class,
         KafkaReaderTest.class,
         KafkaWindowAcknowledgementTest.class,
         HDFSFileReaderTest.class,
