@@ -764,10 +764,28 @@ public class LoadTaskService {
             this.update(task);
         } catch (RuntimeException | Error failure) {
             this.closeUnscheduled(task, failure);
+            if (retryUndispatched && !task.isCleanupFailed() && task.getLoader() == null) {
+                this.restoreDispatchRetry(task, failure);
+            }
             throw failure;
         }
         // Frontend resume/retry must preserve a synchronous dispatch failure.
         this.execute(task, retryUndispatched);
+    }
+
+    private void restoreDispatchRetry(LoadTask task, Throwable originalFailure) {
+        try {
+            // Do not alter a row whose RUNNING write may already have committed.
+            this.mapper.update(null, Wrappers.<LoadTask>update()
+                            .eq("id", task.getId())
+                            .eq("load_status", LoadStatus.FAILED.getValue())
+                            .eq("dispatch_retryable", false)
+                            .set("dispatch_retryable", true));
+        } catch (RuntimeException | Error restoreFailure) {
+            if (originalFailure != restoreFailure) {
+                originalFailure.addSuppressed(restoreFailure);
+            }
+        }
     }
 
     private void closeUnscheduled(LoadTask task, Throwable failure) {
