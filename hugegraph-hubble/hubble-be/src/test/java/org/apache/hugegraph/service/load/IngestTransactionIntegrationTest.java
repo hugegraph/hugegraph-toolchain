@@ -1172,6 +1172,36 @@ public class IngestTransactionIntegrationTest {
     }
 
     @Test
+    public void testDeleteRejectsFailedDispatchTicketBeforeStoppingHealthySibling() throws Exception {
+        JobManager job = this.saveLegacyJob();
+        FileMapping rejected = this.persistedMapping(job.getId(), "rejected.csv");
+        FileMapping sibling = this.persistedMapping(job.getId(), "sibling.csv");
+        MockMvc mvc = this.loadTaskEndpoint();
+        String endpoint = this.legacyTaskPath(job.getId());
+        this.executor.rejectAt(1);
+        this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_delete_failed_marker " +
+                          "CHECK (load_status <> " + LoadStatus.FAILED.getValue() + ")");
+        try {
+            mvc.perform(post(endpoint + "/start")
+                       .param("file_mapping_ids", rejected.getId().toString(), sibling.getId().toString()))
+               .andExpect(status().isOk());
+            LoadTask running = this.taskService.taskListByJob(job.getId()).stream()
+                                   .filter(task -> sibling.getId().equals(task.getFileId())).findFirst().orElseThrow();
+            HugeGraphLoader loader = this.stopOnNativeSignal(this.taskService.retainedTask(running.getId()));
+            Assert.assertThrows(org.springframework.core.task.TaskRejectedException.class,
+                                () -> this.jobService.deleteJob(job.getId()));
+            Assert.assertEquals(LoadStatus.RUNNING, this.taskService.get(running.getId()).getStatus());
+            Mockito.verify(loader.context(), Mockito.never()).stopLoading();
+            mvc.perform(post(endpoint + "/stop").param("task_id", running.getId().toString()))
+               .andExpect(status().isOk());
+            Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(running.getId()).getStatus());
+        } finally {
+            this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_delete_failed_marker");
+            this.taskService.retryDispatchFailure();
+        }
+    }
+
+    @Test
     public void testIngestTaskListShowsRejectedDispatchWhileFailureWriteIsUnavailable() throws Exception {
         JobManager job = this.saveLegacyJob();
         FileMapping mapping = this.persistedMapping(job.getId(), "rejected.csv");

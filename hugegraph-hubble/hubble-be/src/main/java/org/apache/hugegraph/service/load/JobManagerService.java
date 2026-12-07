@@ -430,7 +430,6 @@ public class JobManagerService {
                 throw new ExternalException("job.manager.not-exist.id", id);
             }
 
-            this.taskService.ensureJobCleanupComplete(id);
             List<LoadTask> loadTasks = this.taskService.taskListByJob(id);
             try (LoadTaskService.TaskReservation reservation = this.taskService.reserveTasks(
                     loadTasks.stream().map(LoadTask::getId).toList())) {
@@ -439,6 +438,7 @@ public class JobManagerService {
                 List<LoadTask> currentTasks = loadTasks.stream()
                                                       .map(task -> this.taskService.get(task.getId()))
                                                       .toList();
+                this.taskService.ensureJobCleanupComplete(id);
                 currentTasks.forEach(LoadTaskService::ensureDispatchCleanupConfirmed);
                 for (LoadTask task : loadTasks) {
                     this.taskService.checkCallbackWaitAllowed(task.getId());

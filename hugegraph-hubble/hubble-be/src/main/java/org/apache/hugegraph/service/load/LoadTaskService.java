@@ -299,6 +299,16 @@ public class LoadTaskService {
         List<LoadTask> failures = new ArrayList<>();
         synchronized (this.admissionLock) {
             for (AcceptedRun run : this.acceptedRuns) {
+                if (!Objects.equals(run.task.getJobId(), jobId)) {
+                    continue;
+                }
+                if (run.completed.isCompletedExceptionally()) {
+                    try {
+                        run.completed.join();
+                    } catch (CompletionException e) {
+                        throwFailure(e.getCause() == null ? e : e.getCause());
+                    }
+                }
                 failures.add(run.task);
             }
         }
