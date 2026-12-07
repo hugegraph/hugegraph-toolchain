@@ -17,9 +17,13 @@
 
 package org.apache.hugegraph.service.auth;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.Before;
@@ -27,16 +31,27 @@ import org.junit.Test;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import org.apache.hugegraph.controller.auth.GraphSpaceUserController;
 import org.apache.hugegraph.driver.AuthManager;
 import org.apache.hugegraph.driver.GraphSpaceManager;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.auth.BelongEntity;
 import org.apache.hugegraph.entity.auth.RoleEntity;
 import org.apache.hugegraph.entity.auth.UserView;
+import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.exception.ParameterizedException;
+import org.apache.hugegraph.handler.ExceptionAdvisor;
+import org.apache.hugegraph.handler.MessageSourceHandler;
+import org.apache.hugegraph.handler.ResponseAdvisor;
+import org.apache.hugegraph.structure.auth.Belong;
+import org.apache.hugegraph.structure.auth.Group;
+import org.apache.hugegraph.structure.auth.HugePermission;
 import org.apache.hugegraph.structure.auth.User;
 import org.apache.hugegraph.testutil.Assert;
+import org.apache.hugegraph.util.JsonUtil;
 
 public class GraphSpaceUserServiceTest {
 
@@ -56,6 +71,7 @@ public class GraphSpaceUserServiceTest {
         ReflectionTestUtils.setField(this.service, "belongService",
                                      this.belongService);
         Mockito.when(this.client.auth()).thenReturn(this.auth);
+        Mockito.when(this.client.auth(Mockito.anyString())).thenReturn(this.auth);
         Mockito.when(this.client.graphSpace()).thenReturn(this.graphSpace);
         Mockito.when(this.client.supportsDefaultRole()).thenReturn(true);
         Mockito.when(this.auth.listSuperAdmin())
@@ -724,13 +740,9 @@ public class GraphSpaceUserServiceTest {
     @Test
     public void testRemovePresetCleansEveryGrantType() {
         User user = user("u-1", "alice");
-        BelongEntity belong = BelongEntity.builder()
-                                          .id("belong-1")
-                                          .userId("u-1")
-                                          .build();
+        Belong belong = assignment("belong-1", "team", "u-1", "role-1");
         Mockito.when(this.auth.getUser("u-1")).thenReturn(user);
-        Mockito.when(this.belongService.list(
-                             this.client, "team", null, "u-1"))
+        Mockito.when(this.belongService.listCustomAssignments(this.client, "team", "u-1"))
                .thenReturn(Collections.singletonList(belong));
         Mockito.when(this.graphSpace.checkDefaultRole(
                              "team", "alice", "analyst"))
@@ -746,13 +758,127 @@ public class GraphSpaceUserServiceTest {
         this.service.removeSpacePreset(this.client, "team", "u-1");
 
         Mockito.verify(this.belongService)
-               .deleteById(this.client, "team", "belong-1");
+               .deleteAssignments(this.client, "team", Collections.singletonList(belong));
         Mockito.verify(this.graphSpace)
                .deleteDefaultRole("team", "alice", "analyst");
         Mockito.verify(this.graphSpace)
                .deleteDefaultRole("team", "alice", "observer");
         Mockito.verify(this.auth).delSpaceAdmin("alice", "team");
         Mockito.verify(this.auth).delSpaceMember("alice", "team");
+    }
+
+    @Test
+    public void testRevocationUsesFullScopedAssignmentsWhenGroupDetailsAreUnavailable() throws Exception {
+        MockMvc mvc = this.roleMutationMvc();
+        AuthManager scopedAuth = Mockito.mock(AuthManager.class);
+        Mockito.when(this.client.auth("team")).thenReturn(scopedAuth);
+        Belong local = assignment("local", "team", "u-1", "reader");
+        Belong second = assignment("second", "team", "u-1", "writer");
+        Mockito.when(scopedAuth.listBelongsByUser("u-1", -1)).thenReturn(List.of(
+                local, second, assignment("other-space", "other", "u-1", "reader"),
+                assignment("other-user", "team", "u-2", "reader"),
+                assignment("native", "team", "u-1", HugePermission.SPACE_MEMBER.string()),
+                JsonUtil.fromJson("{\"id\":\"direct\",\"graphspace\":\"team\",\"user\":\"u-1\"," +
+                                  "\"role\":\"analyst\",\"link\":\"ur\"}", Belong.class)));
+        Mockito.when(scopedAuth.getBelong("local")).thenReturn(local);
+        Mockito.when(scopedAuth.getBelong("second")).thenReturn(second);
+        Mockito.when(scopedAuth.getGraphSpaceGroup("reader"))
+               .thenThrow(new ExternalException(503, "Role details unavailable"));
+
+        mvc.perform(delete("/api/v1.3/graphspaces/team/auth/users/u-1"))
+           .andExpect(status().isOk());
+
+        InOrder order = Mockito.inOrder(this.auth, scopedAuth);
+        order.verify(scopedAuth).getBelong("local");
+        order.verify(scopedAuth).getBelong("second");
+        order.verify(scopedAuth).deleteBelong("local");
+        order.verify(scopedAuth).deleteBelong("second");
+        order.verify(this.auth).delSpaceMember("alice", "team");
+        Mockito.verify(scopedAuth, Mockito.times(2)).deleteBelong(Mockito.any());
+        Mockito.verify(scopedAuth, Mockito.never()).getGraphSpaceGroup(Mockito.any());
+        Mockito.verify(this.auth, Mockito.never()).listBelongsByUser(Mockito.any(), Mockito.anyInt());
+        Mockito.verify(this.auth, Mockito.never()).deleteBelong(Mockito.any());
+    }
+
+    @Test
+    public void testRevocationChecksAllAssignmentDetailsBeforeWriting() throws Exception {
+        MockMvc mvc = this.roleMutationMvc();
+        Belong first = assignment("first", "team", "u-1", "reader");
+        Belong second = assignment("second", "team", "u-1", "writer");
+        Mockito.when(this.auth.listBelongsByUser("u-1", -1)).thenReturn(List.of(first, second));
+        Mockito.when(this.auth.getBelong("first")).thenReturn(first);
+        Mockito.when(this.auth.getBelong("second"))
+               .thenThrow(new ExternalException(503, "Assignment details unavailable"));
+
+        mvc.perform(delete("/api/v1.3/graphspaces/team/auth/users/u-1"))
+           .andExpect(status().isServiceUnavailable());
+
+        Mockito.verify(this.auth, Mockito.never()).deleteBelong(Mockito.any());
+        Mockito.verify(this.auth, Mockito.never()).delSpaceMember(Mockito.anyString(), Mockito.anyString());
+    }
+
+    @Test
+    public void testUnknownAssignmentScopeStopsRevocationBeforeWriting() throws Exception {
+        MockMvc mvc = this.roleMutationMvc();
+        Mockito.when(this.auth.listBelongsByUser("u-1", -1)).thenReturn(List.of(
+                assignment("first", "team", "u-1", "reader"),
+                assignment("second", null, "u-1", "writer")));
+
+        mvc.perform(delete("/api/v1.3/graphspaces/team/auth/users/u-1"))
+           .andExpect(status().isBadGateway());
+
+        Mockito.verify(this.auth, Mockito.never()).getBelong(Mockito.any());
+        Mockito.verify(this.auth, Mockito.never()).deleteBelong(Mockito.any());
+        Mockito.verify(this.auth, Mockito.never()).delSpaceMember(Mockito.anyString(), Mockito.anyString());
+    }
+
+    @Test
+    public void testTargetedRoleRevocationKeepsOtherRolesForTheSameUser() {
+        Group group = new Group();
+        group.setId("reader");
+        group.name("~hubble_role:v1:dGVhbQ:00000000000000000000000000000000");
+        Mockito.when(this.auth.getGraphSpaceGroup("reader")).thenReturn(group);
+        Belong selected = assignment("first", "team", "u-1", "reader");
+        Belong untouched = assignment("second", "team", "u-1", "writer");
+        Mockito.when(this.auth.listBelongsByUser("u-1", -1)).thenReturn(List.of(selected, untouched));
+        Mockito.when(this.auth.getBelong("first")).thenReturn(selected);
+
+        new BelongService().delete(this.client, "team", "reader", "u-1");
+
+        Mockito.verify(this.auth).deleteBelong("first");
+        Mockito.verify(this.auth, Mockito.never()).deleteBelong("second");
+        Mockito.verify(this.auth, Mockito.never()).getBelong("second");
+    }
+
+    private MockMvc roleMutationMvc() {
+        Mockito.when(this.auth.getUser("u-1")).thenReturn(user("u-1", "alice"));
+        Mockito.when(this.auth.listSpaceMember("team")).thenReturn(List.of("alice"));
+        Mockito.when(this.auth.listSpaceAdmin("team")).thenReturn(List.of());
+        ReflectionTestUtils.setField(this.service, "belongService", new BelongService());
+        GraphSpaceUserController controller = new GraphSpaceUserController() {
+            @Override
+            protected HugeClient requireGraphSpaceManager(String graphSpace) {
+                return GraphSpaceUserServiceTest.this.client;
+            }
+        };
+        ReflectionTestUtils.setField(controller, "userService", this.service);
+        ExceptionAdvisor advisor = new ExceptionAdvisor();
+        ReflectionTestUtils.setField(advisor, "messageSourceHandler", new MessageSourceHandler() {
+            @Override
+            public String getMessage(String message, Object... args) {
+                return message;
+            }
+        });
+        return MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(advisor, new ResponseAdvisor()).build();
+    }
+
+    private static Belong assignment(String id, String scope, String userId, String role) {
+        Belong belong = new Belong();
+        belong.setId(id);
+        belong.graphSpace(scope);
+        belong.user(userId);
+        belong.group(role);
+        return belong;
     }
 
     private static User user(String id, String name) {

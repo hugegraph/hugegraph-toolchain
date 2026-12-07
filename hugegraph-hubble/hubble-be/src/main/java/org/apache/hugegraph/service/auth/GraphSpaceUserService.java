@@ -34,6 +34,7 @@ import org.apache.hugegraph.entity.auth.BelongEntity;
 import org.apache.hugegraph.entity.auth.RoleEntity;
 import org.apache.hugegraph.entity.auth.UserView;
 import org.apache.hugegraph.exception.ParameterizedException;
+import org.apache.hugegraph.structure.auth.Belong;
 import org.apache.hugegraph.structure.auth.User;
 import org.apache.hugegraph.util.E;
 import org.apache.hugegraph.util.PageUtil;
@@ -256,7 +257,7 @@ public class GraphSpaceUserService extends AuthService {
             for (String graphSpace : graphSpaces) {
                 String desiredPreset = desired.get(graphSpace);
                 if (desiredPreset == null) {
-                    this.unauthUser(client, graphSpace, userId);
+                    this.unauthUserForPreset(client, graphSpace, userId);
                 } else {
                     this.applySpacePreset(client, graphSpace, userId,
                                           accountName,
@@ -566,19 +567,30 @@ public class GraphSpaceUserService extends AuthService {
                            String userId) {
         User account = client.auth().getUser(userId);
         E.checkNotNull(account, "User");
-        List<BelongEntity> belongs = this.belongService.list(
-                client, graphSpace, null, userId);
-        belongs.forEach(belong -> {
-            this.belongService.deleteById(client, graphSpace, belong.getId());
-        });
+        List<Belong> assignments = this.belongService.listCustomAssignments(client, graphSpace, userId);
+        this.belongService.deleteAssignments(client, graphSpace, assignments);
+        this.clearSpaceMembership(client, graphSpace, account.name());
+    }
+
+    private void unauthUserForPreset(HugeClient client, String graphSpace,
+                                     String userId) {
+        User account = client.auth().getUser(userId);
+        E.checkNotNull(account, "User");
+        List<BelongEntity> belongs = this.belongService.list(client, graphSpace, null, userId);
+        belongs.forEach(belong ->
+                this.belongService.deleteById(client, graphSpace, belong.getId()));
+        this.clearSpaceMembership(client, graphSpace, account.name());
+    }
+
+    private void clearSpaceMembership(HugeClient client, String graphSpace, String username) {
         if (client.supportsDefaultRole()) {
-            this.clearDefaultRoles(client, graphSpace, account.name());
+            this.clearDefaultRoles(client, graphSpace, username);
         }
-        if (client.auth().listSpaceAdmin(graphSpace).contains(account.name())) {
-            client.auth().delSpaceAdmin(account.name(), graphSpace);
+        if (client.auth().listSpaceAdmin(graphSpace).contains(username)) {
+            client.auth().delSpaceAdmin(username, graphSpace);
         }
-        if (client.auth().listSpaceMember(graphSpace).contains(account.name())) {
-            client.auth().delSpaceMember(account.name(), graphSpace);
+        if (client.auth().listSpaceMember(graphSpace).contains(username)) {
+            client.auth().delSpaceMember(username, graphSpace);
         }
     }
 

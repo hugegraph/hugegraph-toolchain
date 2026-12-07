@@ -39,7 +39,6 @@ import org.apache.hugegraph.driver.GraphSpaceManager;
 import org.apache.hugegraph.driver.GraphsManager;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.auth.AccessEntity;
-import org.apache.hugegraph.entity.auth.BelongEntity;
 import org.apache.hugegraph.entity.auth.RoleEntity;
 import org.apache.hugegraph.entity.auth.UserEntity;
 import org.apache.hugegraph.entity.auth.UserView;
@@ -78,6 +77,7 @@ public class GraphSpaceAuthOwnershipTest {
         this.graphSpace = Mockito.mock(GraphSpaceManager.class);
         this.graphs = Mockito.mock(GraphsManager.class);
         Mockito.when(this.client.auth()).thenReturn(this.auth);
+        Mockito.when(this.client.auth(Mockito.anyString())).thenReturn(this.auth);
         Mockito.when(this.client.graphSpace()).thenReturn(this.graphSpace);
         Mockito.when(this.client.graphs()).thenReturn(this.graphs);
         Mockito.when(this.client.supportsDefaultRole()).thenReturn(true);
@@ -466,27 +466,26 @@ public class GraphSpaceAuthOwnershipTest {
 
     @Test
     public void testGraphSpaceUserRemovalDeletesOnlyScopedBelongs() {
-        BelongService belongs = Mockito.mock(BelongService.class);
+        BelongService belongs = new BelongService();
         User account = new User();
         account.setId("user-id");
         account.name("graph-user");
         Mockito.when(this.auth.getUser("user-id")).thenReturn(account);
         Mockito.when(this.auth.listSpaceMember("SPACE_A")).thenReturn(Collections.singletonList("graph-user"));
-        BelongEntity scoped = BelongEntity.builder()
-                                          .id("belong-a")
-                                          .userId("user-id")
-                                          .build();
-        Mockito.when(belongs.list(this.client, "SPACE_A", null, "user-id"))
+        Belong scoped = new Belong();
+        scoped.setId("belong-a");
+        scoped.graphSpace("SPACE_A");
+        scoped.user("user-id");
+        scoped.group("local-role");
+        Mockito.when(this.auth.listBelongsByUser("user-id", -1))
                .thenReturn(Collections.singletonList(scoped));
+        Mockito.when(this.auth.getBelong("belong-a")).thenReturn(scoped);
         GraphSpaceUserService service = new GraphSpaceUserService();
         ReflectionTestUtils.setField(service, "belongService", belongs);
 
         service.unauthUser(this.client, "SPACE_A", "user-id");
 
-        Mockito.verify(belongs).deleteById(this.client, "SPACE_A",
-                                           "belong-a");
-        Mockito.verify(belongs, Mockito.never()).delete(
-                Mockito.eq(this.client), Mockito.anyString());
+        Mockito.verify(this.auth).deleteBelong("belong-a");
         Mockito.verify(this.auth).delSpaceMember("graph-user", "SPACE_A");
     }
 

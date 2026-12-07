@@ -36,7 +36,7 @@ public class Belong extends AuthElement {
     protected Object role;
     @JsonProperty("belong_description")
     protected String description;
-    @JsonProperty(value = "link", access = JsonProperty.Access.READ_ONLY)
+    @JsonProperty(value = "link", access = JsonProperty.Access.WRITE_ONLY)
     protected String link;
 
     @JsonProperty("belong_create")

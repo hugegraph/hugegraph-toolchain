@@ -266,6 +266,14 @@ public class HugeClient implements Closeable {
         return this.auth;
     }
 
+    /**
+     * Returns an auth manager for the requested GraphSpace using this client's connection.
+     */
+    public AuthManager auth(String graphSpace) {
+        E.checkArgument(!Strings.isNullOrEmpty(graphSpace), "The graph space cannot be empty");
+        return graphSpace.equals(this.graphSpaceName) ? this.auth : new AuthManager(this.client, graphSpace, null);
+    }
+
     public boolean supportsDefaultRole() {
         return this.compatibility.supportsDefaultRole();
     }

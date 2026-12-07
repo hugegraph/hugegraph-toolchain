@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 import com.baomidou.mybatisplus.core.metadata.IPage;
@@ -32,6 +33,7 @@ import org.apache.hugegraph.driver.AuthManager;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.auth.BelongEntity;
 import org.apache.hugegraph.entity.auth.UserEntity;
+import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.exception.InternalException;
 import org.apache.hugegraph.structure.auth.Belong;
 import org.apache.hugegraph.structure.auth.Group;
@@ -39,6 +41,7 @@ import org.apache.hugegraph.util.PageUtil;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.http.HttpStatus;
 
 @Log4j2
 @Service
@@ -181,6 +184,48 @@ public class BelongService extends AuthService {
         return result;
     }
 
+    // Mutation snapshots must not depend on display enrichment dropping individual assignments.
+    List<Belong> listCustomAssignments(HugeClient client, String graphSpace, String userId) {
+        if (StringUtils.isBlank(graphSpace) || StringUtils.isBlank(userId)) {
+            throw incompleteAssignmentSnapshot();
+        }
+        List<Belong> belongs = client.auth(graphSpace).listBelongsByUser(userId, -1);
+        if (belongs == null) {
+            throw incompleteAssignmentSnapshot();
+        }
+        List<Belong> assignments = new ArrayList<>();
+        for (Belong belong : belongs) {
+            if (belong == null) {
+                throw incompleteAssignmentSnapshot();
+            }
+            String scope = belong.graphSpace();
+            String user = Objects.toString(belong.user(), "");
+            String role = Objects.toString(belong.group(), "");
+            String link = belong.link();
+            if ((StringUtils.isNotBlank(scope) && !graphSpace.equals(scope)) ||
+                (StringUtils.isNotBlank(user) && !userId.equals(user)) ||
+                RoleService.isPdDefaultRoleId(role) || "ur".equals(link) || "gr".equals(link)) {
+                continue;
+            }
+            if (StringUtils.isAnyBlank(scope, user, role, Objects.toString(belong.id(), "")) ||
+                (link != null && !"ug".equals(link))) {
+                throw incompleteAssignmentSnapshot();
+            }
+            assignments.add(belong);
+        }
+        return assignments;
+    }
+
+    private static ExternalException incompleteAssignmentSnapshot() {
+        return new ExternalException(HttpStatus.BAD_GATEWAY.value(),
+                                     "auth.role-assignment.snapshot-unavailable");
+    }
+
+    void deleteAssignments(HugeClient client, String graphSpace, List<Belong> assignments) {
+        String[] ids = assignments.stream().map(belong -> belong.id().toString()).toArray(String[]::new);
+        this.deleteMany(client, graphSpace, ids);
+    }
+
     public IPage<BelongEntity> listPage(HugeClient client, String graphSpace,
                                         String roleId, String userId,
                                         int pageNo, int pageSize) {
@@ -200,12 +245,12 @@ public class BelongService extends AuthService {
     public BelongEntity get(HugeClient client, String graphSpace,
                             String belongId) {
         return this.convert(client, graphSpace, this.requireBelong(
-                client, graphSpace, belongId));
+                client.auth(), graphSpace, belongId));
     }
 
-    private Belong requireBelong(HugeClient client, String graphSpace,
+    private Belong requireBelong(AuthManager auth, String graphSpace,
                                  String belongId) {
-        Belong belong = client.auth().getBelong(belongId);
+        Belong belong = auth.getBelong(belongId);
         if (belong == null) {
             throw new InternalException("auth.belong.get.%s Not Exits",
                                         belongId);
@@ -248,23 +293,27 @@ public class BelongService extends AuthService {
 
     public void deleteById(HugeClient client, String graphSpace,
                            String belongId) {
-        this.requireBelong(client, graphSpace, belongId);
+        this.requireBelong(client.auth(), graphSpace, belongId);
         this.delete(client, belongId);
     }
 
     public void delete(HugeClient client, String graphSpace, String roleId,
                        String userId) {
-        RoleService.requireScopedGroup(client.auth(), graphSpace, roleId);
-        this.list(client, graphSpace, roleId, userId).forEach(belong -> {
-            client.auth().deleteBelong(belong.getId());
-        });
+        RoleService.requireScopedGroup(client.auth(graphSpace), graphSpace, roleId);
+        List<Belong> assignments = this.listCustomAssignments(client, graphSpace, userId);
+        this.deleteAssignments(client, graphSpace, assignments.stream()
+                               .filter(belong -> roleId.equals(belong.group().toString()))
+                               .toList());
     }
 
     public void deleteMany(HugeClient client, String graphSpace,
                            String[] ids) {
-        Arrays.stream(ids).forEach(id -> this.requireBelong(
-                client, graphSpace, id));
-        Arrays.stream(ids).forEach(id -> client.auth().deleteBelong(id));
+        if (ids.length == 0) {
+            return;
+        }
+        AuthManager auth = client.auth(graphSpace);
+        Arrays.stream(ids).forEach(id -> this.requireBelong(auth, graphSpace, id));
+        Arrays.stream(ids).forEach(auth::deleteBelong);
     }
 
     public boolean exists(HugeClient client, String roleId, String userId) {
