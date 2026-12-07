@@ -37,6 +37,9 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Test installation-scoped stop
+        run: python3 hugegraph-tools/src/test/python/test_stop_all.py
+
       - name: Install released Server JVM
         if: matrix.SERVER_BASELINE == 'release-1.7'
         id: released-java
@@ -59,6 +62,11 @@ jobs:
       - name: Compile
         run: |
           mvn install -pl hugegraph-client,hugegraph-tools -am -Dmaven.javadoc.skip=true -DskipTests -ntp
+
+      - name: Verify stop with separate JVM installations
+        env:
+          TOOLS_STOP_LIVE: '1'
+        run: python3 hugegraph-tools/src/test/python/test_stop_all.py LiveStopAllTest
 
       - name: Setup HugeGraph server
         if: matrix.SERVER_BASELINE == 'release-1.7'

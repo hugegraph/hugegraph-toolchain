@@ -22,6 +22,13 @@ switching applications to it.
 
 The [tools homepage](https://hugegraph.apache.org/docs/quickstart/hugegraph-tools/) contains more information about it. 
 
+## Stop an installation
+
+Run `hugegraph stop-all -p "/path/to/install"` for the directory passed to `deploy` or `start-all`.
+Omit `-p` to use the current working directory. Pass `-v 0.10` to select the components of that release.
+On Linux and macOS, the stop command checks the Java main class with a JDK's `jps` and verifies the JVM's
+working directory before sending a termination signal. macOS also requires `lsof`.
+
 ## Testing
 
 The `BackupRestoreTest` functional tests clear the `hugegraph` graph. Run them only against a disposable server instance, explicitly selected with `-Dtools.test.disposable=true`. This applies even when `tools.test.url` is set. Without that opt-in, these tests skip before creating a client. Their default backup path uses Hadoop's `file:///` filesystem; `tools.test.hdfs` can select a separate filesystem fixture.
