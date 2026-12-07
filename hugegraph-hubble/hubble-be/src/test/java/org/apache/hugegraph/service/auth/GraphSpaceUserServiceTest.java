@@ -1042,7 +1042,6 @@ public class GraphSpaceUserServiceTest {
         ReflectionTestUtils.setField(users, "graphSpaceUserService", this.service);
 
         BelongService assignments = new BelongService();
-        ReflectionTestUtils.setField(assignments, "userService", users);
         ReflectionTestUtils.setField(this.service, "belongService", assignments);
         UserController controller = new UserController() {
             @Override

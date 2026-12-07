@@ -34,25 +34,18 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.hugegraph.driver.AuthManager;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.auth.BelongEntity;
-import org.apache.hugegraph.entity.auth.UserEntity;
 import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.exception.InternalException;
 import org.apache.hugegraph.structure.auth.Belong;
 import org.apache.hugegraph.structure.auth.Group;
+import org.apache.hugegraph.structure.auth.User;
 import org.apache.hugegraph.util.PageUtil;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.stereotype.Service;
-import org.springframework.context.annotation.Lazy;
 import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
 
 @Log4j2
 @Service
 public class BelongService extends AuthService {
-
-    // Resolve user details only when listing memberships, after service initialization.
-    @Autowired
-    @Lazy
-    private UserService userService;
 
     public void add(HugeClient client, String roleId, String userId) {
         Belong belong = new Belong();
@@ -342,13 +335,15 @@ public class BelongService extends AuthService {
                           RoleService.requireScopedGroup(
                                   client.auth(), graphSpace,
                                   belong.group().toString());
-            UserEntity user = this.userService.getUser(client,
-                                                       belong.user().toString());
+            User user = client.findUserByName(belong.user().toString());
+            if (user == null) {
+                return null;
+            }
             return new BelongEntity(belong.id().toString(),
-                                    user.getId(), user.getName(),
+                                    user.id().toString(), user.name(),
                                     group.id().toString(),
                                     RoleService.displayName(group),
-                                    user.getDescription(), user.getCreate());
+                                    user.description(), user.createTime());
         } catch (Exception e) {
             log.warn("convert belong error", e);
             return null;
