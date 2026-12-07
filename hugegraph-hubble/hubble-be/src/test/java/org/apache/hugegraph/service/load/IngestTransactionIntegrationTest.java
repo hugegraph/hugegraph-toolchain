@@ -61,6 +61,7 @@ import org.mockito.Mockito;
 import org.mockito.MockedConstruction;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationContext;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -159,6 +160,8 @@ public class IngestTransactionIntegrationTest {
     private HugeConfig config;
     @Autowired
     private PlatformTransactionManager transactionManager;
+    @Autowired
+    private ApplicationContext applicationContext;
     @MockitoBean
     private VertexLabelService vertexLabelService;
     @MockitoBean
@@ -848,6 +851,18 @@ public class IngestTransactionIntegrationTest {
             Assert.assertThrows(ServletException.class, () -> mvc.perform(post(endpoint + "/resume")
                     .sessionAttr(Constant.TOKEN_KEY, "fixture-current-token")
                     .param("task_id", child.getId().toString())));
+            Assert.assertTrue(loaders.constructed().isEmpty());
+            Assert.assertEquals(2, this.executor.executions());
+        }
+        LoadTaskService fresh = new LoadTaskService();
+        this.applicationContext.getAutowireCapableBeanFactory().autowireBean(fresh);
+        Assert.assertEquals(Boolean.TRUE, fresh.get(child.getId()).getDispatchCleanupUnconfirmed());
+        Assert.assertThrows(ExternalException.class, () -> fresh.remove(child.getId()));
+        try (MockedConstruction<HugeGraphLoader> loaders = Mockito.mockConstruction(HugeGraphLoader.class)) {
+            Assert.assertThrows(ExternalException.class,
+                                () -> fresh.retryLegacyTask(child.getId(), "fixture-current-token"));
+            Assert.assertThrows(ExternalException.class,
+                                () -> fresh.resume(child.getId(), "fixture-current-token"));
             Assert.assertTrue(loaders.constructed().isEmpty());
             Assert.assertEquals(2, this.executor.executions());
         }

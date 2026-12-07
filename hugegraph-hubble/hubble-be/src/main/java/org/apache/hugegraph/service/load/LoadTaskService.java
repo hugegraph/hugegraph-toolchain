@@ -19,6 +19,7 @@
 package org.apache.hugegraph.service.load;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -428,10 +429,15 @@ public class LoadTaskService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void update(LoadTask entity) {
+        this.update(entity, null);
+    }
+
+    private void update(LoadTask entity, UpdateWrapper<LoadTask> condition) {
         LoadOptions runtimeOptions = entity.getOptions();
         entity.setOptions(withoutCredentials(runtimeOptions));
         try {
-            if (this.mapper.updateById(entity) != 1) {
+            int updated = condition == null ? this.mapper.updateById(entity) : this.mapper.update(entity, condition);
+            if (updated != 1) {
                 throw new InternalException("entity.update.failed");
             }
         } finally {
@@ -467,6 +473,7 @@ public class LoadTaskService {
             this.ensureRuntimeCleanupComplete(id);
             this.inDeleteTransaction(() -> {
                 LoadTask task = this.get(id);
+                ensureDispatchCleanupConfirmed(task);
                 if (task != null && (task.getStatus().inRunning() || task.getStatus() == LoadStatus.PAUSED)) {
                     this.stopForDelete(id);
                 }
@@ -544,6 +551,9 @@ public class LoadTaskService {
     }
 
     private boolean canCleanDetachedArtifacts(LoadTask task) {
+        if (Boolean.TRUE.equals(task.getDispatchCleanupUnconfirmed())) {
+            return false;
+        }
         synchronized (this.admissionLock) {
             if (this.closing || this.acceptedRuns.stream().anyMatch(run ->
                     Objects.equals(run.task.getId(), task.getId()))) {
@@ -778,6 +788,8 @@ public class LoadTaskService {
         try {
             if (mode == RetryMode.FAILED_BATCH) {
                 this.persistFailedBatchRetry(task);
+            } else if (retryUndispatched) {
+                this.writeRetryAdmission(task);
             } else {
                 this.update(task);
             }
@@ -802,8 +814,17 @@ public class LoadTaskService {
                               .set("job_status", JobStatus.LOADING.getValue())
                               .set("update_time", HubbleUtil.nowDate()));
             Ex.check(updated == 1, "load.task.retry.no-permission");
-            this.update(task);
+            this.writeRetryAdmission(task);
         });
+    }
+
+    private void writeRetryAdmission(LoadTask task) {
+        this.update(task, Wrappers.<LoadTask>update()
+                    .eq("id", task.getId())
+                    .eq("load_status", LoadStatus.FAILED.getValue())
+                    .eq("dispatch_cleanup_unconfirmed", true)
+                    .set("dispatch_cleanup_unconfirmed", false));
+        task.setDispatchCleanupUnconfirmed(false);
     }
 
     private void restoreDispatchRetry(LoadTask task, Throwable originalFailure) {
@@ -827,7 +848,9 @@ public class LoadTaskService {
                         .eq(jobId != null, "job_id", jobId)
                         .eq("load_status", LoadStatus.FAILED.getValue())
                         .eq("dispatch_retryable", false)
-                        .set("dispatch_retryable", true));
+                        .eq("dispatch_cleanup_unconfirmed", true)
+                        .set("dispatch_retryable", true)
+                        .set("dispatch_cleanup_unconfirmed", false));
     }
 
     void retryPendingRestoration() {
@@ -1270,6 +1293,22 @@ public class LoadTaskService {
     }
 
     void revokeDispatchRetries(int jobId) {
+        List<Integer> confirmed;
+        synchronized (this.pendingRetryRestorations) {
+            confirmed = this.pendingRetryRestorations.values().stream()
+                            .filter(pending -> pending.jobId() == jobId)
+                            .map(RetryRestoration::taskId)
+                            .toList();
+        }
+        if (!confirmed.isEmpty()) {
+            // Disable revokes eligibility, but this process already proved cleanup for these attempts.
+            this.mapper.update(null, Wrappers.<LoadTask>update()
+                            .eq("job_id", jobId)
+                            .in("id", confirmed)
+                            .eq("load_status", LoadStatus.FAILED.getValue())
+                            .eq("dispatch_cleanup_unconfirmed", true)
+                            .set("dispatch_cleanup_unconfirmed", false));
+        }
         this.mapper.update(null, Wrappers.<LoadTask>update()
                         .eq("job_id", jobId)
                         .eq("dispatch_retryable", true)
@@ -1340,9 +1379,15 @@ public class LoadTaskService {
         }
     }
 
+    private static void ensureDispatchCleanupConfirmed(LoadTask task) {
+        Ex.check(task == null || !Boolean.TRUE.equals(task.getDispatchCleanupUnconfirmed()),
+                 "Task cleanup is incomplete; stop imports, inspect graph mode and recover before continuing");
+    }
+
     private boolean reconnectForRetry(LoadTask task, String token, boolean requireRetryEligibility, String denied) {
         // Preserve the cleanup proof for this attempt until maintenance can publish it.
         Ex.check(!this.pendingRetryRestorations.containsKey(task.getId()), denied);
+        ensureDispatchCleanupConfirmed(task);
         if (!Boolean.TRUE.equals(task.getDispatchRetryable())) {
             Ex.check(!requireRetryEligibility, denied);
             task.reconnect(token);
@@ -1357,9 +1402,12 @@ public class LoadTaskService {
                                  .eq("id", task.getId())
                                  .eq("load_status", LoadStatus.FAILED.getValue())
                                  .eq("dispatch_retryable", true)
-                                 .set("dispatch_retryable", false));
+                                 .eq("dispatch_cleanup_unconfirmed", false)
+                                 .set("dispatch_retryable", false)
+                                 .set("dispatch_cleanup_unconfirmed", true));
         Ex.check(updated == 1, denied);
         task.setDispatchRetryable(false);
+        task.setDispatchCleanupUnconfirmed(true);
         AtomicBoolean cleanupConfirmed = new AtomicBoolean();
         try {
             task.reconnect(token, mapping, failure -> {

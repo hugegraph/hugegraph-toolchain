@@ -147,6 +147,11 @@ public class LoadTask implements Runnable {
     @JsonIgnore
     private Boolean dispatchRetryable;
 
+    @TableField(value = "dispatch_cleanup_unconfirmed", insertStrategy = FieldStrategy.NEVER,
+                updateStrategy = FieldStrategy.NEVER)
+    @JsonIgnore
+    private Boolean dispatchCleanupUnconfirmed;
+
     @TableField("file_read_lines")
     @MergeProperty
     @JsonProperty("file_read_lines")
