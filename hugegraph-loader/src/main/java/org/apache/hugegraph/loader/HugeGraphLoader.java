@@ -261,7 +261,7 @@ public final class HugeGraphLoader {
         Set<List<String>> vertexSources = new HashSet<>();
         Set<List<String>> edgeSources = new HashSet<>();
         for (InputStruct struct : this.mapping.structs()) {
-            if (struct.skip() || !(struct.input() instanceof KafkaSource source)) {
+            if (!(struct.input() instanceof KafkaSource source) || skipInput(struct)) {
                 continue;
             }
             if (this.options.dryRun) {
@@ -281,6 +281,12 @@ public final class HugeGraphLoader {
         if (!Collections.disjoint(vertexSources, edgeSources)) {
             throw new LoadException("Vertex and edge phases cannot share a live Kafka consumer group and topic");
         }
+    }
+
+    private static boolean skipInput(InputStruct struct) {
+        return struct.skip() ||
+               (struct.input().type() == SourceType.KAFKA &&
+                Stream.concat(struct.vertices().stream(), struct.edges().stream()).allMatch(ElementMapping::skip));
     }
 
     public void shutdown() {
@@ -656,8 +662,7 @@ public final class HugeGraphLoader {
         int curFile = 0;
         int curIndex = 0;
         for (InputStruct struct : structs) {
-            if (struct.skip() || (struct.input().type() == SourceType.KAFKA &&
-                Stream.concat(struct.vertices().stream(), struct.edges().stream()).allMatch(ElementMapping::skip))) {
+            if (skipInput(struct)) {
                 continue;
             }
 

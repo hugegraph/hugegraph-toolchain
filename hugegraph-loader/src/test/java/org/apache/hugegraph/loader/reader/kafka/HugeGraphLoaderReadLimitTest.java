@@ -18,6 +18,7 @@
 package org.apache.hugegraph.loader.reader.kafka;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -34,9 +35,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.hugegraph.loader.HugeGraphLoader;
+import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
+import org.apache.hugegraph.loader.mapping.VertexMapping;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.loader.reader.file.LocalFileReader;
@@ -141,6 +144,63 @@ public class HugeGraphLoaderReadLimitTest {
             } finally {
                 server.stop(0);
             }
+        }
+    }
+
+    @Test
+    public void testDryRunIgnoresSkippedKafkaMappings() throws Exception {
+        VertexMapping vertex = new VertexMapping("id", false);
+        vertex.skip(true);
+        InputStruct kafka = kafkaStruct(List.of(vertex));
+        HttpServer server = versionsServer();
+        HugeGraphLoader loader = null;
+        try {
+            LoadOptions options = new LoadOptions();
+            options.host = "127.0.0.1";
+            options.port = server.getAddress().getPort();
+            options.file = this.folder.newFile("mapping.json").getAbsolutePath();
+            options.dryRun = true;
+            loader = new HugeGraphLoader(options, new LoadMapping(List.of(kafka)), false);
+            checkKafkaInputs(loader);
+
+            vertex.skip(false);
+            HugeGraphLoader active = loader;
+            LoadException failure = (LoadException) Assert.assertThrows(LoadException.class,
+                                                                       () -> checkKafkaInputs(active));
+            Assert.assertTrue(failure.getMessage().contains("Dry run does not support live Kafka input"));
+        } finally {
+            try {
+                if (loader != null) {
+                    loader.shutdown();
+                }
+            } finally {
+                server.stop(0);
+            }
+        }
+    }
+
+    private static InputStruct kafkaStruct(List<VertexMapping> vertices) {
+        KafkaSource source = new KafkaSource();
+        source.setBootstrapServer("invalid-bootstrap-address");
+        source.setGroup("fixture");
+        source.setTopic("input");
+        source.setFormat(FileFormat.JSON);
+        InputStruct input = new InputStruct(vertices, null);
+        input.id("kafka");
+        input.input(source);
+        return input;
+    }
+
+    private static Object checkKafkaInputs(HugeGraphLoader loader) throws Exception {
+        Method method = HugeGraphLoader.class.getDeclaredMethod("checkKafkaInputs");
+        method.setAccessible(true);
+        try {
+            return method.invoke(loader);
+        } catch (InvocationTargetException e) {
+            if (e.getCause() instanceof LoadException failure) {
+                throw failure;
+            }
+            throw e;
         }
     }
 
