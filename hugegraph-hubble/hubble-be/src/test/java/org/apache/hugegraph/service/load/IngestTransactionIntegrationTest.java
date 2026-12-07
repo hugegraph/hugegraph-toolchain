@@ -313,6 +313,53 @@ public class IngestTransactionIntegrationTest {
         }
     }
 
+    @Test
+    public void testGraphCleanupRetainsOnlyUnverifiedRejectedDispatchArtifacts() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(root.resolve("people.csv"), "name\nmarko\n");
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        this.executor.reject(true);
+        try {
+            LoadTask closed = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                               connection, this.client());
+            LoadTask unverified;
+            try (MockedConstruction<HugeGraphLoader> ignored = Mockito.mockConstruction(HugeGraphLoader.class,
+                    (loader, constructor) -> Mockito.doThrow(new IllegalStateException("Unconfirmed close"))
+                                                   .when(loader).shutdown())) {
+                unverified = this.jobService.createIngestTask(this.job().setJobName("tx-unverified"),
+                        this.nativeMapping(source, "beta"), connection, this.client());
+            }
+            LoadTask retried = this.jobService.createIngestTask(this.job().setJobName("tx-retried"),
+                    this.nativeMapping(source, "gamma"), connection, this.client());
+            try (MockedConstruction<HugeGraphLoader> ignored = Mockito.mockConstruction(HugeGraphLoader.class,
+                    (loader, constructor) -> {
+                        throw new IllegalStateException("Unconfirmed retry initialization");
+                    })) {
+                Assert.assertThrows(RuntimeException.class,
+                                    () -> this.taskService.retry(retried.getId(), "fixture-current-token"));
+            }
+            Path closedMapping = Path.of(closed.getOptions().file);
+            Path unverifiedMapping = Path.of(unverified.getOptions().file);
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(closed.getId()).getStatus());
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(unverified.getId()).getStatus());
+            Assert.assertNull(this.taskService.retainedTask(closed.getId()));
+            Assert.assertTrue(unverified.isCleanupFailed());
+            Assert.assertTrue(Files.isRegularFile(closedMapping));
+            Assert.assertTrue(Files.isRegularFile(unverifiedMapping));
+
+            this.jobService.removeByGraph("DEFAULT", "hugegraph");
+            this.mappingService.deleteOrphanedJobFiles();
+            Assert.assertFalse(Files.exists(closedMapping.getParent()));
+            Assert.assertNull(this.taskService.get(closed.getId()).getOptions().file);
+            Assert.assertTrue(Files.isRegularFile(unverifiedMapping));
+            Assert.assertTrue(Files.isRegularFile(Path.of(retried.getOptions().file)));
+        } finally {
+            this.executor.reject(false);
+            server.stop(0);
+        }
+    }
+
     private HttpServer nativeIngestServer(GraphConnection connection, Path uploadRoot) throws Exception {
         Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(uploadRoot.toString());
         this.taskService.useNativeStart(true);

@@ -128,6 +128,7 @@ public class LoadTaskService {
 
 
     private Map<Integer, LoadTask> runningTaskContainer;
+    private final Map<Integer, Path> confirmedUndispatchedClosures = new ConcurrentHashMap<>();
     private final Object admissionLock = new Object();
     private final Set<AcceptedRun> acceptedRuns = new HashSet<>();
     private boolean closing;
@@ -459,6 +460,7 @@ public class LoadTaskService {
                     log.warn("Could not remove detached artifacts for load task {}", current.getId(), failure);
                     return;
                 }
+                this.confirmedUndispatchedClosures.remove(current.getId());
                 if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
                     // Keep the row for job ID allocation, but stop retrying the removed path.
                     current.getOptions().file = null;
@@ -480,8 +482,14 @@ public class LoadTaskService {
             if (retained != null) {
                 return retained.isFinished() && !retained.isCleanupFailed();
             }
-            // A failed or stopped row alone does not certify native cleanup after a restart.
-            return task.getStatus() == LoadStatus.SUCCEED;
+            if (task.getStatus() == LoadStatus.SUCCEED) {
+                return true;
+            }
+            // Proof is process-local. The initial sweep query intentionally omits options.
+            Path confirmed = this.confirmedUndispatchedClosures.get(task.getId());
+            return confirmed != null && (task.getOptions() == null ||
+                                         confirmed.resolve(Constant.MAPPING_FILE_NAME).toString()
+                                                  .equals(task.getOptions().file));
         }
     }
 
@@ -630,7 +638,14 @@ public class LoadTaskService {
                 return null;
             });
             // TransactionTemplate returns only after REQUIRES_NEW actually commits.
-            return !task.isCleanupFailed();
+            if (task.isCleanupFailed()) {
+                return false;
+            }
+            Path directory = this.ownedMappingDirectory(task);
+            if (directory != null) {
+                this.confirmedUndispatchedClosures.put(task.getId(), directory);
+            }
+            return true;
         } catch (RuntimeException | Error e) {
             // The ingest transaction is already committed. Never turn a
             // dispatch failure into a retryable request failure.
@@ -840,6 +855,7 @@ public class LoadTaskService {
                 try {
                     // Set work mode in incrental mode, load from last breakpoint
                     task.getOptions().incrementalMode = true;
+                    this.confirmedUndispatchedClosures.remove(taskId);
                     task.reconnect(token);
                     task.setStatus(LoadStatus.RUNNING);
                     this.updateAndExecute(task);
@@ -1051,6 +1067,7 @@ public class LoadTaskService {
                 try {
                     // Set work mode in normal mode, load from begin
                     task.getOptions().incrementalMode = false;
+                    this.confirmedUndispatchedClosures.remove(taskId);
                     task.reconnect(token);
                     task.setStatus(LoadStatus.RUNNING);
                     task.setLastDuration(0L);
@@ -1401,17 +1418,20 @@ public class LoadTaskService {
             return;
         }
         Path directory = this.ownedMappingDirectory(task);
-        if (directory == null) {
-            return;
-        }
+        Runnable cleanup = () -> {
+            this.confirmedUndispatchedClosures.remove(task.getId());
+            if (directory != null) {
+                this.deleteTaskArtifacts(directory, task.getId(), null);
+            }
+        };
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            this.deleteTaskArtifacts(directory, task.getId(), null);
+            cleanup.run();
             return;
         }
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                deleteTaskArtifacts(directory, task.getId(), null);
+                cleanup.run();
             }
         });
     }
