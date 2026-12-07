@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReadWriteLock;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.apache.commons.io.FileUtils;
@@ -77,6 +78,9 @@ public class FileMappingService {
     public static final String JOB_PREIFX = "job-";
     public static final String FILE_PREIFX = "file-mapping-";
     public static final String INGEST_UPLOAD_DIRECTORY = "ingest";
+
+    private static final Pattern NATIVE_UPLOAD_JOB = Pattern.compile(JOB_PREIFX + "[1-9][0-9]*");
+    private static final Pattern NATIVE_UPLOAD_MAPPING = Pattern.compile(FILE_PREIFX + "[1-9][0-9]*");
 
     private static final String TOKEN_SUFFIX_CHARS =
             "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -382,6 +386,9 @@ public class FileMappingService {
 
     public void deleteDiskFile(FileMapping mapping) {
         File file = this.requirePathUnderUploadRoot(mapping.getPath());
+        if (this.isBorrowedNativeUpload(file.toPath(), mapping)) {
+            return;
+        }
         if (file.isDirectory()) {
             this.deletePathIfExists(file, mapping.getId());
         } else {
@@ -393,6 +400,26 @@ public class FileMappingService {
             }
             this.deletePathIfExists(parentDir, mapping.getId());
         }
+    }
+
+    private boolean isBorrowedNativeUpload(Path path, FileMapping mapping) {
+        Path relative = this.uploadRootPath().relativize(path);
+        if (relative.getNameCount() != 4) {
+            return false;
+        }
+        String connection = relative.getName(0).toString();
+        String job = relative.getName(1).toString();
+        String directory = relative.getName(2).toString();
+        if (!connection.startsWith(CONN_PREIFX) || !NATIVE_UPLOAD_JOB.matcher(job).matches() ||
+            !NATIVE_UPLOAD_MAPPING.matcher(directory).matches()) {
+            return false;
+        }
+
+        // Detach preserves the mapping ID, which is part of the completed upload's path.
+        Integer id = mapping.getId();
+        return id == null || !directory.equals(FILE_PREIFX + id) ||
+               !connection.equals(CONN_PREIFX + mapping.getGraphSpace() + "-" + mapping.getGraph()) ||
+               (!job.equals(JOB_PREIFX + mapping.getJobId()) && !Integer.valueOf(-id).equals(mapping.getJobId()));
     }
 
     public void cleanupMappings(List<FileMapping> mappings) {

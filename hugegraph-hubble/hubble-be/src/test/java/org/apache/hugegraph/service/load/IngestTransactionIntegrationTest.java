@@ -63,6 +63,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.apache.hugegraph.common.Constant;
 import org.apache.hugegraph.config.HugeConfig;
 import org.apache.hugegraph.controller.ingest.IngestController;
+import org.apache.hugegraph.controller.load.FileUploadController;
 import org.apache.hugegraph.controller.load.JobManagerController;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -264,6 +265,60 @@ public class IngestTransactionIntegrationTest {
                                                                connection, this.client());
             this.finishFixture(reused, LoadStatus.SUCCEED);
             this.assertTableCounts(1, 1, 1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testDeletingCrossGraphBorrowerKeepsTheNativeOwnersUpload() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        GraphConnection connection = this.connection();
+        connection.setGraph("elsewhere");
+        HttpServer server = this.nativeIngestServer(connection, root);
+        try {
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_FORMAT_LIST)).thenReturn(List.of("csv"));
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_SINGLE_FILE_SIZE_LIMIT)).thenReturn(1024L);
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(4096L);
+            JobManager ownerJob = this.job().setJobStatus(JobStatus.DEFAULT).setJobSize(0L);
+            this.jobService.save(ownerJob);
+
+            FileUploadController upload = new FileUploadController() {
+                @Override
+                protected HugeClient requireGraphSpaceWrite(String graphSpace) {
+                    return null;
+                }
+            };
+            ReflectionTestUtils.setField(upload, "service", this.mappingService);
+            ReflectionTestUtils.setField(upload, "jobService", this.jobService);
+            ReflectionTestUtils.setField(upload, "config", this.config);
+            String name = "people.csv";
+            String contents = "name\nmarko\n";
+            String token = upload.fileToken("DEFAULT", "hugegraph", ownerJob.getId(), List.of(name)).get(name);
+            upload.upload("DEFAULT", "hugegraph", ownerJob.getId(),
+                          new MockMultipartFile("file", name, "text/csv", contents.getBytes(StandardCharsets.UTF_8)),
+                          name, null, token, 1, 0);
+            FileMapping owner = this.mappingService.get("DEFAULT", "hugegraph", ownerJob.getId(), name);
+            Assert.assertEquals(FileMappingStatus.COMPLETED, owner.getFileStatus());
+            Path source = Path.of(owner.getPath());
+            Assert.assertEquals("file-mapping-" + owner.getId(), source.getParent().getFileName().toString());
+            Path sibling = Files.writeString(source.getParent().getParent().resolve("unrelated.txt"), "keep");
+
+            FileMapping borrowed = this.nativeMapping(source, "beta").setGraph("elsewhere");
+            LoadTask borrower = this.jobService.createIngestTask(this.job().setGraph("elsewhere"), borrowed,
+                                                                 connection, this.client());
+            this.finishFixture(borrower, LoadStatus.SUCCEED);
+            this.jobService.deleteJob(borrower.getJobId());
+
+            Assert.assertNull(this.mappingService.get(borrowed.getId()));
+            Assert.assertNotNull(this.mappingService.get(owner.getId()));
+            this.assertTableCounts(1, 1, 0);
+            Assert.assertEquals(contents, Files.readString(source));
+
+            this.jobService.deleteJob(ownerJob.getId());
+            this.assertTableCounts(0, 0, 0);
+            Assert.assertFalse(Files.exists(source.getParent()));
+            Assert.assertEquals("keep", Files.readString(sibling));
         } finally {
             server.stop(0);
         }
