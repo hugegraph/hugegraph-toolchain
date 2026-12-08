@@ -17,9 +17,11 @@
 
 package org.apache.hugegraph.loader.progress;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -28,6 +30,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +54,8 @@ import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.reader.Readable;
 import org.apache.hugegraph.loader.reader.file.FileReader;
 import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.source.SourceType;
+import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.util.E;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -298,6 +303,86 @@ public final class LoadProgress {
         readGuardedCheckpoint(options, guardedBinding, directory, true);
     }
 
+    public static void migrateLegacyCsv(LoadOptions options, LoadMapping mapping, Path directory,
+                                        String binding, List<Path> files) throws IOException {
+        File latest = latestProgressFile(directory.toFile());
+        if (latest == null || !Files.isRegularFile(latest.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw new LoadException("No legacy CSV checkpoint to migrate");
+        }
+        Path checkpoint = latest.toPath();
+        byte[] original = Files.readAllBytes(checkpoint);
+        LoadProgress progress = JsonUtil.fromJson(new String(original, Constants.CHARSET), LoadProgress.class);
+        if (progress == null || progress.guarded()) {
+            throw new LoadException("CSV checkpoint is missing or already has a target binding");
+        }
+        InputStruct struct = mapping.structs().get(0);
+        FileSource source = (FileSource) struct.input();
+        InputProgress input = progress.inputProgress == null ? null : progress.inputProgress.get(struct.id());
+        if (input == null || progress.inputProgress.size() != 1 || input.type() != SourceType.FILE ||
+            input.loadedItems() == null || input.loadingItems() == null ||
+            (input.loadedItems().isEmpty() && input.loadingItems().isEmpty())) {
+            throw new LoadException("Legacy checkpoint does not have matching CSV file progress");
+        }
+
+        Map<String, Path> byName = new LinkedHashMap<>();
+        for (Path file : files) {
+            if (byName.putIfAbsent(file.getFileName().toString(), file) != null) {
+                throw new LoadException("Legacy CSV checkpoint cannot identify duplicate file names");
+            }
+        }
+        Set<String> seen = new HashSet<>();
+        validateLegacyOffsets(input.loadedItems(), byName, source, seen, true);
+        validateLegacyOffsets(input.loadingItems(), byName, source, seen, false);
+        Path path = Path.of(source.path());
+        String checkedBinding = Files.isDirectory(path) ?
+                                csvDirectoryBinding(mapping, path, files) : csvBinding(mapping, path);
+        if (!binding.equals(checkedBinding)) {
+            throw new LoadException("CSV inputs changed while verifying the legacy checkpoint");
+        }
+        progress.checkpointTarget = CheckpointTarget.configured(options, checkedBinding);
+        String checksum = Hashing.sha256().hashBytes(original).toString();
+        Path backup = directory.resolve(STAGING_DIRECTORY).resolve("legacy-" + checksum + ".json");
+        IncrementalRunGuard.publish(backup, original);
+        // Make the backup directory durable before replacing the original checkpoint.
+        IncrementalRunGuard.forceDirectory(directory);
+        IncrementalRunGuard.publish(checkpoint, JsonUtil.toJson(progress).getBytes(Constants.CHARSET));
+    }
+
+    private static void validateLegacyOffsets(Map<String, InputItemProgress> items, Map<String, Path> files,
+                                              FileSource source, Set<String> seen, boolean completed)
+                                              throws IOException {
+        Charset charset = Charset.forName(source.charset());
+        for (Map.Entry<String, InputItemProgress> entry : items.entrySet()) {
+            String name = entry.getKey();
+            Path file = files.get(name);
+            InputItemProgress item = entry.getValue();
+            if (!seen.add(name) || file == null || !Files.isRegularFile(file) ||
+                !(item instanceof FileItemProgress) || item.offset() < 0) {
+                throw new LoadException("Invalid legacy checkpoint entry for CSV file '%s'", name);
+            }
+            FileItemProgress current = new FileItemProgress(name, Files.getLastModifiedTime(file).toMillis(),
+                                                           Long.toString(FileUtils.checksumCRC32(file.toFile())), 0);
+            if (!current.equals(item)) {
+                throw new LoadException("CSV file '%s' does not match the legacy checkpoint", name);
+            }
+            try (BufferedReader reader = Files.newBufferedReader(file, charset)) {
+                for (long line = 0; line < item.offset(); line++) {
+                    if (reader.readLine() == null) {
+                        throw new LoadException("Legacy checkpoint offset is beyond the end of CSV file '%s'", name);
+                    }
+                }
+                if (completed) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (source.skippedLine() == null || !source.skippedLine().matches(line)) {
+                            throw new LoadException("Legacy checkpoint marks CSV file '%s' complete before EOF", name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     public static LoadProgress parseForLoad(LoadOptions options, String guardedBinding) {
         return parseForLoad(options, guardedBinding, null);
     }
@@ -359,7 +444,7 @@ public final class LoadProgress {
     private void verifyTarget(CheckpointTarget expected) {
         if (this.checkpointTarget == null) {
             throw new LoadException("Checkpoint has no guarded target binding. " +
-                                    "Reconcile the target before starting protected incremental import.");
+                                    "Reconcile the target before using --migrate-legacy-csv-checkpoint true.");
         }
         if (!Objects.equals(this.checkpointTarget.endpoint(), expected.endpoint()) ||
             !Objects.equals(this.checkpointTarget.graphSpace(), expected.graphSpace()) ||

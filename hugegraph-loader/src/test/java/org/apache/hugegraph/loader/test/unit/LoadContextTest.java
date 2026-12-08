@@ -2320,11 +2320,110 @@ public class LoadContextTest {
             Files.write(checkpoint, priorCheckpoint);
             Assert.assertEquals(7L, LoadProgress.read(checkpoint.toFile()).vertexLoaded());
 
-            String rejected = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true");
+            String rejected = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true",
+                                                     "--max-read-lines", "2");
 
             Assert.assertEquals(0, server.requests);
             Assert.assertArrayEquals(priorCheckpoint, Files.readAllBytes(checkpoint));
             Assert.assertTrue(rejected, rejected.contains("Checkpoint has no guarded target binding"));
+            IncrementalRunGuard.requireClear(checkpoint.getParent());
+        }
+    }
+
+    @Test
+    public void testOrdinarySingleCsvResumesLegacyProgressWithoutCap() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path source = this.folder.newFile("legacy-upsert.csv").toPath();
+            Files.write(source, List.of("id", "a", "b", "c", "d"));
+            Path mapping = this.folder.newFile("legacy-upsert.json").toPath();
+            writePersonFileMapping(mapping, source, Compression.NONE);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            this.loadFile(options);
+            Assert.assertFalse(LoadProgress.parse(options).guarded());
+
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertFalse(LoadProgress.parse(options).guarded());
+        }
+    }
+
+    @Test
+    public void testProtectedCsvMigratesLegacySchemaRunAndResumes() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            Path schema = this.folder.newFile("existing-schema.groovy").toPath();
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2",
+                                   "--schema", schema.toString());
+            LoadOptions options = finiteFileOptions(server, mapping);
+            Path checkpoint = incrementalCliCheckpoint(options);
+            byte[] legacy = Files.readAllBytes(checkpoint);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            Assert.assertFalse(LoadProgress.parse(options).guarded());
+
+            int requests = server.requests;
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true",
+                                   "--migrate-legacy-csv-checkpoint", "true");
+            Assert.assertEquals(requests, server.requests);
+            LoadProgress migrated = LoadProgress.read(checkpoint.toFile());
+            Assert.assertTrue(migrated.guarded());
+            Assert.assertEquals(3L, migrated.get("people").loadingItem("cli-people.csv").offset());
+            byte[] bound = Files.readAllBytes(checkpoint);
+            String repeated = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true",
+                                                     "--migrate-legacy-csv-checkpoint", "true");
+            Assert.assertTrue(repeated, repeated.contains("already has a target binding"));
+            Assert.assertArrayEquals(bound, Files.readAllBytes(checkpoint));
+            Assert.assertEquals(requests, server.requests);
+            Path keep = checkpoint.getParent().resolve(".loader-checkpoint-staging");
+            try (var backups = Files.list(keep)) {
+                Path backup = backups.filter(path -> path.getFileName().toString().startsWith("legacy-"))
+                                     .findFirst().orElseThrow();
+                Assert.assertArrayEquals(legacy, Files.readAllBytes(backup));
+            }
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+        }
+    }
+
+    @Test
+    public void testLegacyMigrationRejectsInvalidSourceProgress() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            Path schema = this.folder.newFile("previous-schema.groovy").toPath();
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2",
+                                   "--schema", schema.toString());
+            Path source = mapping.resolveSibling("cli-people.csv");
+            Path checkpoint = incrementalCliCheckpoint(finiteFileOptions(server, mapping));
+            String[] migrate = {"--incremental-mode", "true", "--migrate-legacy-csv-checkpoint", "true"};
+            byte[] originalSource = Files.readAllBytes(source);
+            FileTime modified = Files.getLastModifiedTime(source);
+            Files.writeString(source, "id,amount\na,5\nb,5\nc,6\nd,5\n");
+            Files.setLastModifiedTime(source, modified);
+            byte[] originalCheckpoint = Files.readAllBytes(checkpoint);
+            int requests = server.requests;
+            String changed = this.runIncrementalCli(server, mapping, 1, migrate);
+            Assert.assertTrue(changed, changed.contains("does not match the legacy checkpoint"));
+            Assert.assertArrayEquals(originalCheckpoint, Files.readAllBytes(checkpoint));
+
+            Files.write(source, originalSource);
+            Files.setLastModifiedTime(source, modified);
+            String invalid = new String(originalCheckpoint, StandardCharsets.UTF_8)
+                             .replaceAll("\"offset\"\\s*:\\s*3", "\"offset\":99");
+            Files.writeString(checkpoint, invalid);
+            String beyondEof = this.runIncrementalCli(server, mapping, 1, migrate);
+            Assert.assertTrue(beyondEof, beyondEof.contains("beyond the end of CSV file"));
+            Assert.assertEquals(invalid, Files.readString(checkpoint));
+
+            Files.write(checkpoint, originalCheckpoint);
+            LoadProgress legacy = LoadProgress.read(checkpoint.toFile());
+            InputProgress input = legacy.get("people");
+            input.addLoadedItem("cli-people.csv", input.loadingItems().remove("cli-people.csv"));
+            String earlyCompletion = JsonUtil.toJson(legacy);
+            Files.writeString(checkpoint, earlyCompletion);
+            String premature = this.runIncrementalCli(server, mapping, 1, migrate);
+            Assert.assertTrue(premature, premature.contains("complete before EOF"));
+            Assert.assertEquals(earlyCompletion, Files.readString(checkpoint));
+            Assert.assertEquals(requests, server.requests);
             IncrementalRunGuard.requireClear(checkpoint.getParent());
         }
     }

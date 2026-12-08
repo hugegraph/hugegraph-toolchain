@@ -167,9 +167,21 @@ public final class HugeGraphLoader {
         boolean ordinaryCsv = false;
         if (guardIncrementalRun(options, mapping, progressDirectory)) {
             guardedBinding = guardedCheckpointBinding(options, mapping, progressDirectory);
+            if (options.migrateLegacyCsvCheckpoint) {
+                InputStruct struct = mapping.structs().get(0);
+                FileSource source = (FileSource) struct.input();
+                LoadProgress.migrateLegacyCsv(options, mapping, progressDirectory, guardedBinding,
+                                              protectedCsvFiles(source, progressDirectory));
+                LOG.info("Migrated legacy CSV checkpoint in '{}'", progressDirectory);
+                return true;
+            }
             LoadProgress.validateGuardedCheckpoint(options, guardedBinding, progressDirectory.toString());
             run = IncrementalRunGuard.begin(progressDirectory);
         } else {
+            if (options.migrateLegacyCsvCheckpoint) {
+                throw new LoadException("Legacy migration requires a protected incremental SUM or APPEND CSV " +
+                                        "mapping. Omit schema and graph setup options.");
+            }
             ordinaryCsv = requiresCsvReconciliation(options, mapping);
         }
         HugeGraphLoader loader = new HugeGraphLoader(options, (file, directory) -> mapping, !reconciling,
@@ -216,8 +228,7 @@ public final class HugeGraphLoader {
         return options.incrementalMode && !options.failureMode && !options.dryRun &&
                mapping.structs().stream().anyMatch(
                        struct -> !skipInput(struct) && struct.input() instanceof FileSource source &&
-                                 source.type() == SourceType.FILE && source.format() == FileFormat.CSV &&
-                                 Files.isDirectory(Path.of(source.path())));
+                                 source.type() == SourceType.FILE && source.format() == FileFormat.CSV);
     }
 
     private static boolean guardIncrementalRun(LoadOptions options, LoadMapping mapping,
@@ -235,9 +246,10 @@ public final class HugeGraphLoader {
         }
         return source.type() == SourceType.FILE && source.format() == FileFormat.CSV &&
                source.compression() == Compression.NONE && source.splitCount() <= 1 &&
-               (FileUtils.getFile(source.path()).isFile() ||
-                additiveCsvDirectory(struct) && (options.maxReadLines != Constants.NO_LIMIT ||
-                                                 LoadProgress.parse(options).guarded()));
+               (LoadProgress.parse(options).guarded() ||
+                hasAdditiveUpdates(struct) &&
+                (Files.isRegularFile(Path.of(source.path())) || options.maxReadLines != Constants.NO_LIMIT ||
+                 options.migrateLegacyCsvCheckpoint));
     }
 
     private static String guardedCheckpointBinding(LoadOptions options, LoadMapping mapping,
@@ -249,11 +261,17 @@ public final class HugeGraphLoader {
         FileSource source = (FileSource) mapping.structs().get(0).input();
         Path path = Path.of(source.path());
         if (Files.isDirectory(path)) {
-            try (LocalFileReader reader = new LocalFileReader(source, Files.isSameFile(path, progressDirectory), false)) {
-                return LoadProgress.csvDirectoryBinding(mapping, path, reader.checkpointFiles());
-            }
+            return LoadProgress.csvDirectoryBinding(mapping, path, protectedCsvFiles(source, progressDirectory));
         }
         return LoadProgress.csvBinding(mapping, path);
+    }
+
+    private static List<Path> protectedCsvFiles(FileSource source, Path progressDirectory) throws IOException {
+        Path path = Path.of(source.path());
+        boolean shared = Files.isDirectory(path) && Files.isSameFile(path, progressDirectory);
+        try (LocalFileReader reader = new LocalFileReader(source, shared, false)) {
+            return reader.checkpointFiles();
+        }
     }
 
     public HugeGraphLoader(String[] args) {
@@ -555,14 +573,8 @@ public final class HugeGraphLoader {
         return this.context.noError();
     }
 
-    private static boolean additiveCsvDirectory(InputStruct struct) {
-        if (skipInput(struct) || !(struct.input() instanceof FileSource source) ||
-            source.type() != SourceType.FILE || source.format() != FileFormat.CSV ||
-            source.compression() != Compression.NONE) {
-            return false;
-        }
-        return FileUtils.getFile(source.path()).isDirectory() &&
-               Stream.concat(struct.vertices().stream(), struct.edges().stream())
+    private static boolean hasAdditiveUpdates(InputStruct struct) {
+        return Stream.concat(struct.vertices().stream(), struct.edges().stream())
                      .filter(mapping -> !mapping.skip() && mapping.updateStrategies() != null)
                      .flatMap(mapping -> mapping.updateStrategies().values().stream())
                      .anyMatch(strategy -> strategy == UpdateStrategy.SUM || strategy == UpdateStrategy.APPEND);

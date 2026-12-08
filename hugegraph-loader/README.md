@@ -132,9 +132,9 @@ inside the progress directory. That directory is excluded from the local input s
 
 #### Recovering a protected CSV import
 
-The standalone Loader protects incremental imports when the mapping has exactly one input
-and it is an unsplit, uncompressed local CSV file or a directory of such files using
-SUM or APPEND with a finite read limit. Use a configured HTTP endpoint without
+The standalone Loader protects incremental SUM or APPEND imports with one unsplit,
+uncompressed local CSV input. For a directory of CSV files, start with a finite read limit
+or migrate an existing checkpoint into protected recovery. Use a configured HTTP endpoint without
 PD discovery, `--direct`, `--check-vertex`, file ranges, or schema and graph setup options.
 This path rejects prefiltering, short IDs, and vertex edge limits. Other mapping and
 option combinations can reread previously loaded rows after a capped run. For resumable
@@ -147,6 +147,17 @@ unchanged throughout a protected import, including between restarts. Keep input 
 `load-progress_*` outside the progress directory, where the Loader looks for checkpoints.
 The checkpoint does not identify a graph instance after a same-name graph is recreated.
 If Loader rejects an older checkpoint format, keep it and reconcile the target before resuming.
+
+Ordinary single-file upserts can continue using their existing unbound checkpoints.
+To move a legacy SUM or APPEND import to protected CSV recovery, first verify that the
+mapping, source files, target graph, and confirmed writes match the old checkpoint.
+After schema creation, omit `--schema` and run the same Loader command with
+`--incremental-mode true --migrate-legacy-csv-checkpoint true`. This command checks
+the saved files and offsets, backs up the original checkpoint under
+`.loader-checkpoint-staging`, binds the checkpoint to the configured graph and
+current input, and exits without contacting the server. Loader cannot infer where or
+whether an earlier batch was written from the old checkpoint. Do not migrate until
+the target has been reconciled. Resume without the migration flag.
 
 If the run leaves `.incremental-import-incomplete` in the progress directory beside the mapping
 (for example, `mapping/` for `mapping.json`), stop all imports for the target and keep the marker
@@ -162,7 +173,7 @@ also holds that lock while publishing its mapping. The mapping directory must su
 file replacement. Coordinate imports that write to the same graph from other directories or
 through Spark and Flink separately.
 
-Other CLI incremental runs over local CSV directories keep compatible checkpoints.
+Other CLI incremental runs over local CSV files or directories keep compatible checkpoints.
 With one plain unsplit CSV input and no file ranges, split vertex/edge loading, stateful
 filters or graph setup, a successful capped run can also resume inside a file. For other
 combinations, verify what the previous run loaded before restarting at a read limit.

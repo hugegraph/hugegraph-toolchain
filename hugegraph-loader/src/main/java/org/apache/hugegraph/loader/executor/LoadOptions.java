@@ -153,6 +153,10 @@ public final class LoadOptions implements Cloneable {
                description = "Load data from the breakpoint of last time")
     public boolean incrementalMode = false;
 
+    @Parameter(names = {"--migrate-legacy-csv-checkpoint"}, arity = 1,
+               description = "Bind verified legacy CSV progress to the configured target and exit without loading")
+    public boolean migrateLegacyCsvCheckpoint = false;
+
     @Parameter(names = {"--failure-mode"}, arity = 1,
                description = "Load data from the failure records, in this " +
                              "mode, only full load is supported, any read " +

@@ -56,6 +56,10 @@ public final class InputProgress {
         this.loadingItems = new ConcurrentHashMap<>();
     }
 
+    SourceType type() {
+        return this.type;
+    }
+
     public synchronized Map<String, InputItemProgress> loadedItems() {
         return this.loadedItems;
     }
