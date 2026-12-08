@@ -78,6 +78,9 @@ import org.apache.hugegraph.loader.reader.kafka.KafkaReader.PolledWindow;
 import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.SourceType;
+import org.apache.hugegraph.loader.source.file.Compression;
+import org.apache.hugegraph.loader.source.file.FileFormat;
+import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
 import org.apache.hugegraph.loader.source.kafka.KafkaSource;
 import org.apache.hugegraph.structure.constant.HugeType;
@@ -626,9 +629,9 @@ public final class HugeGraphLoader {
         try {
             List<InputStruct> inputs = options.failureMode ? this.mapping.structsForFailure(options) :
                                       this.mapping.structs();
-            boolean singleLocalFile = this.loadInputs(inputs);
+            boolean singleResumableCsv = this.loadInputs(inputs);
             this.manager.waitFinished();
-            keepPartialProgress = singleLocalFile && options.incrementalMode && !options.failureMode &&
+            keepPartialProgress = singleResumableCsv && options.incrementalMode && !options.failureMode &&
                                   !options.dryRun && this.context.stoppedAtReadLimit() && this.context.noError();
         } finally {
             this.cleanupEmptyProgress(keepPartialProgress);
@@ -761,7 +764,11 @@ public final class HugeGraphLoader {
             if (this.reachedMaxReadLines()) {
                 this.context.stopLoadingAtReadLimit();
             }
-            return taskItems.size() == 1 && taskItems.get(0).reader instanceof LocalFileReader;
+            if (taskItems.size() == 1 && taskItems.get(0).reader instanceof LocalFileReader reader) {
+                FileSource source = reader.source();
+                return source.format() == FileFormat.CSV && source.compression() == Compression.NONE;
+            }
+            return false;
         } catch (CompletionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtimeException) {

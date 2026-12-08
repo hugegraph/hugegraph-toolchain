@@ -43,6 +43,10 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.zip.GZIPInputStream;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hive.ql.io.orc.OrcFile;
+import org.apache.hadoop.hive.ql.io.orc.Writer;
+import org.apache.hadoop.hive.serde2.typeinfo.TypeInfoUtils;
 import org.apache.hugegraph.driver.GraphsManager;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.driver.HugeClientBuilder;
@@ -64,6 +68,7 @@ import org.apache.hugegraph.loader.mapping.VertexMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
+import org.apache.hugegraph.loader.source.file.Compression;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
 import org.apache.hugegraph.loader.source.kafka.KafkaSource;
@@ -75,6 +80,13 @@ import org.apache.log4j.Level;
 import org.apache.log4j.Logger;
 import org.apache.log4j.spi.LoggingEvent;
 import org.apache.hugegraph.testutil.Assert;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -510,7 +522,7 @@ public class LoadContextTest {
             InputStruct kafka = new InputStruct(List.of(skipped), null);
             kafka.id("skip-kafka");
             kafka.input(new KafkaSource());
-            LoadOptions options = finiteCsvOptions(server, this.folder.newFile("skipped.json").toPath());
+            LoadOptions options = finiteFileOptions(server, this.folder.newFile("skipped.json").toPath());
             options.dryRun = true;
             HugeGraphLoader loader = new HugeGraphLoader(options, new LoadMapping(List.of(kafka)));
             try {
@@ -948,15 +960,15 @@ public class LoadContextTest {
             Path source = this.folder.newFile("people.csv").toPath();
             Files.write(source, List.of("id", "a", "b", "c", "d"));
             Path mapping = this.folder.newFile("people.json").toPath();
-            writePersonCsvMapping(mapping, source);
+            writePersonFileMapping(mapping, source, Compression.NONE);
 
-            LoadOptions options = finiteCsvOptions(server, mapping);
-            this.loadCsv(options);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            this.loadFile(options);
             Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
             InputProgress firstCheckpoint = LoadProgress.parse(options).get("people");
 
             options.maxReadLines = -1;
-            this.loadCsv(options);
+            this.loadFile(options);
             Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
             Assert.assertNotNull(firstCheckpoint);
             Assert.assertTrue(firstCheckpoint.loadedItems().isEmpty());
@@ -978,15 +990,15 @@ public class LoadContextTest {
                             "edges", List.of(Map.of("label", "knows", "source", List.of("src"),
                                                     "target", List.of("dst"), "ignored", List.of("id"))))))));
 
-            LoadOptions options = finiteCsvOptions(server, mapping);
+            LoadOptions options = finiteFileOptions(server, mapping);
             options.checkVertex = true;
-            this.loadCsv(options);
+            this.loadFile(options);
             Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
             Assert.assertTrue(server.submittedEdgeIds.isEmpty());
             InputProgress firstCheckpoint = LoadProgress.parse(options).get("mixed");
 
             options.maxReadLines = -1;
-            this.loadCsv(options);
+            this.loadFile(options);
             Assert.assertEquals(List.of("a->a", "b->a", "c->a", "d->a"), List.copyOf(server.submittedEdgeIds));
             Assert.assertNull(firstCheckpoint);
         }
@@ -999,8 +1011,8 @@ public class LoadContextTest {
             Path source = this.folder.newFile("rejected.csv").toPath();
             Files.write(source, List.of("id", "a", "b", "c"));
             Path mapping = this.folder.newFile("rejected.json").toPath();
-            writePersonCsvMapping(mapping, source);
-            LoadOptions options = finiteCsvOptions(server, mapping);
+            writePersonFileMapping(mapping, source, Compression.NONE);
+            LoadOptions options = finiteFileOptions(server, mapping);
             options.retryTimes = 0;
             options.batchFailureFallback = false;
             HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
@@ -1014,14 +1026,65 @@ public class LoadContextTest {
         }
     }
 
-    private static void writePersonCsvMapping(Path mapping, Path source) throws IOException {
+    @Test
+    public void testFiniteOrcDoesNotKeepPartialCheckpoint() throws Exception {
+        Path source = this.folder.getRoot().toPath().resolve("people.orc");
+        OrcFile.WriterOptions writerOptions = OrcFile.writerOptions(new Configuration())
+                .inspector(TypeInfoUtils.getStandardJavaObjectInspectorFromTypeInfo(
+                        TypeInfoUtils.getTypeInfoFromTypeString("struct<id:string>")));
+        try (Writer writer = OrcFile.createWriter(new org.apache.hadoop.fs.Path(source.toUri()), writerOptions)) {
+            for (String id : List.of("a", "b", "c")) {
+                writer.addRow(List.of(id));
+            }
+        }
+
+        this.assertColumnarCheckpointDiscarded(source, Compression.ORC);
+    }
+
+    @Test
+    public void testFiniteParquetDoesNotKeepPartialCheckpoint() throws Exception {
+        Path source = this.folder.getRoot().toPath().resolve("people.parquet");
+        Configuration conf = new Configuration();
+        conf.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");
+        MessageType schema = MessageTypeParser.parseMessageType("message person { required binary id (UTF8); }");
+        SimpleGroupFactory rows = new SimpleGroupFactory(schema);
+        try (ParquetWriter<Group> writer = ExampleParquetWriter
+                .builder(new org.apache.hadoop.fs.Path(source.toUri()))
+                .withConf(conf).withType(schema).withCompressionCodec(CompressionCodecName.SNAPPY).build()) {
+            for (String id : List.of("a", "b", "c")) {
+                writer.write(rows.newGroup().append("id", id));
+            }
+        }
+
+        this.assertColumnarCheckpointDiscarded(source, Compression.PARQUET);
+    }
+
+    private void assertColumnarCheckpointDiscarded(Path source, Compression compression) throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.folder.newFile("people.json").toPath();
+            writePersonFileMapping(mapping, source, compression);
+            LoadOptions options = finiteFileOptions(server, mapping);
+
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            Assert.assertNull(LoadProgress.parse(options).get("people"));
+
+            options.maxReadLines = -1;
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b", "a", "b", "c"), List.copyOf(server.submittedVertexIds));
+        }
+    }
+
+    private static void writePersonFileMapping(Path mapping, Path source, Compression compression)
+                                               throws IOException {
         Files.writeString(mapping, JsonUtil.toJson(Map.of(
                 "version", "2.0", "structs", List.of(Map.of(
-                        "id", "people", "input", Map.of("type", "FILE", "path", source.toString()),
+                        "id", "people", "input", Map.of("type", "FILE", "path", source.toString(),
+                                                       "format", "CSV", "compression", compression.name()),
                         "vertices", List.of(Map.of("label", "person", "id", "id")))))));
     }
 
-    private static LoadOptions finiteCsvOptions(ModeServer server, Path mapping) {
+    private static LoadOptions finiteFileOptions(ModeServer server, Path mapping) {
         LoadOptions options = new LoadOptions();
         options.host = "127.0.0.1";
         options.port = server.server.getAddress().getPort();
@@ -1036,7 +1099,7 @@ public class LoadContextTest {
         return options;
     }
 
-    private void loadCsv(LoadOptions options) {
+    private void loadFile(LoadOptions options) {
         HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
         try {
             Assert.assertTrue(loader.load());
