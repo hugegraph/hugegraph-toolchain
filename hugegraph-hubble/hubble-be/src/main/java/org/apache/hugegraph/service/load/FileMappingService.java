@@ -242,20 +242,36 @@ public class FileMappingService {
 
     public long projectedPartSize(Path directory, String fileName,
                                   int index, long chunkSize) {
+        return this.uploadPartSizes(directory, fileName, index, chunkSize).projected();
+    }
+
+    public UploadPartSizes uploadPartSizes(Path directory, String fileName,
+                                          int index, long chunkSize) {
         if (Files.notExists(directory) || Files.isRegularFile(directory)) {
-            return chunkSize;
+            return new UploadPartSizes(0L, chunkSize);
         }
         try {
-            long projected = chunkSize;
+            long staged = 0L;
+            long replaced = 0L;
             for (UploadPart part : this.readParts(directory, fileName)) {
-                if (part.index() != index) {
-                    projected = Math.addExact(projected, part.size());
+                staged = Math.addExact(staged, part.size());
+                if (part.index() == index) {
+                    replaced = part.size();
                 }
             }
-            return projected;
+            // A completed output can survive with its staging row after metadata rolls back.
+            Path merged = directory.resolve(fileName).normalize();
+            long current = staged;
+            if (directory.equals(merged.getParent()) && Files.isRegularFile(merged, LinkOption.NOFOLLOW_LINKS)) {
+                current = Math.max(current, Files.size(merged));
+            }
+            return new UploadPartSizes(current, Math.addExact(staged - replaced, chunkSize));
         } catch (IOException | ArithmeticException e) {
             throw new InternalException("load.upload.merge-file.failed", e);
         }
+    }
+
+    public record UploadPartSizes(long current, long projected) {
     }
 
     public FileUploadResult uploadFile(MultipartFile srcFile, String fileName,

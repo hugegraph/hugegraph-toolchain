@@ -1042,6 +1042,86 @@ public class JobAdmissionIntegrationTest {
     }
 
     @Test
+    public void testFailedReplacementDoesNotDependOnQuotaRestoreWrite() throws Exception {
+        JobManager job = this.seedJob();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(20L);
+        FileUploadController upload = this.uploadController();
+        String name = "pending.csv";
+        String sibling = "other.csv";
+        var tokens = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name, sibling));
+        upload.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, 12L, tokens.get(name), 2, 0);
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        var writing = new CountDownLatch(1);
+        var failWrite = new CountDownLatch(1);
+        var other = new MockMultipartFile("file", sibling, "text/csv", "other\n".getBytes());
+        var interrupted = new MockMultipartFile("file", name, "text/csv", new byte[18]) {
+            @Override
+            public void transferTo(File destination) throws IOException {
+                writing.countDown();
+                await(failWrite);
+                throw new IOException("Interrupted upload");
+            }
+        };
+        ExecutorService request = Executors.newSingleThreadExecutor();
+        try {
+            var result = request.submit(() ->
+                    upload.upload("DEFAULT", "hugegraph", job.getId(), interrupted, name, 18L,
+                                  tokens.get(name), 2, 0));
+            Assert.assertTrue(writing.await(5L, TimeUnit.SECONDS));
+            Throwable quota = Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+                    upload.upload("DEFAULT", "hugegraph", job.getId(), other, sibling, null,
+                                  tokens.get(sibling), 1, 0));
+            Assert.assertEquals("load.upload.file.exceed-total-size", quota.getMessage());
+            this.jdbc.execute("ALTER TABLE file_mapping ADD CONSTRAINT reject_quota_restore " +
+                              "CHECK (id <> " + pending.getId() + " OR total_size <> 12) NOCHECK");
+            try {
+                failWrite.countDown();
+                Assert.assertEquals(FileUploadResult.Status.FAILURE, result.get(5L, TimeUnit.SECONDS).getStatus());
+            } finally {
+                this.jdbc.execute("ALTER TABLE file_mapping DROP CONSTRAINT reject_quota_restore");
+            }
+        } finally {
+            failWrite.countDown();
+            stop(request);
+        }
+        Assert.assertEquals(12L, this.mappings.get(pending.getId()).getTotalSize());
+        Assert.assertEquals("name\nperson\n", Files.readString(Path.of(pending.getPath()).resolve(name + "-0")));
+        Assert.assertEquals(FileUploadResult.Status.SUCCESS,
+                upload.upload("DEFAULT", "hugegraph", job.getId(), other, sibling, null,
+                              tokens.get(sibling), 1, 0).getStatus());
+    }
+
+    @Test
+    public void testSiblingQuotaCountsPublishedBytesWithStaleMetadata() throws Exception {
+        JobManager job = this.seedJob();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(20L);
+        FileUploadController upload = this.uploadController();
+        String name = "pending.csv";
+        String sibling = "other.csv";
+        var tokens = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name, sibling));
+        upload.upload("DEFAULT", "hugegraph", job.getId(), this.file(name), name, 12L, tokens.get(name), 2, 0);
+        var larger = new MockMultipartFile("file", name, "text/csv", "123456789012345678".getBytes());
+        upload.upload("DEFAULT", "hugegraph", job.getId(), larger, name, null, tokens.get(name), 2, 0);
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(18L, pending.getTotalSize());
+        // Model a reopened store that retained the old row while the published file survived.
+        this.jdbc.update("UPDATE file_mapping SET total_size = 12 WHERE id = ?", pending.getId());
+        FileUploadController restarted = this.uploadController();
+        var other = new MockMultipartFile("file", sibling, "text/csv", "other\n".getBytes());
+        Throwable quota = Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+                restarted.upload("DEFAULT", "hugegraph", job.getId(), other, sibling, null,
+                                 tokens.get(sibling), 1, 0));
+        Assert.assertEquals("load.upload.file.exceed-total-size", quota.getMessage());
+
+        Path directory = Path.of(pending.getPath());
+        Files.move(directory.resolve(name + "-0"), directory.resolve(name));
+        Throwable afterMerge = Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+                restarted.upload("DEFAULT", "hugegraph", job.getId(), other, sibling, null,
+                                 tokens.get(sibling), 1, 0));
+        Assert.assertEquals("load.upload.file.exceed-total-size", afterMerge.getMessage());
+    }
+
+    @Test
     public void testFailedReplacementReleasesQuotaForAnotherFile() throws Exception {
         JobManager job = this.seedJob();
         Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(20L);

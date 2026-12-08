@@ -156,7 +156,7 @@ public class FileUploadControllerTest {
         Assert.assertEquals("data.csv", mapping.getName());
         Assert.assertEquals(uploadPath.toString(), mapping.getPath());
         Assert.assertFalse(Files.exists(uploadPath));
-        Assert.assertEquals(10L, mapping.getTotalSize());
+        Assert.assertEquals(0L, mapping.getTotalSize());
         Assert.assertEquals(FileMappingStatus.UPLOADING,
                             mapping.getFileStatus());
 
@@ -196,7 +196,7 @@ public class FileUploadControllerTest {
     }
 
     @Test
-    public void testReserveUploadQuotaUpdatesExistingUploadingMapping()
+    public void testReserveUploadQuotaRetainsCommittedSizeForExistingMapping()
            throws Exception {
         FileUploadController controller = this.controller("csv");
         FileMappingService service = Mockito.mock(FileMappingService.class);
@@ -208,6 +208,9 @@ public class FileUploadControllerTest {
         JobManagerService jobService = Mockito.mock(JobManagerService.class);
         JobManager job = JobManager.builder().id(1).jobSize(20L).build();
         Path registeredPath = uploadRoot.resolve("registered-upload");
+        Mockito.when(service.uploadPartSizes(Mockito.any(Path.class), Mockito.eq("data.csv"),
+                                            Mockito.eq(-1), Mockito.eq(0L)))
+               .thenReturn(new FileMappingService.UploadPartSizes(0L, 0L));
         FileMapping existing = new FileMapping("DEFAULT", "hugegraph",
                                                "data.csv",
                                                registeredPath.toString());
@@ -234,10 +237,10 @@ public class FileUploadControllerTest {
         Assert.assertEquals(registeredPath.toString(), mapping.getPath());
         Assert.assertTrue(Files.isDirectory(registeredPath));
         Assert.assertFalse(Files.exists(uploadPath));
-        Assert.assertEquals(10L, mapping.getTotalSize());
+        Assert.assertEquals(5L, mapping.getTotalSize());
         Assert.assertEquals(FileMappingStatus.UPLOADING,
                             mapping.getFileStatus());
-        Mockito.verify(service).update(existing);
+        Mockito.verify(service, Mockito.never()).update(existing);
         Mockito.verify(service, Mockito.never()).saveFreshUpload(Mockito.any());
     }
 
@@ -305,7 +308,7 @@ public class FileUploadControllerTest {
         Assert.assertThrows(ExternalException.class, () ->
                 this.reserveUploadQuota(controller, "DEFAULT", "hugegraph", 1,
                                         "data.csv", uploadPath.toString(), 10L));
-        Assert.assertEquals(10L, mappings.get(1).getTotalSize());
+        Assert.assertEquals(0L, mappings.get(1).getTotalSize());
     }
 
     @Test
