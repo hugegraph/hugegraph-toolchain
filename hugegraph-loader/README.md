@@ -134,8 +134,9 @@ Kafka retention removes an existing committed position, Loader stops and reports
 Check for missing data before choosing a new consumer group or resetting its offsets.
 
 When `--check-vertex` runs vertex and edge imports in separate phases, give those phases distinct
-consumer groups if they read the same Kafka cluster and topic. Loader detects a shared broker
-address in the bootstrap lists, but different address aliases can point to the same cluster.
+consumer groups if they read the same Kafka cluster and topic. The startup check compares the
+configured bootstrap addresses. Two disjoint broker lists or different address aliases can still
+refer to the same cluster.
 
 #### Arguments from a file
 
