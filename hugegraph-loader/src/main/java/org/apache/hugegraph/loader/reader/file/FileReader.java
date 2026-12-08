@@ -141,9 +141,15 @@ public abstract class FileReader extends AbstractReader {
         this.newProgress.confirmOffset();
     }
 
+    /**
+     * Checks for EOF or trailing ignored lines before closing this reader.
+     * This terminal probe may consume the underlying stream without advancing the checkpoint.
+     * Returns false if the bounded probe cannot establish EOF.
+     */
     public boolean atEndOfReadable() {
         return this.readable != null && this.nextLine == null &&
-               (this.readableExhausted || this.fetcher != null && this.fetcher.atEndOfStream());
+               (this.readableExhausted ||
+                this.fetcher != null && this.fetcher.atEndOfStream(this.readable.path().getName()));
     }
 
     @Override

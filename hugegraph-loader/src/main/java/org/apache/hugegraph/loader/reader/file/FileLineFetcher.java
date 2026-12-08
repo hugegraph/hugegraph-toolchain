@@ -62,6 +62,7 @@ public class FileLineFetcher extends LineFetcher {
     private static final long BUF_SIZE = 4 * MB;
 
     private static final int FIRST_LINE_OFFSET = 1;
+    private static final int EOF_PROBE_MAX_CHARS = 64 * 1024;
 
     private BufferedReader reader;
     private final LineParser parser;
@@ -192,18 +193,36 @@ public class FileLineFetcher extends LineFetcher {
     }
 
     // Called only after the read cap, when this reader will close without reading more records.
-    boolean atEndOfStream() {
+    boolean atEndOfStream(String fileName) {
         if (this.reader == null) {
             return false;
         }
         try {
-            String rawLine;
-            while ((rawLine = this.reader.readLine()) != null) {
-                if (!this.needSkipLine(rawLine)) {
-                    return false;
+            StringBuilder line = new StringBuilder();
+            boolean afterCarriageReturn = false;
+            for (int i = 0; i < EOF_PROBE_MAX_CHARS; i++) {
+                int character = this.reader.read();
+                if (character == -1) {
+                    return line.length() == 0 || this.needSkipLine(line.toString());
+                }
+                if (character == '\n' && afterCarriageReturn) {
+                    afterCarriageReturn = false;
+                    continue;
+                }
+                afterCarriageReturn = character == '\r';
+                if (character == '\n' || afterCarriageReturn) {
+                    if (!this.needSkipLine(line.toString())) {
+                        return false;
+                    }
+                    line.setLength(0);
+                } else {
+                    line.append((char) character);
                 }
             }
-            return true;
+            LOG.warn("EOF unconfirmed for '{}' after {} characters of lookahead. " +
+                     "Verify graph totals before rerunning a load with SUM aggregation.",
+                     fileName, EOF_PROBE_MAX_CHARS);
+            return false;
         } catch (IOException e) {
             LOG.debug("Unable to check end of stream without advancing file progress", e);
             return false;

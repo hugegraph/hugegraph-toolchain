@@ -113,6 +113,15 @@ sh bin/hugegraph-loader.sh -g hugegraph -f example/file/struct.json -s example/f
 
 More details is in the [doc](https://hugegraph.apache.org/docs/quickstart/hugegraph-loader/)
 
+#### Local file checkpoints at the read limit
+
+In incremental mode, when `--max-read-lines` is reached, Loader looks ahead up to 65,536 decoded
+characters to check whether a local text file ends with only configured skipped lines. If the
+lookahead budget runs out, Loader logs a warning and leaves the file unfinished. A later run can
+read previously written rows again when the file has no saved partial checkpoint. This also applies
+to a single compressed text file. For non-idempotent writes such as `SUM`, verify the graph totals
+before rerunning the load.
+
 #### Kafka offsets
 
 Loader commits Kafka offsets after all graph writes for the fetched records succeed, including any

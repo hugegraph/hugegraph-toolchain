@@ -1378,7 +1378,8 @@ public class LoadContextTest {
     @Test
     public void testGzipCsvCustomIgnoredTailDoesNotStallNextFile() throws Exception {
         this.assertIgnoredTailDoesNotStall(Compression.GZIP, "@ignore.*",
-                                           List.of("@ignore short", "@ignore " + "x".repeat(8192)));
+                                           List.of("@ignore short\r\n@ignore second",
+                                                   "@ignore " + "x".repeat(8192)));
     }
 
     private void assertIgnoredTailDoesNotStall(Compression compression, String regex, List<String> tail)
@@ -1434,6 +1435,28 @@ public class LoadContextTest {
             InputProgress progress = LoadProgress.parse(options).get("people");
             Assert.assertTrue(progress.loadedItems().isEmpty());
             Assert.assertEquals(3L, progress.loadingItem("ignored-then-malformed.csv").offset());
+        }
+    }
+
+    @Test
+    public void testIgnoredTailProbeStopsAtGzipLookaheadLimit() throws Exception {
+        Path source = this.folder.newFile("oversized-tail.csv.gz").toPath();
+        writeCsv(source, List.of("id", "a", "b", "@ignore " + "x".repeat(2 * 1024 * 1024)),
+                 Compression.GZIP);
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.folder.newFile("oversized-tail-mapping.json").toPath();
+            writePersonFileMapping(mapping, source, Compression.GZIP, "@ignore.*");
+            LoadOptions options = finiteFileOptions(server, mapping);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            try {
+                Assert.assertTrue(loader.load());
+                Assert.assertEquals(2L, loader.context().summary().totalReadLines());
+            } finally {
+                loader.shutdown();
+            }
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            // The unfinished GZIP file has no durable partial cursor on this path.
+            Assert.assertNull(LoadProgress.parse(options).get("people"));
         }
     }
 
