@@ -81,6 +81,7 @@ import okhttp3.HttpUrl;
  */
 public final class LoadProgress {
 
+    private static final String STAGING_DIRECTORY = ".loader-checkpoint-staging";
     private static final Pattern GENERATED_CHECKPOINT =
             Pattern.compile(Constants.LOAD_PROGRESS + "_[0-9]{8}-[0-9]{6}");
     private static final ObjectMapper BINDING_MAPPER = JsonMapper.builder()
@@ -213,6 +214,20 @@ public final class LoadProgress {
         } catch (IOException e) {
             throw new LoadException("Failed to identify Loader checkpoint '%s'", e, file);
         }
+    }
+
+    public static boolean isStagingDirectory(Path path) {
+        return STAGING_DIRECTORY.equals(path.getFileName().toString()) &&
+               Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS);
+    }
+
+    static Path stageCheckpoint(Path destination, String prefix) throws IOException {
+        Path directory = destination.toAbsolutePath().getParent().resolve(STAGING_DIRECTORY);
+        Files.createDirectories(directory);
+        if (!isStagingDirectory(directory)) {
+            throw new IOException("Invalid Loader checkpoint staging directory " + directory);
+        }
+        return Files.createTempFile(directory, prefix, ".tmp");
     }
 
     public void write(LoadContext context) throws IOException {

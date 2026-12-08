@@ -98,6 +98,10 @@ public class LocalFileReader extends FileReader {
                                         "path '%s'", file);
             }
             for (File subFile : subFiles) {
+                if (this.sharedProgressDirectory && LoadProgress.isStagingDirectory(subFile.toPath())) {
+                    // The new internal directory never occupies a file range slot.
+                    continue;
+                }
                 if (filter.reserved(subFile.getName())) {
                     files.add(new LocalFile(subFile));
                 }

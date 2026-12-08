@@ -102,7 +102,7 @@ public final class IncrementalRunGuard {
 
     static void publish(Path checkpoint, byte[] contents) throws IOException {
         Path directory = checkpoint.toAbsolutePath().getParent();
-        Path temporary = Files.createTempFile(directory, ".checkpoint-", ".tmp");
+        Path temporary = LoadProgress.stageCheckpoint(checkpoint, ".checkpoint-");
         try {
             try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
                 ByteBuffer buffer = ByteBuffer.wrap(contents);
