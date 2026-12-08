@@ -202,10 +202,8 @@ public class FileUploadController extends BaseController {
                         this.checkFileSizeLimit(size, currentJob.getJobSize(), reservedUploadingSize);
                     });
                     if (merged == null) {
-                        if (reserved.estimatedFirstPart()) {
-                            // A fresh upload directory holds only this successfully published part.
-                            mapping.setTotalSize(result.getSize());
-                        }
+                        mapping.setUploadSizeFloor(reserved.declaredSize());
+                        mapping.setTotalSize(reserved.publishedSize());
                         this.service.update(mapping);
                         return result;
                     }
@@ -438,8 +436,8 @@ public class FileUploadController extends BaseController {
 
         FileMapping mapping = this.service.get(graphSpace, graph, jobId,
                                                fileName);
-        Ex.check(mapping == null ||
-                 mapping.getFileStatus() == FileMappingStatus.UPLOADING,
+        Ex.check(mapping == null || (mapping.getFileStatus() == FileMappingStatus.UPLOADING &&
+                                     Objects.equals(mapping.getName(), fileName)),
                  "load.upload.file.existed", fileName);
 
         Path uploadPath = Path.of(mapping == null ? filePath : mapping.getPath());
@@ -447,10 +445,20 @@ public class FileUploadController extends BaseController {
         Path directory = this.service.requirePathUnderUploadRoot(uploadPath.toString()).toPath();
         long projected = mapping == null ? chunkSize :
                          this.service.projectedPartSize(directory, fileName, index, chunkSize);
-        long reservedFileSize = Math.max(projected,
-                                         this.resolveReservedFileSize(mapping, fileSize, total, index, chunkSize));
-        Integer mappingId = mapping == null ? null : mapping.getId();
-        long previousSize = mapping == null ? 0L : mapping.getTotalSize();
+        Ex.check(fileSize == null || fileSize > 0L, "load.upload.file.cannot-be-empty");
+        boolean fresh = mapping == null;
+        long previousSize = fresh ? 0L : mapping.getTotalSize();
+        // Legacy rows do not distinguish a declaration from staged bytes.
+        long previousFloor = !fresh && mapping.getUploadSizeFloor() != null ?
+                             mapping.getUploadSizeFloor() : previousSize;
+        long declaredSize = fileSize != null && total > 1 ? Math.max(previousFloor, fileSize) : previousFloor;
+        long publishedSize = Math.max(projected, declaredSize);
+        long reservedFileSize = Math.max(previousSize, publishedSize);
+        if (fresh && fileSize == null && total > 1) {
+            Ex.check(index == 0, "load.upload.file.size.missing-before-reserve");
+            reservedFileSize = Math.max(reservedFileSize, this.estimateChunkedFileSizeUpperBound(chunkSize, total));
+        }
+        Integer mappingId = fresh ? null : mapping.getId();
         long reservedUploadingSize = this.sumReservedUploadingSize(jobId,
                                                                    mappingId);
         this.checkFileSizeLimit(reservedFileSize, currentJob.getJobSize(),
@@ -461,16 +469,18 @@ public class FileUploadController extends BaseController {
             mapping = new FileMapping(graphSpace, graph, fileName, uploadPath.toString());
             mapping.setJobId(jobId);
             this.fillUploadingReservation(mapping, reservedFileSize);
+            mapping.setUploadSizeFloor(previousFloor);
             this.service.saveFreshUpload(mapping);
-            return new UploadReservation(mapping, previousSize, fileSize == null && total > 1);
+            return new UploadReservation(mapping, previousSize, publishedSize, declaredSize);
         }
 
         // Existing registrations, including legacy ones, continue using their saved path.
         boolean createdDirectory = this.ensureUploadDirectory(directory, fileName);
         try {
             this.fillUploadingReservation(mapping, reservedFileSize);
+            mapping.setUploadSizeFloor(previousFloor);
             this.service.update(mapping);
-            return new UploadReservation(mapping, previousSize, false);
+            return new UploadReservation(mapping, previousSize, publishedSize, declaredSize);
         } catch (RuntimeException | Error failure) {
             if (createdDirectory) {
                 this.removeUnusedUploadDirectory(directory, failure);
@@ -490,7 +500,8 @@ public class FileUploadController extends BaseController {
         }
     }
 
-    private record UploadReservation(FileMapping mapping, long previousSize, boolean estimatedFirstPart) {
+    private record UploadReservation(FileMapping mapping, long previousSize, long publishedSize,
+                                     long declaredSize) {
     }
 
     private void checkLegacyUploadPath(int jobId, String fileName, Path legacyPath) {
@@ -559,23 +570,6 @@ public class FileUploadController extends BaseController {
                  reservedUploadingSize <= totalFileSizeLimit - currentJobSize - fileSize,
                  "load.upload.file.exceed-total-size",
                  FileUtils.byteCountToDisplaySize(totalFileSizeLimit));
-    }
-
-    private long resolveReservedFileSize(FileMapping mapping, Long fileSize,
-                                         int total, int index, long chunkSize) {
-        Ex.check(fileSize == null || fileSize > 0L, "load.upload.file.cannot-be-empty");
-        long reservedFileSize = mapping == null ? 0L : mapping.getTotalSize();
-        if (total == 1) {
-            return Math.max(reservedFileSize, chunkSize);
-        }
-        if (fileSize != null) {
-            return Math.max(reservedFileSize, fileSize);
-        }
-        if (mapping != null) {
-            return reservedFileSize;
-        }
-        Ex.check(index == 0, "load.upload.file.size.missing-before-reserve");
-        return this.estimateChunkedFileSizeUpperBound(chunkSize, total);
     }
 
     private void fillUploadingReservation(FileMapping mapping,
