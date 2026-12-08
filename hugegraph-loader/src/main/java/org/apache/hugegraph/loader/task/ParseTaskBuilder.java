@@ -76,18 +76,23 @@ public final class ParseTaskBuilder {
     }
 
     public List<ParseTask> build(List<Line> lines) {
+        return this.build(lines, () -> {});
+    }
+
+    public List<ParseTask> build(List<Line> lines, Runnable onParseFailure) {
         List<ParseTask> tasks = new ArrayList<>(this.builders.size());
         for (ElementBuilder builder : this.builders) {
             if (builder.mapping().skip()) {
                 continue;
             }
             // Iterate mappings(vertex/edge label) one by one
-            tasks.add(this.buildTask(builder, lines));
+            tasks.add(this.buildTask(builder, lines, onParseFailure));
         }
         return tasks;
     }
 
-    private ParseTask buildTask(ElementBuilder builder, List<Line> lines) {
+    private ParseTask buildTask(ElementBuilder builder, List<Line> lines,
+                                Runnable onParseFailure) {
         final LoadMetrics metrics = this.context.summary().metrics(this.struct);
         final int batchSize = this.context.options().batchSize;
         final ElementMapping mapping = builder.mapping();
@@ -120,6 +125,7 @@ public final class ParseTaskBuilder {
                         }
                     }
                 } catch (IllegalArgumentException e) {
+                    onParseFailure.run();
                     metrics.increaseParseFailure(mapping);
                     ParseException pe = new ParseException(line.rawLine(), e);
                     this.handleParseFailure(mapping, pe);

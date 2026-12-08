@@ -21,23 +21,43 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.zip.CRC32;
+import java.util.zip.GZIPInputStream;
 
+import org.apache.hadoop.fs.FSDataInputStream;
+import org.apache.hadoop.fs.FileChecksum;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.MD5MD5CRC32GzipFileChecksum;
+import org.apache.hadoop.fs.RawLocalFileSystem;
+import org.apache.hadoop.io.MD5Hash;
 import org.apache.hugegraph.driver.GraphsManager;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.driver.HugeClientBuilder;
@@ -45,6 +65,7 @@ import org.apache.hugegraph.exception.ServerException;
 import org.apache.hugegraph.exception.InvalidResponseException;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.builder.SchemaCache;
+import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.constant.ElemType;
 import org.apache.hugegraph.loader.exception.InsertException;
 import org.apache.hugegraph.loader.exception.LoadException;
@@ -56,7 +77,12 @@ import org.apache.hugegraph.loader.failure.FailWriter;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
+import org.apache.hugegraph.loader.progress.AcknowledgedFileProgress;
+import org.apache.hugegraph.loader.progress.FileItemProgress;
+import org.apache.hugegraph.loader.progress.InputItemProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
+import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.reader.file.LocalFileReader;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
 import org.apache.hugegraph.structure.LoadingModeOwner;
@@ -914,6 +940,497 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testHdfsLegacyPreflightRejectsBeforeGraphSetup() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            for (boolean trust : new boolean[]{false, true}) {
+                LoadOptions options = this.legacyDirectoryOptions(server, false);
+                options.trustLegacyHdfsFile = trust;
+                options.checkVertex = true;
+                options.startFile = 5;
+                Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+                String saved = Files.readString(checkpoint);
+                HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+                Assert.assertThrows(LoadException.class, loader::load, error -> {
+                    Assert.assertContains("Legacy HDFS checkpoint for 'hdfs-edges'", error.getMessage());
+                    Assert.assertFalse(error.toString().contains("private-fixture-key"));
+                });
+                Assert.assertThrows(LoadException.class, loader::shutdown);
+
+                Assert.assertEquals(0, server.modeReads);
+                Assert.assertEquals(0, server.mutations);
+                Assert.assertFalse(Files.exists(Path.of(LoadProgress.format(options, loader.context().timestamp()))));
+                Assert.assertEquals(saved, Files.readString(checkpoint));
+            }
+        }
+    }
+
+    @Test
+    public void testSkippingHdfsInputKeepsItsLegacyCheckpoint() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, true);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file), true);
+            try {
+                Assert.assertTrue(loader.load());
+            } finally {
+                loader.shutdown();
+            }
+
+            LoadProgress saved = LoadProgress.parse(options);
+            Assert.assertEquals(2L, saved.get("hdfs-edges").loadedItem("private-fixture-key.csv").offset());
+            Assert.assertTrue(Files.exists(Path.of(LoadProgress.format(options, loader.context().timestamp()))));
+        }
+    }
+
+    @Test
+    public void testShutdownDuringHdfsReadPreservesPreviousCheckpoint() throws Exception {
+        this.assertCheckpointWhileHdfsReadIsBlocked(true);
+    }
+
+    @Test
+    public void testShutdownDuringFirstHdfsReadCanWriteCheckpoint() throws Exception {
+        this.assertCheckpointWhileHdfsReadIsBlocked(false);
+    }
+
+    @Test
+    public void testFailedReaderSignalsContextBeforeTheCoordinatorJoins() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, false);
+            LoadMapping mapping = LoadMapping.of(options.file);
+            HugeGraphLoader loader = new HugeGraphLoader(options, mapping, true);
+            ExecutorService loading = Executors.newSingleThreadExecutor();
+            CountDownLatch closeEntered = new CountDownLatch(1);
+            CountDownLatch releaseClose = new CountDownLatch(1);
+            LoadException failure = new LoadException("Test reader failed");
+            try {
+                loader.context().summary().initMetrics(mapping);
+                InputStruct local = new InputStruct(List.of(), List.of());
+                local.id("acknowledged-file");
+                local.input(new FileSource());
+                AcknowledgedFileProgress progress = new AcknowledgedFileProgress(local);
+                progress.track(new FileItemProgress("local.csv", 1L, "crc", 2L), false,
+                               List.of(CompletableFuture.completedFuture(true)));
+                Assert.assertNotNull(progress.snapshot());
+                @SuppressWarnings("unchecked")
+                Queue<AcknowledgedFileProgress> tracked =
+                        (Queue<AcknowledgedFileProgress>) field(loader, "acknowledgedFiles");
+                tracked.add(progress);
+                InputReader reader = new LocalFileReader(new FileSource()) {
+                    @Override
+                    public boolean hasNext() {
+                        throw failure;
+                    }
+
+                    @Override
+                    public void close() {
+                        closeEntered.countDown();
+                        try {
+                            Assert.assertTrue(releaseClose.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                };
+                Method start = HugeGraphLoader.class.getDeclaredMethod("asyncLoadStruct", InputStruct.class,
+                                                                      InputReader.class, ExecutorService.class);
+                start.setAccessible(true);
+                Future<?> load = (Future<?>) start.invoke(loader, mapping.structs().get(0), reader, loading);
+
+                Assert.assertTrue(closeEntered.await(5, TimeUnit.SECONDS));
+                Assert.assertFalse(load.isDone());
+                Assert.assertSame(failure, Assert.assertThrows(LoadException.class, loader.context()::throwIfFailed));
+                Assert.assertSame(failure, Assert.assertThrows(LoadException.class, loader::shutdown));
+                Path replacement = Path.of(LoadProgress.format(options, loader.context().timestamp()));
+                Assert.assertFalse(Files.exists(replacement));
+                releaseClose.countDown();
+                Assert.assertSame(failure, Assert.assertThrows(ExecutionException.class,
+                                                               () -> load.get(5, TimeUnit.SECONDS)).getCause());
+            } finally {
+                releaseClose.countDown();
+                loading.shutdownNow();
+                try {
+                    loader.shutdown();
+                } catch (LoadException caught) {
+                    Assert.assertSame(failure, caught);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testShutdownRetainsAcknowledgedLocalVerticesAndPreviousHdfsEdges() throws Exception {
+        this.assertMixedSourceShutdown(false);
+    }
+
+    @Test
+    public void testShutdownDoesNotSkipRejectedLocalVertexBeforeAcknowledgedVertex() throws Exception {
+        this.assertMixedSourceShutdown(true);
+    }
+
+    private void assertMixedSourceShutdown(boolean rejectEarlierVertex) throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.qualifiedHdfsDirectoryOptions(server, true);
+            options.checkVertex = true;
+            options.batchSize = 1;
+            options.retryTimes = 0;
+            Path mappingFile = Path.of(options.file);
+            Path input = mappingFile.resolveSibling("empty-hdfs");
+            Files.writeString(input.resolve("blocked.csv"), "src,dst\n");
+            Path vertices = Files.createDirectory(mappingFile.resolveSibling("local-vertices"));
+            Path first = Files.writeString(vertices.resolve("first.csv"), rejectEarlierVertex ?
+                                           "id\nv1\nv2\nv3\n" : "id\nv1\nv2\n");
+            String vertexMapping = """
+                    {"id":"local-vertices","input":{"type":"FILE","path":%s,"header":["id"]},
+                     "vertices":[{"label":"person","id":"id"}]},
+                    """.formatted(JsonUtil.toJson(vertices.toString()));
+            Files.writeString(mappingFile, Files.readString(mappingFile)
+                                                .replace("\"structs\":[", "\"structs\":[\n" + vertexMapping));
+            LoadMapping mapping = LoadMapping.of(options.file);
+            LoadProgress previous = new LoadProgress();
+            FileItemProgress edge = new FileItemProgress("previous.csv", 123L, "fixture", 2L,
+                                                        input.resolve("previous.csv").toUri().toString());
+            previous.addStruct(mapping.struct("hdfs-edges")).addLoadingItem(edge.name(), edge);
+            if (rejectEarlierVertex) {
+                CRC32 crc = new CRC32();
+                crc.update(Files.readAllBytes(first));
+                FileItemProgress vertex = new FileItemProgress("first.csv", first.toFile().lastModified(),
+                                                              String.valueOf(crc.getValue()), 1L);
+                previous.addStruct(mapping.struct("local-vertices")).addLoadingItem(vertex.name(), vertex);
+                server.rejectedVertexId = "v2";
+            }
+            Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+            String previousCheckpoint = JsonUtil.toJson(previous);
+            Files.writeString(checkpoint, previousCheckpoint);
+
+            HugeGraphLoader loader = new HugeGraphLoader(options, mapping);
+            ExecutorService loading = Executors.newSingleThreadExecutor();
+            ExecutorService shutdown = Executors.newSingleThreadExecutor();
+            HdfsTestFileSystem.readerOpened = new CountDownLatch(1);
+            HdfsTestFileSystem.releaseReader = new CountDownLatch(1);
+            try {
+                Future<Boolean> load = loading.submit(loader::load);
+                Assert.assertTrue(HdfsTestFileSystem.readerOpened.await(10, TimeUnit.SECONDS));
+                List<String> acknowledged = rejectEarlierVertex ? List.of("v1", "v3") : List.of("v1", "v2");
+                Assert.assertEquals(acknowledged, server.insertedVertexIds.stream().sorted().toList());
+                if (rejectEarlierVertex) {
+                    Assert.assertEquals(List.of("v2", "v2"), server.rejectedVertexIds);
+                }
+                shutdown.submit(loader::shutdown).get(10, TimeUnit.SECONDS);
+
+                Assert.assertTrue(loader.context().closed());
+                Assert.assertFalse(load.isDone());
+                Path replacement = Path.of(LoadProgress.format(options, loader.context().timestamp()));
+                Assert.assertTrue(Files.exists(replacement));
+                LoadProgress saved = LoadProgress.read(replacement.toFile());
+                if (rejectEarlierVertex) {
+                    Assert.assertEquals(2L, saved.get("local-vertices").loadingItem("first.csv").offset());
+                    Assert.assertNull(saved.get("local-vertices").loadedItem("first.csv"));
+                } else {
+                    Assert.assertEquals(3L, saved.get("local-vertices").loadedItem("first.csv").offset());
+                }
+                Assert.assertEquals(JsonUtil.toJson(edge),
+                                    JsonUtil.toJson(saved.get("hdfs-edges").loadingItem(edge.name())));
+                Assert.assertEquals(previousCheckpoint, Files.readString(checkpoint));
+
+                HdfsTestFileSystem.releaseReader.countDown();
+                Assert.assertEquals(!rejectEarlierVertex, load.get(10, TimeUnit.SECONDS).booleanValue());
+            } finally {
+                HdfsTestFileSystem.releaseReader.countDown();
+                shutdown.shutdownNow();
+                loading.shutdownNow();
+                loader.shutdown();
+            }
+
+            if (rejectEarlierVertex) {
+                server.rejectedVertexId = null;
+            } else {
+                Files.writeString(vertices.resolve("second.csv"), "id\nv3\n");
+            }
+            HugeGraphLoader resume = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            try {
+                Assert.assertTrue(resume.load());
+            } finally {
+                resume.shutdown();
+            }
+            List<String> expected = rejectEarlierVertex ? List.of("v1", "v2", "v3", "v3") :
+                                                          List.of("v1", "v2", "v3");
+            Assert.assertEquals(expected, server.insertedVertexIds.stream().sorted().toList());
+        }
+    }
+
+    private void assertCheckpointWhileHdfsReadIsBlocked(boolean hasPreviousProgress) throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.qualifiedHdfsDirectoryOptions(server, true);
+            Path input = Path.of(options.file).resolveSibling("empty-hdfs");
+            Files.writeString(input.resolve("blocked.csv"), "src,dst\n");
+            Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+            String saved = Files.readString(checkpoint);
+            if (!hasPreviousProgress) {
+                Files.delete(checkpoint);
+            }
+
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            Thread hook = (Thread) field(loader, "shutdownHook");
+            ExecutorService loading = Executors.newSingleThreadExecutor();
+            ExecutorService shutdown = Executors.newSingleThreadExecutor();
+            HdfsTestFileSystem.readerOpened = new CountDownLatch(1);
+            HdfsTestFileSystem.releaseReader = new CountDownLatch(1);
+            try {
+                Future<Boolean> load = loading.submit(loader::load);
+                Assert.assertTrue(HdfsTestFileSystem.readerOpened.await(10, TimeUnit.SECONDS));
+                shutdown.submit(hook).get(10, TimeUnit.SECONDS);
+
+                Assert.assertTrue(loader.context().closed());
+                Assert.assertFalse(load.isDone());
+                Path newCheckpoint = Path.of(LoadProgress.format(options, loader.context().timestamp()));
+                Assert.assertEquals(!hasPreviousProgress, Files.exists(newCheckpoint));
+                if (hasPreviousProgress) {
+                    Assert.assertEquals(saved, Files.readString(checkpoint));
+                    Assert.assertEquals(2L, LoadProgress.parse(options).get("hdfs-edges")
+                                                       .loadedItem("private-fixture-key.csv").offset());
+                }
+
+                HdfsTestFileSystem.releaseReader.countDown();
+                Assert.assertTrue(load.get(10, TimeUnit.SECONDS));
+            } finally {
+                HdfsTestFileSystem.releaseReader.countDown();
+                shutdown.shutdownNow();
+                loading.shutdownNow();
+                loader.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void testCompletedHdfsRangeWritesSelectedAndRetainsUnvisitedProgress() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.qualifiedHdfsDirectoryOptions(server, false);
+            options.endFile = 1;
+            Path input = Path.of(options.file).resolveSibling("empty-hdfs");
+            Files.writeString(input.resolve("first.csv"), "src,dst\n");
+            Files.writeString(input.resolve("private-fixture-key.csv"), "src,dst\n");
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file), true);
+            try {
+                Assert.assertTrue(loader.load());
+            } finally {
+                loader.shutdown();
+            }
+
+            File checkpoint = new File(LoadProgress.format(options, loader.context().timestamp()));
+            LoadProgress saved = LoadProgress.read(checkpoint);
+            Assert.assertNotNull(saved.get("hdfs-edges").loadedItem("first.csv"));
+            Assert.assertEquals(2L, saved.get("hdfs-edges").loadedItem("private-fixture-key.csv").offset());
+        }
+    }
+
+    @Test
+    public void testFailureReplayPreservesHdfsCheckpointForIncrementalLoad() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.qualifiedHdfsDirectoryOptions(server, false);
+            Path mapping = Path.of(options.file);
+            Path input = mapping.resolveSibling("empty-hdfs");
+            Path original = Path.of(LoadProgress.format(options, "20000101-000000"));
+            Files.writeString(mapping, """
+                    {"version":"2.0","structs":[{
+                      "id":"hdfs-edges","input":{"type":"HDFS","path":%s,"core_site_path":%s,"header":["id"]},
+                      "vertices":[{"label":"person","id":"id"}]}]}
+                    """.formatted(JsonUtil.toJson(input.toString()),
+                                  JsonUtil.toJson(mapping.resolveSibling("core-site.xml").toString())));
+            Path failureDir = Files.createDirectory(original.getParent().resolve(Constants.FAILURE_DATA));
+            Files.writeString(failureDir.resolve("hdfs-edges" + Constants.FAILURE_SUFFIX), "id\nreplayed\n");
+
+            options.incrementalMode = false;
+            options.failureMode = true;
+            HugeGraphLoader replay = new HugeGraphLoader(options, LoadMapping.of(options.file), true);
+            try {
+                Assert.assertTrue(replay.load());
+            } finally {
+                replay.shutdown();
+            }
+            Assert.assertEquals(List.of("replayed"), server.insertedVertexIds);
+
+            options.failureMode = false;
+            options.incrementalMode = true;
+            InputItemProgress retained = LoadProgress.parse(options).get("hdfs-edges")
+                                                     .loadedItem("private-fixture-key.csv");
+            Files.writeString(input.resolve("next.csv"), "id\nresumed\n");
+            HugeGraphLoader resume = new HugeGraphLoader(options, LoadMapping.of(options.file), true);
+            try {
+                Assert.assertTrue(resume.load());
+            } finally {
+                resume.shutdown();
+            }
+            Assert.assertNotNull(retained);
+            Assert.assertEquals(2L, retained.offset());
+            Assert.assertEquals(List.of("replayed", "resumed"), server.insertedVertexIds);
+        }
+    }
+
+    @Test
+    public void testIncrementalClearRejectsEvenIfQualifiedHdfsInputIsSkipped() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, true);
+            options.clearAllData = true;
+            Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+            String saved = Files.readString(checkpoint).replace("\"offset\":2",
+                    "\"offset\":2,\"hdfs_file_uri\":\"hdfs://fixture/private-fixture-key.csv\"");
+            Files.writeString(checkpoint, saved);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+            Assert.assertThrows(LoadException.class, loader::load,
+                                error -> Assert.assertContains("Cannot use --clear-all-data", error.getMessage()));
+            Assert.assertThrows(LoadException.class, loader::shutdown);
+
+            Assert.assertEquals(0, server.mutations);
+            Assert.assertEquals(saved, Files.readString(checkpoint));
+            Assert.assertFalse(Files.exists(Path.of(LoadProgress.format(options, loader.context().timestamp()))));
+        }
+    }
+
+    @Test
+    public void testMissingTrustedHdfsFileReportsSafeDiagnostic() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, false);
+            options.trustLegacyHdfsFile = true;
+            Path input = Path.of(options.file).resolveSibling("empty-hdfs");
+            Files.delete(input);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+            Assert.assertThrows(LoadException.class, loader::load, error -> {
+                Assert.assertContains("Check that the configured file exists (FileNotFoundException)",
+                                      error.getMessage());
+                Assert.assertFalse(error.toString().contains(input.toString()));
+                Assert.assertNull(error.getCause());
+            });
+            Assert.assertThrows(LoadException.class, loader::shutdown);
+            Assert.assertEquals(0, server.mutations);
+        }
+    }
+
+    @Test
+    public void testLegacyHdfsFileAliasRejectsBeforeGraphSetup() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.legacyDirectoryOptions(server, false);
+            options.trustLegacyHdfsFile = true;
+            Path mapping = Path.of(options.file);
+            Path input = mapping.resolveSibling("empty-hdfs");
+            Path alias = input.resolve("lookup.csv");
+            Files.writeString(input.resolve("private-fixture-key.csv"), "src,dst\n");
+            Files.writeString(mapping, Files.readString(mapping).replace(JsonUtil.toJson(input.toString()),
+                                                                       JsonUtil.toJson(alias.toString())));
+            Files.writeString(mapping.resolveSibling("core-site.xml"), """
+                    <configuration>
+                      <property><name>fs.defaultFS</name><value>file:///</value></property>
+                      <property><name>fs.file.impl</name><value>%s</value></property>
+                      <property><name>fs.file.impl.disable.cache</name><value>true</value></property>
+                    </configuration>
+                    """.formatted(AliasedHdfsFileSystem.class.getName()));
+            Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+            String saved = Files.readString(checkpoint);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+
+            Assert.assertThrows(LoadException.class, loader::load, error -> {
+                Assert.assertContains("Legacy HDFS checkpoint for 'hdfs-edges'", error.getMessage());
+                Assert.assertFalse(error.getMessage().contains("lookup.csv"));
+                Assert.assertFalse(error.getMessage().contains("private-fixture-key.csv"));
+            });
+            Assert.assertThrows(LoadException.class, loader::shutdown);
+            Assert.assertEquals(0, server.modeReads);
+            Assert.assertEquals(0, server.mutations);
+            Assert.assertEquals(saved, Files.readString(checkpoint));
+            Assert.assertFalse(Files.exists(Path.of(LoadProgress.format(options, loader.context().timestamp()))));
+        }
+    }
+
+    private LoadOptions legacyDirectoryOptions(ModeServer server, boolean skip) throws IOException {
+        Path fixture = this.folder.newFolder().toPath();
+        Path input = Files.createDirectory(fixture.resolve("empty-hdfs"));
+        Path coreSite = Files.writeString(fixture.resolve("core-site.xml"),
+                "<configuration><property><name>fs.defaultFS</name><value>file:///</value></property></configuration>");
+        Path mapping = Files.writeString(fixture.resolve("mapping.json"), """
+                {"version":"2.0","structs":[
+                  {"id":"hdfs-edges","skip":%s,
+                   "input":{"type":"HDFS","path":%s,"core_site_path":%s,"header":["src","dst"]},
+                   "edges":[{"label":"knows","source":["src"],"target":["dst"]}]}
+                ]}
+                """.formatted(skip, JsonUtil.toJson(input.toString()), JsonUtil.toJson(coreSite.toString())));
+        LoadOptions options = new LoadOptions();
+        options.host = "127.0.0.1";
+        options.port = server.server.getAddress().getPort();
+        options.file = mapping.toString();
+        options.incrementalMode = true;
+        Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+        Files.createDirectories(checkpoint.getParent());
+        Files.writeString(checkpoint, """
+                {"vertex_progress":0,"edge_progress":1,"input_progress":{
+                  "hdfs-edges":{"type":"HDFS","loading_items":{},"loaded_items":{
+                    "private-fixture-key.csv":{"name":"private-fixture-key.csv","last_modified":0,
+                                               "checksum":"fixture","offset":2}
+                  }}
+                }}
+                """);
+        return options;
+    }
+
+    private LoadOptions qualifiedHdfsDirectoryOptions(ModeServer server, boolean pauseReader) throws IOException {
+        LoadOptions options = this.legacyDirectoryOptions(server, false);
+        Path mapping = Path.of(options.file);
+        Files.writeString(mapping.resolveSibling("core-site.xml"), """
+                <configuration>
+                  <property><name>fs.defaultFS</name><value>file:///</value></property>
+                  <property><name>fs.file.impl</name><value>%s</value></property>
+                  <property><name>fs.file.impl.disable.cache</name><value>true</value></property>
+                  <property><name>loader.test.pause.reader</name><value>%s</value></property>
+                </configuration>
+                """.formatted(HdfsTestFileSystem.class.getName(), pauseReader));
+        Path checkpoint = Path.of(LoadProgress.format(options, "20000101-000000"));
+        Path previous = mapping.resolveSibling("empty-hdfs").resolve("private-fixture-key.csv");
+        String oldUri = JsonUtil.toJson(previous.toUri().toString());
+        Files.writeString(checkpoint, Files.readString(checkpoint)
+                                          .replace("\"offset\":2", "\"offset\":2,\"hdfs_file_uri\":" + oldUri));
+        return options;
+    }
+
+    public static class HdfsTestFileSystem extends RawLocalFileSystem {
+
+        private static CountDownLatch readerOpened;
+        private static CountDownLatch releaseReader;
+
+        @Override
+        public FileChecksum getFileChecksum(org.apache.hadoop.fs.Path path) {
+            return new MD5MD5CRC32GzipFileChecksum(512, 1, new MD5Hash());
+        }
+
+        @Override
+        public FSDataInputStream open(org.apache.hadoop.fs.Path path, int bufferSize) throws IOException {
+            if (!this.getConf().getBoolean("loader.test.pause.reader", false)) {
+                return super.open(path, bufferSize);
+            }
+            readerOpened.countDown();
+            try {
+                if (!releaseReader.await(20, TimeUnit.SECONDS)) {
+                    throw new IOException("Timed out waiting to release the test reader");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while waiting to release the test reader", e);
+            }
+            return super.open(path, bufferSize);
+        }
+    }
+
+    public static class AliasedHdfsFileSystem extends HdfsTestFileSystem {
+
+        @Override
+        public FileStatus getFileStatus(org.apache.hadoop.fs.Path path) throws IOException {
+            org.apache.hadoop.fs.Path resolved = "lookup.csv".equals(path.getName()) ?
+                new org.apache.hadoop.fs.Path(path.getParent(), "private-fixture-key.csv") : path;
+            return super.getFileStatus(resolved);
+        }
+    }
+
+    @Test
     public void testEmbeddedShutdownHookDoesNotReplaceExistingCheckpoint() throws Exception {
         try (ModeServer server = new ModeServer()) {
             LoadOptions options = new LoadOptions();
@@ -1247,12 +1764,16 @@ public class LoadContextTest {
     private static class ModeServer implements AutoCloseable {
 
         private final HttpServer server;
+        private final List<String> insertedVertexIds = Collections.synchronizedList(new ArrayList<>());
+        private final List<String> rejectedVertexIds = Collections.synchronizedList(new ArrayList<>());
+        private volatile String rejectedVertexId;
         private volatile GraphMode mode = GraphMode.LOADING;
         private volatile String failure;
         private volatile String readFailure;
         private volatile boolean dropModeResponse;
         private volatile int modeReads;
         private volatile int modeWrites;
+        private volatile int mutations;
         private String ownerCapability;
         private int ownerStatus = 404;
         private boolean dropOwnerReply;
@@ -1274,6 +1795,9 @@ public class LoadContextTest {
                 String response;
                 int status = 200;
                 String path = exchange.getRequestURI().getPath();
+                if (!exchange.getRequestMethod().equals("GET")) {
+                    this.mutations++;
+                }
                 if (path.equals("/versions")) {
                     response = "{\"versions\":{\"core\":\"1.8.0\",\"api\":\"0.74\"}}";
                 } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/mode/owners")) {
@@ -1321,6 +1845,37 @@ public class LoadContextTest {
                             response = JsonUtil.toJson(Collections.singletonMap("message", this.readFailure));
                         } else {
                             response = JsonUtil.toJson(Collections.singletonMap("mode", this.mode.name()));
+                        }
+                    }
+                } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/propertykeys")) {
+                    response = "{\"propertykeys\":[]}";
+                } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/vertexlabels")) {
+                    response = "{\"vertexlabels\":[]}";
+                } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/edgelabels")) {
+                    response = "{\"edgelabels\":[]}";
+                } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/edgelabels/knows")) {
+                    response = "{\"name\":\"knows\",\"links\":[{\"person\":\"person\"}],\"frequency\":\"SINGLE\"}";
+                } else if (path.equals("/graphspaces/DEFAULT/graphs/hugegraph/schema/vertexlabels/person")) {
+                    response = "{\"name\":\"person\",\"id_strategy\":\"CUSTOMIZE_STRING\"}";
+                } else if (exchange.getRequestMethod().equals("POST") &&
+                           path.equals("/graphspaces/DEFAULT/graphs/hugegraph/graph/vertices/batch")) {
+                    InputStream request = exchange.getRequestBody();
+                    boolean gzip = "gzip".equalsIgnoreCase(exchange.getRequestHeaders().getFirst("Content-Encoding"));
+                    try (InputStream input = gzip ? new GZIPInputStream(request) : request) {
+                        String json = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+                        List<?> vertices = JsonUtil.fromJson(json, List.class);
+                        List<String> ids = vertices.stream().map(vertex -> (String) ((Map<?, ?>) vertex).get("id"))
+                                                   .toList();
+                        String rejected = this.rejectedVertexId;
+                        if (rejected != null && ids.contains(rejected)) {
+                            this.rejectedVertexIds.add(rejected);
+                            response = "{\"exception\":\"java.lang.IllegalArgumentException\"," +
+                                       "\"message\":\"fixture rejected a vertex\"}";
+                            status = 400;
+                        } else {
+                            this.insertedVertexIds.addAll(ids);
+                            response = JsonUtil.toJson(ids);
+                            status = 201;
                         }
                     }
                 } else {

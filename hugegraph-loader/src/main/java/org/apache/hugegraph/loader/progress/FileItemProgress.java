@@ -18,6 +18,7 @@
 package org.apache.hugegraph.loader.progress;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 public class FileItemProgress extends InputItemProgress {
@@ -28,20 +29,37 @@ public class FileItemProgress extends InputItemProgress {
     private final long timestamp;
     @JsonProperty("checksum")
     private final String checkSum;
+    @JsonProperty("hdfs_file_uri")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private final String hdfsFileUri;
+
+    public FileItemProgress(String name, long timestamp, String checkSum, long offset) {
+        this(name, timestamp, checkSum, offset, null);
+    }
 
     @JsonCreator
     public FileItemProgress(@JsonProperty("name") String name,
                             @JsonProperty("last_modified") long timestamp,
                             @JsonProperty("checksum") String checkSum,
-                            @JsonProperty("offset") long offset) {
+                            @JsonProperty("offset") long offset,
+                            @JsonProperty("hdfs_file_uri") String hdfsFileUri) {
         super(offset);
         this.name = name;
         this.timestamp = timestamp;
         this.checkSum = checkSum;
+        this.hdfsFileUri = hdfsFileUri;
     }
 
     public String name() {
         return this.name;
+    }
+
+    public String hdfsFileUri() {
+        return this.hdfsFileUri;
+    }
+
+    public FileItemProgress withOffset(long offset) {
+        return new FileItemProgress(this.name, this.timestamp, this.checkSum, offset, this.hdfsFileUri);
     }
 
     @Override

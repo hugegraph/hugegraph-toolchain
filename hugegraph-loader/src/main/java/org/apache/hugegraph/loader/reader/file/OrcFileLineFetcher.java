@@ -32,6 +32,7 @@ import org.apache.hadoop.hive.serde2.objectinspector.StructObjectInspector;
 import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.reader.line.Line;
+import org.apache.hugegraph.loader.source.SourceType;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.slf4j.Logger;
 
@@ -138,6 +139,45 @@ public class OrcFileLineFetcher extends FileLineFetcher {
          * doesn't need to skip line or match header
          */
         return new Line(rawLine, this.source().header(), values);
+    }
+
+    @Override
+    public void skipOffset(Readable readable, long offset) {
+        if (offset <= 0) {
+            return;
+        }
+        boolean hdfs = this.source().type() == SourceType.HDFS;
+        try {
+            long rows = this.reader.getNumberOfRows();
+            if (offset <= rows) {
+                this.seekToOffset(offset, rows);
+                this.addOffset(offset);
+                return;
+            }
+        } catch (IOException | RuntimeException e) {
+            if (hdfs) {
+                throw new LoadException("Failed to resume HDFS ORC file at offset %s (%s)",
+                                        offset, e.getClass().getSimpleName());
+            }
+            if (e instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new LoadException("Failed to resume ORC file '%s' at offset %s", e, readable, offset);
+        }
+        if (hdfs) {
+            throw new LoadException("Offset %s is past the end of HDFS ORC file", offset);
+        }
+        throw new LoadException("Offset %s is past the end of ORC file '%s'", offset, readable);
+    }
+
+    private void seekToOffset(long offset, long rows) throws IOException {
+        if (offset < rows) {
+            this.recordReader.seekToRow(offset);
+        } else {
+            // ORC's seek target must be a row inside the file.
+            this.recordReader.seekToRow(rows - 1);
+            this.row = this.recordReader.next(this.row);
+        }
     }
 
     @Override

@@ -28,12 +28,14 @@ import org.apache.hadoop.fs.Path;
 import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.reader.line.Line;
+import org.apache.hugegraph.loader.source.SourceType;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.util.ParquetUtil;
 import org.apache.parquet.column.page.PageReadStore;
 import org.apache.parquet.example.data.simple.SimpleGroup;
 import org.apache.parquet.example.data.simple.convert.GroupRecordConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.parquet.io.ColumnIOFactory;
 import org.apache.parquet.io.MessageColumnIO;
@@ -144,6 +146,57 @@ public class ParquetFileLineFetcher extends FileLineFetcher {
          * doesn't need to skip line or match header
          */
         return new Line(rawLine, this.source().header(), values);
+    }
+
+    @Override
+    public void skipOffset(Readable readable, long offset) {
+        if (offset <= 0) {
+            return;
+        }
+        boolean hdfs = this.source().type() == SourceType.HDFS;
+        try {
+            if (offset <= this.reader.getRecordCount()) {
+                this.seekToOffset(readable, offset);
+                this.addOffset(offset);
+                return;
+            }
+        } catch (RuntimeException e) {
+            if (hdfs) {
+                Throwable failure = e instanceof LoadException && e.getCause() != null ? e.getCause() : e;
+                throw new LoadException("Failed to resume HDFS Parquet file at offset %s (%s)",
+                                        offset, failure.getClass().getSimpleName());
+            }
+            throw e;
+        }
+        if (hdfs) {
+            throw new LoadException("Offset %s is past the end of HDFS Parquet file", offset);
+        }
+        throw new LoadException("Offset %s is past the end of Parquet file '%s'", offset, readable);
+    }
+
+    private void seekToOffset(Readable readable, long offset) {
+        long remaining = offset;
+        for (BlockMetaData group : this.reader.getRowGroups()) {
+            if (remaining == 0) {
+                break;
+            }
+            long rows = group.getRowCount();
+            if (remaining >= rows) {
+                if (!this.reader.skipNextRowGroup()) {
+                    throw new LoadException("Failed to skip row group in Parquet file '%s'", readable);
+                }
+                remaining -= rows;
+            } else {
+                if (!this.fetchNextPage()) {
+                    throw new LoadException("Failed to resume Parquet file '%s' at offset %s", readable, offset);
+                }
+                for (long row = 0; row < remaining; row++) {
+                    this.recordReader.read();
+                }
+                this.currRowOffset = remaining;
+                break;
+            }
+        }
     }
 
     @Override

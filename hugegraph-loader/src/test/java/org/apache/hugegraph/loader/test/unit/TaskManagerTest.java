@@ -31,6 +31,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -39,6 +40,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -50,12 +52,15 @@ import org.apache.hugegraph.driver.HugeClientBuilder;
 import org.apache.hugegraph.driver.GraphManager;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.loader.builder.Record;
+import org.apache.hugegraph.loader.constant.ElemType;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.mapping.EdgeMapping;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
+import org.apache.hugegraph.loader.progress.AcknowledgedFileProgress;
+import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.task.TaskManager;
 import org.apache.hugegraph.structure.graph.Edge;
@@ -123,8 +128,9 @@ public class TaskManagerTest {
                     "Batch insert edges failed, stop loading."));
 
             long before = flightingCount(metrics);
-            taskManager.submitBatch(struct, mapping, batch);
+            CompletableFuture<Boolean> stopped = taskManager.submitBatchWithReceipt(struct, mapping, batch);
             taskManager.waitFinished();
+            Assert.assertFalse(stopped.get(5, TimeUnit.SECONDS));
             Assert.assertEquals(before, flightingCount(metrics));
             assertFailureLines(context, struct, "line1", "line2");
             Assert.assertEquals(4L, metrics.insertFailure(mapping));
@@ -176,6 +182,125 @@ public class TaskManagerTest {
             Assert.assertTrue(context.noError());
         } finally {
             taskManager.shutdown();
+        }
+    }
+
+    @Test
+    public void testAcknowledgedProgressDoesNotCrossFailedEarlierWrite() {
+        InputStruct struct = new InputStruct(List.of(), List.of());
+        AcknowledgedFileProgress progress = new AcknowledgedFileProgress(struct);
+        CompletableFuture<Boolean> earlier = new CompletableFuture<>();
+        CompletableFuture<Boolean> later = new CompletableFuture<>();
+
+        progress.track(fileCursor(1L), false, List.of(CompletableFuture.completedFuture(true)));
+        progress.track(fileCursor(2L), false, List.of(earlier));
+        progress.track(fileCursor(3L), true, List.of(later));
+
+        later.complete(true);
+        Assert.assertEquals(1L, progress.snapshot().cursor().offset());
+        earlier.complete(false);
+        Assert.assertEquals(1L, progress.snapshot().cursor().offset());
+        Assert.assertFalse(progress.snapshot().eof());
+    }
+
+    @Test
+    public void testAcknowledgedProgressKeepsQueuedWriteBeforeUnconfirmedFlush() {
+        InputStruct struct = new InputStruct(List.of(), List.of());
+        AcknowledgedFileProgress progress = new AcknowledgedFileProgress(struct);
+        CompletableFuture<Boolean> earlier = new CompletableFuture<>();
+
+        progress.track(fileCursor(1L), false, List.of(earlier));
+        progress.markUnconfirmed();
+        progress.track(fileCursor(3L), true, List.of(CompletableFuture.completedFuture(true)));
+
+        Assert.assertNull(progress.snapshot());
+        earlier.complete(true);
+        Assert.assertEquals(1L, progress.snapshot().cursor().offset());
+        Assert.assertFalse(progress.snapshot().eof());
+        progress.track(fileCursor(4L), true, List.of());
+        Assert.assertEquals(1L, progress.snapshot().cursor().offset());
+    }
+
+    @Test
+    public void testAcknowledgedProgressSnapshotWhileReaderWaitsForSpace() throws Exception {
+        InputStruct struct = new InputStruct(List.of(), List.of());
+        AcknowledgedFileProgress progress = new AcknowledgedFileProgress(struct);
+        CompletableFuture<Boolean> first = new CompletableFuture<>();
+        progress.track(fileCursor(1L), false, List.of(first));
+
+        FutureTask<Void> read = new FutureTask<>(() -> {
+            for (int offset = 2; offset <= 64; offset++) {
+                progress.track(fileCursor(offset), offset == 64, List.of());
+            }
+            return null;
+        });
+        Thread reader = new Thread(read, "checkpoint-reader");
+        reader.setDaemon(true);
+        ExecutorService shutdown = Executors.newSingleThreadExecutor();
+        reader.start();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (reader.isAlive() && reader.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+                Thread.sleep(1L);
+            }
+            Assert.assertEquals(Thread.State.WAITING, reader.getState());
+            Assert.assertNull(shutdown.submit(progress::snapshot).get(5, TimeUnit.SECONDS));
+        } finally {
+            first.complete(true);
+            shutdown.shutdownNow();
+        }
+        read.get(5, TimeUnit.SECONDS);
+        Assert.assertEquals(64L, progress.snapshot().cursor().offset());
+        Assert.assertTrue(progress.snapshot().eof());
+    }
+
+    private static FileItemProgress fileCursor(long offset) {
+        return new FileItemProgress("local.csv", 1L, "checksum", offset);
+    }
+
+    @Test
+    public void testReceiptWaitsForAllFallbackWrites() throws Exception {
+        this.assertFallbackReceipt(false);
+    }
+
+    @Test
+    public void testReceiptIsFalseWhenFallbackJournalsAFailedRow() throws Exception {
+        this.assertFallbackReceipt(true);
+    }
+
+    private void assertFallbackReceipt(boolean failSecondRow) throws Exception {
+        LoadOptions options = new LoadOptions();
+        options.retryTimes = 0;
+        options.batchFailureFallback = true;
+        LoadContext context = this.newTestContext(options);
+        TaskManager manager = new TaskManager(context);
+        InputStruct struct = newEdgeStruct(context);
+        EdgeMapping mapping = struct.edges().get(0);
+        BlockingFallbackGraphManager graph =
+                (BlockingFallbackGraphManager) allocateInstance(BlockingFallbackGraphManager.class);
+        graph.firstSingleStarted = new CountDownLatch(1);
+        graph.allowFirstSingle = new CountDownLatch(1);
+        graph.failSecondRow = failSecondRow;
+        setField(context.client(), "graph", graph);
+
+        List<Record> batch = Arrays.asList(new Record("first", new Edge("knows")),
+                                           new Record("second", new Edge("knows")));
+        try {
+            CompletableFuture<Boolean> receipt = manager.submitBatchWithReceipt(struct, mapping, batch);
+            Assert.assertTrue(graph.firstSingleStarted.await(5, TimeUnit.SECONDS));
+            Assert.assertFalse(receipt.isDone());
+            graph.allowFirstSingle.countDown();
+
+            Assert.assertEquals(!failSecondRow, receipt.get(5, TimeUnit.SECONDS).booleanValue());
+            manager.waitFinished();
+            Assert.assertEquals(2, graph.singleCalls);
+            Assert.assertEquals(0L, flightingCount(context.summary().metrics(struct)));
+            if (failSecondRow) {
+                assertFailureLines(context, struct, "second");
+            }
+        } finally {
+            graph.allowFirstSingle.countDown();
+            manager.shutdown();
         }
     }
 
@@ -595,11 +720,11 @@ public class TaskManagerTest {
         setField(loader, "options", options);
         ExecutorService caller = Executors.newSingleThreadExecutor();
         try {
-            manager.submitBatch(struct, mapping, Arrays.asList(new Record("in-flight", new Edge("knows"))));
+            CompletableFuture<Boolean> inFlight = manager.submitBatchWithReceipt(
+                    struct, mapping, Arrays.asList(new Record("in-flight", new Edge("knows"))));
             Assert.assertTrue(graph.started.await(5, TimeUnit.SECONDS));
-            if (queued) {
-                manager.submitBatch(struct, mapping, Arrays.asList(new Record("queued", new Edge("knows"))));
-            }
+            CompletableFuture<Boolean> queuedReceipt = queued ? manager.submitBatchWithReceipt(
+                    struct, mapping, Arrays.asList(new Record("queued", new Edge("knows")))) : null;
             Future<Boolean> shutdown = caller.submit(() -> {
                 Thread.currentThread().interrupt();
                 Assert.assertThrows(LoadException.class, loader::shutdown);
@@ -622,9 +747,11 @@ public class TaskManagerTest {
             Assert.assertEquals(!timeout, context.closed());
             Assert.assertFalse(client.closedWhileRunning);
             Assert.assertFalse(context.noError());
+            Assert.assertEquals(!timeout, inFlight.get(5, TimeUnit.SECONDS).booleanValue());
             if (!timeout) {
                 Assert.assertEquals(0L, flightingCount(context.summary().metrics(struct)));
                 if (queued) {
+                    Assert.assertFalse(queuedReceipt.get(5, TimeUnit.SECONDS));
                     Assert.assertEquals(1L, context.summary().metrics(struct).insertSuccess(mapping));
                     Assert.assertEquals(1 + options.batchInsertThreads,
                                         getSemaphorePermits(manager, "batchSemaphore"));
@@ -743,10 +870,11 @@ public class TaskManagerTest {
         setField(context.client(), "graph", allocateInstance(RetryableGraphManager.class));
         Assert.assertTrue(failureFile(context, struct).mkdirs());
         try {
-            manager.submitBatch(struct, mapping,
-                                Arrays.asList(new Record("unsaved", new Edge("knows"))));
+            CompletableFuture<Boolean> receipt = manager.submitBatchWithReceipt(
+                    struct, mapping, Arrays.asList(new Record("unsaved", new Edge("knows"))));
             Assert.assertThrows(LoadException.class,
                                 manager::waitFinished);
+            Assert.assertFalse(receipt.get(5, TimeUnit.SECONDS));
             Assert.assertTrue(context.stopped());
             Assert.assertFalse(context.noError());
             Assert.assertEquals(0L, flightingCount(metrics));
@@ -992,6 +1120,39 @@ public class TaskManagerTest {
                 throw new RuntimeException("batch insert failure");
             }
             SINGLE_CALLS.addAndGet(edges.size());
+            return edges;
+        }
+    }
+
+    private static final class BlockingFallbackGraphManager extends GraphManager {
+
+        private CountDownLatch firstSingleStarted;
+        private CountDownLatch allowFirstSingle;
+        private boolean failSecondRow;
+        private int singleCalls;
+
+        private BlockingFallbackGraphManager() {
+            super(null, null, null);
+        }
+
+        @Override
+        public List<Edge> addEdges(List<Edge> edges, boolean checkVertex) {
+            if (edges.size() > 1) {
+                throw new ClientException("batch outcome unknown");
+            }
+            if (++this.singleCalls == 1) {
+                this.firstSingleStarted.countDown();
+                try {
+                    if (!this.allowFirstSingle.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("First fallback write was not released");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            } else if (this.failSecondRow) {
+                throw new ClientException("second fallback write failed");
+            }
             return edges;
         }
     }

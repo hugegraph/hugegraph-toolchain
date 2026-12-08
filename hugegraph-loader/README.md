@@ -137,6 +137,27 @@ Paths in the argument file resolve from the working directory. Protect files con
 the credentials can then stay out of the process arguments. The mapping directory must be writable for progress output,
 so copy a mapping mounted from a read-only Kubernetes ConfigMap to a writable volume before running Loader.
 
+#### Resume an HDFS import
+
+Loader records both the relative path and the qualified file URI for each HDFS checkpoint. If the input
+changes to a different directory, cluster or file, the old file's checkpoint does not apply.
+
+Older HDFS checkpoints lack the qualified URI. Loader rejects ambiguous checkpoints for enabled HDFS inputs
+before changing the graph, even if the current file range would select no readers.
+If the original mapping named one file explicitly and you have verified the file is unchanged, resume with
+`--incremental-mode true --trust-legacy-hdfs-file true`. Loader records the URI when saving resumed progress.
+Legacy checkpoints also need verified progress if the explicit path resolves to a different filename.
+For an old directory checkpoint, keep the original and restore verified progress or rebuild in a fresh graph.
+Skipping an HDFS input or selecting only part of its file range keeps the other files' checkpoints for a future run.
+Replaying failed rows with `--failure-mode true` keeps the existing import checkpoint for the original inputs.
+If shutdown interrupts an incremental import with saved HDFS progress, Loader keeps the previous HDFS entries.
+For local files, it can save the contiguous prefix whose writes were acknowledged before shutdown. A later run
+may reread the rest of the file, including rows acknowledged after an earlier row failed. The previous checkpoint
+stays active for imports with `--max-read-lines` and for any local input that `--check-vertex` loads in both
+the vertex pass and the edge pass.
+To clear the target graph, start a fresh import. Loader rejects graph clearing in incremental mode while an HDFS
+checkpoint contains saved progress.
+
 #### Graph mode during startup and cleanup
 
 For protocol-1 Servers, see [Concurrent imports and graph mode](#concurrent-imports-and-graph-mode).

@@ -37,6 +37,7 @@ import com.google.common.collect.ImmutableList;
 public class SingleInsertTask extends InsertTask {
 
     private static final Logger LOG = Log.logger(TaskManager.class);
+    private boolean allRowsAcknowledged = true;
 
     public SingleInsertTask(LoadContext context, InputStruct struct,
                             ElementMapping mapping, List<Record> batch) {
@@ -54,6 +55,7 @@ public class SingleInsertTask extends InsertTask {
                 }
                 this.increaseLoadSuccess();
             } catch (Exception e) {
+                this.allRowsAcknowledged = false;
                 this.metrics().increaseInsertFailure(this.mapping);
                 InsertException ie = new InsertException(record.rawLine(), e);
                 this.handleInsertFailure(ie);
@@ -61,6 +63,10 @@ public class SingleInsertTask extends InsertTask {
         }
         Printer.printProgress(this.context, this.type(),
                               SINGLE_PRINT_FREQ, this.batch.size());
+    }
+
+    boolean allRowsAcknowledged() {
+        return this.allRowsAcknowledged;
     }
 
     private void handleInsertFailure(InsertException e) {

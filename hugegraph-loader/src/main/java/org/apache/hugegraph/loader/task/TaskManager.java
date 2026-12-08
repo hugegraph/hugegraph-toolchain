@@ -21,8 +21,10 @@ import static org.apache.hugegraph.loader.constant.Constants.BATCH_WORKER;
 import static org.apache.hugegraph.loader.constant.Constants.SINGLE_WORKER;
 
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -52,6 +54,7 @@ public final class TaskManager {
     private final Semaphore singleSemaphore;
     private final ExecutorService batchService;
     private final ExecutorService singleService;
+    private final Set<CompletableFuture<Boolean>> pendingReceipts = ConcurrentHashMap.newKeySet();
     private boolean accepting = true;
     private int submissions;
 
@@ -127,6 +130,9 @@ public final class TaskManager {
             this.waitForHandlers(this.batchSemaphore, this.batchSemaphoreNum());
             this.waitForHandlers(this.singleSemaphore, this.singleSemaphoreNum());
             this.waitForSubmissions();
+        } catch (RuntimeException | Error failure) {
+            this.pendingReceipts.forEach(receipt -> receipt.complete(false));
+            throw failure;
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();
@@ -217,6 +223,30 @@ public final class TaskManager {
 
     public void submitBatch(InputStruct struct, ElementMapping mapping,
                             List<Record> batch) {
+        this.submitBatch(struct, mapping, batch, null);
+    }
+
+    /**
+     * A true receipt means every record was acknowledged by the server. It does not
+     * guarantee that an earlier attempt did not also apply a write.
+     */
+    public CompletableFuture<Boolean> submitBatchWithReceipt(InputStruct struct, ElementMapping mapping,
+                                                             List<Record> batch) {
+        CompletableFuture<Boolean> receipt = new CompletableFuture<>();
+        this.pendingReceipts.add(receipt);
+        receipt.whenComplete((acknowledged, failure) -> this.pendingReceipts.remove(receipt));
+        try {
+            this.submitBatch(struct, mapping, batch, receipt);
+        } catch (RuntimeException | Error failure) {
+            this.context.failLoading(failure);
+            receipt.complete(false);
+            throw failure;
+        }
+        return receipt;
+    }
+
+    private void submitBatch(InputStruct struct, ElementMapping mapping,
+                             List<Record> batch, CompletableFuture<Boolean> receipt) {
         synchronized (this) {
             if (!this.accepting) {
                 LoadException failure = new LoadException("Cannot submit batch after insert tasks shutdown");
@@ -226,7 +256,7 @@ public final class TaskManager {
             this.submissions++;
         }
         try {
-            this.submitBatchInternal(struct, mapping, batch);
+            this.submitBatchInternal(struct, mapping, batch, receipt);
         } finally {
             synchronized (this) {
                 this.submissions--;
@@ -236,7 +266,7 @@ public final class TaskManager {
     }
 
     private void submitBatchInternal(InputStruct struct, ElementMapping mapping,
-                                     List<Record> batch) {
+                                     List<Record> batch, CompletableFuture<Boolean> receipt) {
         long start = System.currentTimeMillis();
         this.checkAcceptingBatches();
         try {
@@ -262,6 +292,7 @@ public final class TaskManager {
             } finally {
                 this.batchSemaphore.release();
             }
+            completeReceipt(receipt, false);
             return;
         }
         LoadSummary summary = this.context.summary();
@@ -269,6 +300,7 @@ public final class TaskManager {
         InsertFuture task = new InsertFuture(new BatchInsertTask(this.context, struct, mapping, batch));
         task.whenComplete((r, e) -> {
             boolean singleSubmitted = false;
+            boolean receiptDelegated = false;
             try {
                 if (e != null) {
                     if (e instanceof CancellationException) {
@@ -276,7 +308,8 @@ public final class TaskManager {
                     } else if (this.options.batchFailureFallback) {
                         LOG.warn("Batch insert {} error, try single insert", mapping.type(), e);
                         singleSubmitted = true;
-                        this.submitInSingle(struct, mapping, batch);
+                        this.submitInSingle(struct, mapping, batch, receipt);
+                        receiptDelegated = true;
                     } else {
                         this.context.occurredError();
                         this.context.stopLoading();
@@ -298,7 +331,13 @@ public final class TaskManager {
                 } catch (Throwable failure) {
                     this.context.failLoading(failure);
                 } finally {
-                    this.batchSemaphore.release();
+                    try {
+                        if (!receiptDelegated) {
+                            completeReceipt(receipt, e == null);
+                        }
+                    } finally {
+                        this.batchSemaphore.release();
+                    }
                 }
             }
         });
@@ -328,7 +367,7 @@ public final class TaskManager {
     }
 
     private void submitInSingle(InputStruct struct, ElementMapping mapping,
-                                List<Record> batch) {
+                                List<Record> batch, CompletableFuture<Boolean> receipt) {
         long start = System.currentTimeMillis();
         try {
             this.singleSemaphore.acquire();
@@ -339,7 +378,8 @@ public final class TaskManager {
                                     "batch in single mode", e, mapping.type());
         }
         LoadSummary summary = this.context.summary();
-        InsertFuture task = new InsertFuture(new SingleInsertTask(this.context, struct, mapping, batch));
+        SingleInsertTask singleTask = new SingleInsertTask(this.context, struct, mapping, batch);
+        InsertFuture task = new InsertFuture(singleTask);
         task.whenComplete((r, e) -> {
             try {
                 if (e != null) {
@@ -353,11 +393,21 @@ public final class TaskManager {
                 } catch (Throwable failure) {
                     this.context.failLoading(failure);
                 } finally {
-                    this.singleSemaphore.release();
+                    try {
+                        completeReceipt(receipt, e == null && singleTask.allRowsAcknowledged());
+                    } finally {
+                        this.singleSemaphore.release();
+                    }
                 }
             }
         });
         this.execute(task, this.singleService);
+    }
+
+    private static void completeReceipt(CompletableFuture<Boolean> receipt, boolean acknowledged) {
+        if (receipt != null) {
+            receipt.complete(acknowledged);
+        }
     }
 
     private void execute(InsertFuture task, ExecutorService service) {
