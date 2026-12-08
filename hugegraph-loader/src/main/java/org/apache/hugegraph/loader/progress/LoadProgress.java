@@ -19,11 +19,11 @@ package org.apache.hugegraph.loader.progress;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -156,7 +156,15 @@ public final class LoadProgress {
         String fileName = format(context.options(), context.timestamp());
         File file = FileUtils.getFile(fileName);
         String json = JsonUtil.toJson(this);
-        FileUtils.write(file, json, Constants.CHARSET, false);
+        if (context.guardedIncremental()) {
+            File latest = latestProgressFile(context.options());
+            if (latest != null && latest.getName().compareTo(file.getName()) > 0) {
+                throw new IOException("The new checkpoint is older than the existing checkpoint " + latest);
+            }
+            IncrementalRunGuard.publish(Path.of(fileName), json.getBytes(Constants.CHARSET));
+        } else {
+            FileUtils.write(file, json, Constants.CHARSET, false);
+        }
     }
 
     public static LoadProgress read(File file) throws IOException {
@@ -169,28 +177,21 @@ public final class LoadProgress {
             return new LoadProgress();
         }
 
-        String dir = LoadUtil.getStructDirPrefix(options);
-        File dirFile = FileUtils.getFile(dir);
-        if (!dirFile.exists()) {
+        File latest = latestProgressFile(options);
+        if (latest == null) {
             return new LoadProgress();
         }
-
-        File[] subFiles = dirFile.listFiles((d, name) -> {
-            return name.startsWith(Constants.LOAD_PROGRESS);
-        });
-        if (subFiles == null || subFiles.length == 0) {
-            return new LoadProgress();
-        }
-
-        // Sort progress files by time, then get the last progress file
-        List<File> progressFiles = Arrays.asList(subFiles);
-        progressFiles.sort(Comparator.comparing(File::getName));
-        File lastProgressFile = progressFiles.get(progressFiles.size() - 1);
         try {
-            return LoadProgress.read(lastProgressFile);
+            return LoadProgress.read(latest);
         } catch (IOException e) {
             throw new LoadException("Failed to read progress file", e);
         }
+    }
+
+    private static File latestProgressFile(LoadOptions options) {
+        File dir = FileUtils.getFile(LoadUtil.getStructDirPrefix(options));
+        File[] files = dir.listFiles((d, name) -> name.startsWith(Constants.LOAD_PROGRESS));
+        return files == null ? null : Arrays.stream(files).max(Comparator.comparing(File::getName)).orElse(null);
     }
 
     public static String format(LoadOptions options, String timestamp) {

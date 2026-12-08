@@ -42,6 +42,7 @@ import java.util.stream.Stream;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hugegraph.loader.progress.IncrementalRunGuard;
 import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.task.GlobalExecutorManager;
 import org.apache.hugegraph.loader.task.ParseTaskBuilder;
@@ -110,6 +111,7 @@ public final class HugeGraphLoader {
     private final Map<Readable, InputProgress> filesEndedAtLimit = new ConcurrentHashMap<>();
     private final Thread shutdownHook;
     private volatile boolean loadStarted;
+    private volatile boolean shutdownHookStarted;
     private final boolean saveProgress;
     private final Path progressDirectory;
 
@@ -131,8 +133,18 @@ public final class HugeGraphLoader {
 
     public static void main(String[] args) {
         HugeGraphLoader loader;
+        IncrementalRunGuard run = null;
         try {
-            loader = new HugeGraphLoader(args);
+            LoadOptions options = LoadOptions.parseOptions(args);
+            Path progressDirectory = Path.of(LoadUtil.getStructDirPrefix(options));
+            // Do not let a different CLI mode bypass an existing marker.
+            IncrementalRunGuard.requireClear(progressDirectory);
+            LoadMapping mapping = LoadMapping.of(options.file);
+            if (guardIncrementalRun(options, mapping)) {
+                run = IncrementalRunGuard.begin(progressDirectory);
+            }
+            loader = new HugeGraphLoader(options, mapping, true, run != null);
+            configureExecutorThreads(options);
         } catch (Throwable e) {
             Printer.printError("Failed to start loading", e);
             System.exit(1);
@@ -149,9 +161,41 @@ public final class HugeGraphLoader {
                 GlobalExecutorManager.shutdown(loader.options.shutdownTimeout);
             }
         }
+        if (run != null) {
+            if (success && loader.context.progressSaved() && !loader.shutdownHookStarted &&
+                !Thread.currentThread().isInterrupted()) {
+                try {
+                    run.complete();
+                } catch (IOException e) {
+                    Printer.printError("Failed to clear the incremental import marker", e);
+                    success = false;
+                }
+            } else {
+                Printer.printError("Incremental import did not finish with a confirmed checkpoint. " +
+                                   "Reconcile the target before restarting.");
+                success = false;
+            }
+        }
         if (!success) {
             System.exit(1);
         }
+    }
+
+    private static boolean guardIncrementalRun(LoadOptions options, LoadMapping mapping) {
+        if (!options.incrementalMode || options.checkVertex || options.dryRun || options.restore ||
+            options.clearAllData || options.createGraph || options.startFile != 0 || options.endFile != -1 ||
+            options.direct || StringUtils.isNotEmpty(options.pdPeers) || StringUtils.isNotEmpty(options.schema) ||
+            mapping.structs().size() != 1) {
+            return false;
+        }
+
+        InputStruct struct = mapping.structs().get(0);
+        if (skipInput(struct) || !(struct.input() instanceof FileSource source)) {
+            return false;
+        }
+        return source.type() == SourceType.FILE && source.format() == FileFormat.CSV &&
+               source.compression() == Compression.NONE && source.splitCount() <= 1 &&
+               FileUtils.getFile(source.path()).isFile();
     }
 
     public HugeGraphLoader(String[] args) {
@@ -165,7 +209,10 @@ public final class HugeGraphLoader {
     /** Embedded callers may close resources without persisting parsed offsets. */
     public HugeGraphLoader(LoadOptions options, boolean saveProgress) {
         this(options, LoadMapping.of(options.file), saveProgress);
-        // Set concurrency
+        configureExecutorThreads(options);
+    }
+
+    private static void configureExecutorThreads(LoadOptions options) {
         GlobalExecutorManager.setBatchThreadCount(options.batchInsertThreads);
         GlobalExecutorManager.setSingleThreadCount(options.singleInsertThreads);
     }
@@ -175,6 +222,10 @@ public final class HugeGraphLoader {
     }
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
+        this(options, mapping, saveProgress, false);
+    }
+
+    private HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress, boolean guardedIncremental) {
         if (!options.failureMode && options.startFile <= 0 && options.endFile == -1) {
             requireJdbcTableImports(mapping.structs().stream().filter(struct -> !skipInput(struct))
                                            .map(InputStruct::input));
@@ -182,11 +233,12 @@ public final class HugeGraphLoader {
         this.saveProgress = saveProgress;
         this.progressDirectory = options.file != null && options.file.endsWith(Constants.JSON_SUFFIX) ?
                                  Path.of(LoadUtil.getStructDirPrefix(options)) : null;
-        this.context = new LoadContext(options);
+        this.context = new LoadContext(options, guardedIncremental);
         this.options = options;
         this.mapping = mapping;
         this.manager = new TaskManager(this.context);
         this.shutdownHook = new Thread(() -> {
+            this.shutdownHookStarted = true;
             LOG.info("Shutdown hook was triggered");
             this.stopThenShutdown();
         });
@@ -894,6 +946,12 @@ public final class HugeGraphLoader {
         try {
             List<InputTaskItem> taskItems = prepared == null ? this.prepareTaskItems(structs, false) : prepared;
 
+            boolean singleResumableCsv = singleResumableCsv(taskItems);
+            if (this.context.guardedIncremental() && !singleResumableCsv) {
+                LoadException failure = new LoadException("The protected incremental input changed before reading");
+                closeReaders(taskItems, failure);
+                throw failure;
+            }
             if (taskItems.isEmpty()) {
                 LOG.info("No tasks to execute after filtering");
                 return false;
@@ -903,11 +961,7 @@ public final class HugeGraphLoader {
             if (this.reachedMaxReadLines()) {
                 this.context.stopLoadingAtReadLimit();
             }
-            if (taskItems.size() == 1 && taskItems.get(0).reader instanceof LocalFileReader reader) {
-                FileSource source = reader.source();
-                return source.format() == FileFormat.CSV && source.compression() == Compression.NONE;
-            }
-            return false;
+            return singleResumableCsv;
         } catch (CompletionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtimeException) {
@@ -921,6 +975,14 @@ public final class HugeGraphLoader {
         } finally {
             LOG.info("Load end");
         }
+    }
+
+    private static boolean singleResumableCsv(List<InputTaskItem> tasks) {
+        if (tasks.size() == 1 && tasks.get(0).reader instanceof LocalFileReader reader) {
+            FileSource source = reader.source();
+            return source.format() == FileFormat.CSV && source.compression() == Compression.NONE;
+        }
+        return false;
     }
 
     private void runReaderTasks(List<InputTaskItem> taskItems, int parseThreads) {
