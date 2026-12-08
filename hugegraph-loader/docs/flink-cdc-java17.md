@@ -42,6 +42,12 @@ The isolated acceptance fixture keeps enabled MySQL rows flowing through snapsho
 
 Sink configuration is serialized to workers without requiring that file to exist on each worker. The sink uses the public Sink V2 writer lifecycle. Checkpoint flush delegates to the existing graph output logic; this does not add transactional graph writes or an exactly-once guarantee.
 
+### Upgrading jobs that use `skip`
+
+If the previous Loader ran input sections now excluded by `skip`, or if you change which input sections are enabled, start a new job without the previous job's savepoint or checkpoint. Flink generates operator IDs from the job graph. Removing an input can cause another source to reuse its ID, so the old CDC offsets may no longer match the configured sources. Do not use `--allowNonRestoredState` to force recovery across this change.
+
+Take a fresh snapshot into a separate target and verify the rebuilt graph before switching consumers. See [Remaining runtime coverage](#remaining-runtime-coverage) for the limits of snapshotting into an existing graph.
+
 ## Remaining runtime coverage
 
 Edge CDC, broader mapping configurations and custom cluster environments still need runtime acceptance beyond the bounded vertex fixture. For those cases, compare complete IDs and property values through snapshot, mutations, worker recovery and replay against real MySQL and HugeGraph instances.
