@@ -202,6 +202,10 @@ public class FileUploadController extends BaseController {
                         this.checkFileSizeLimit(size, currentJob.getJobSize(), reservedUploadingSize);
                     });
                     if (merged == null) {
+                        if (reserved.estimatedFirstPart()) {
+                            // A fresh upload directory holds only this successfully published part.
+                            mapping.setTotalSize(result.getSize());
+                        }
                         this.service.update(mapping);
                         return result;
                     }
@@ -458,7 +462,7 @@ public class FileUploadController extends BaseController {
             mapping.setJobId(jobId);
             this.fillUploadingReservation(mapping, reservedFileSize);
             this.service.saveFreshUpload(mapping);
-            return new UploadReservation(mapping, previousSize);
+            return new UploadReservation(mapping, previousSize, fileSize == null && total > 1);
         }
 
         // Existing registrations, including legacy ones, continue using their saved path.
@@ -466,7 +470,7 @@ public class FileUploadController extends BaseController {
         try {
             this.fillUploadingReservation(mapping, reservedFileSize);
             this.service.update(mapping);
-            return new UploadReservation(mapping, previousSize);
+            return new UploadReservation(mapping, previousSize, false);
         } catch (RuntimeException | Error failure) {
             if (createdDirectory) {
                 this.removeUnusedUploadDirectory(directory, failure);
@@ -486,7 +490,7 @@ public class FileUploadController extends BaseController {
         }
     }
 
-    private record UploadReservation(FileMapping mapping, long previousSize) {
+    private record UploadReservation(FileMapping mapping, long previousSize, boolean estimatedFirstPart) {
     }
 
     private void checkLegacyUploadPath(int jobId, String fileName, Path legacyPath) {

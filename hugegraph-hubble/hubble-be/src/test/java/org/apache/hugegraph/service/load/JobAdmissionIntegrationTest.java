@@ -901,6 +901,76 @@ public class JobAdmissionIntegrationTest {
         Assert.assertEquals("namex\nx", Files.readString(Path.of(completed.getPath())));
     }
 
+    @Test
+    public void testFirstPartEstimateDoesNotReserveQuotaAfterSuccessfulWrite() throws Exception {
+        JobManager job = this.seedJob();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(15L);
+        FileUploadController upload = this.uploadController();
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(upload).build();
+        String name = "parts.csv";
+        String sibling = "other.csv";
+        var tokens = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name, sibling));
+
+        var other = new MockMultipartFile("file", sibling, "text/csv", "name\n".getBytes());
+        var writing = new CountDownLatch(1);
+        var publish = new CountDownLatch(1);
+        var first = new MockMultipartFile("file", name, "text/csv", "namex\n".getBytes()) {
+            @Override
+            public void transferTo(File destination) throws IOException {
+                writing.countDown();
+                await(publish);
+                super.transferTo(destination);
+            }
+        };
+        ExecutorService request = Executors.newSingleThreadExecutor();
+        try {
+            var uploadResult = request.submit(() ->
+                    upload.upload("DEFAULT", "hugegraph", job.getId(), first, name, null, tokens.get(name), 2, 0));
+            Assert.assertTrue(writing.await(5L, TimeUnit.SECONDS));
+            Throwable quota = Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+                    upload.upload("DEFAULT", "hugegraph", job.getId(), other, sibling, null,
+                                  tokens.get(sibling), 1, 0));
+            Assert.assertEquals("load.upload.file.exceed-total-size", quota.getMessage());
+            publish.countDown();
+            Assert.assertEquals(FileUploadResult.Status.SUCCESS, uploadResult.get(5L, TimeUnit.SECONDS).getStatus());
+        } finally {
+            publish.countDown();
+            stop(request);
+        }
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(FileMappingStatus.UPLOADING, pending.getFileStatus());
+        Assert.assertEquals(6L, pending.getTotalSize());
+        this.multipartUpload(mvc, job, other, tokens.get(sibling), 1, 0)
+            .andExpect(jsonPath("$.status").value("SUCCESS"));
+        var last = new MockMultipartFile("file", name, "text/csv", "x".getBytes());
+        this.multipartUpload(mvc, job, last, tokens.get(name), 2, 1).andExpect(jsonPath("$.status").value("SUCCESS"));
+
+        FileMapping completed = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(FileMappingStatus.COMPLETED, completed.getFileStatus());
+        Assert.assertEquals("namex\nx", Files.readString(Path.of(completed.getPath())));
+        Assert.assertEquals(12L, this.jobs.get(job.getId()).getJobSize());
+    }
+
+    @Test
+    public void testDeclaredUploadSizeStillReservesQuotaAfterFirstPart() throws Exception {
+        JobManager job = this.seedJob();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(15L);
+        FileUploadController upload = this.uploadController();
+        String name = "declared.csv";
+        String sibling = "other.csv";
+        var tokens = upload.fileToken("DEFAULT", "hugegraph", job.getId(), List.of(name, sibling));
+        var first = new MockMultipartFile("file", name, "text/csv", "namex\n".getBytes());
+        Assert.assertEquals(FileUploadResult.Status.SUCCESS,
+                upload.upload("DEFAULT", "hugegraph", job.getId(), first, name, 12L, tokens.get(name), 2, 0).getStatus());
+        FileMapping pending = this.mappings.get("DEFAULT", "hugegraph", job.getId(), name);
+        Assert.assertEquals(12L, pending.getTotalSize());
+        var other = new MockMultipartFile("file", sibling, "text/csv", "name\n".getBytes());
+        Throwable quota = Assert.assertThrows(org.apache.hugegraph.exception.ExternalException.class, () ->
+                upload.upload("DEFAULT", "hugegraph", job.getId(), other, sibling, null,
+                              tokens.get(sibling), 1, 0));
+        Assert.assertEquals("load.upload.file.exceed-total-size", quota.getMessage());
+    }
+
     private ResultActions multipartUpload(MockMvc mvc, JobManager job, MockMultipartFile part,
                                           String token, int total, int index) throws Exception {
         String endpoint = Constant.API_VERSION + "graphspaces/DEFAULT/graphs/hugegraph/job-manager/" +
