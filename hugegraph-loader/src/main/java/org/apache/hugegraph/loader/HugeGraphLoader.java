@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -73,6 +74,7 @@ import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.reader.InputReader;
+import org.apache.hugegraph.loader.reader.Readable;
 import org.apache.hugegraph.loader.reader.file.LocalFileReader;
 import org.apache.hugegraph.loader.reader.hdfs.HDFSFileReader;
 import org.apache.hugegraph.loader.reader.kafka.KafkaReader;
@@ -102,6 +104,7 @@ public final class HugeGraphLoader {
     private final TaskManager manager;
     private final LoadOptions options;
     private final Object readLimitLock = new Object();
+    private final Map<Readable, InputProgress> filesEndedAtLimit = new ConcurrentHashMap<>();
     private final Thread shutdownHook;
     private volatile boolean loadStarted;
     private final boolean saveProgress;
@@ -690,7 +693,13 @@ public final class HugeGraphLoader {
             this.manager.waitFinished();
             keepPartialProgress = singleResumableCsv && options.incrementalMode && !options.failureMode &&
                                   !options.dryRun && this.context.stoppedAtReadLimit() && this.context.noError();
+            if (!this.filesEndedAtLimit.isEmpty() && this.context.stoppedAtReadLimit() && this.context.noError() &&
+                summary.totalReadFailures() == 0L && summary.totalParseFailures() == 0L &&
+                summary.totalInsertFailures() == 0L) {
+                this.filesEndedAtLimit.forEach((file, progress) -> progress.markLoaded(file, true));
+            }
         } finally {
+            this.filesEndedAtLimit.clear();
             this.cleanupEmptyProgress(keepPartialProgress);
             summary.calculateTotalTime(ElemType.VERTEX);
             summary.calculateTotalTime(ElemType.EDGE);
@@ -970,6 +979,14 @@ public final class HugeGraphLoader {
                 reader.confirmOffset();
                 boolean fullyRead = exhausted && !reachedMaxReadLines && !this.context.stopped();
                 this.context.newProgress().markLoaded(struct, reader, fullyRead);
+                if (reachedMaxReadLines && !this.context.stopped() && this.options.incrementalMode &&
+                    !this.options.checkVertex && !this.options.failureMode && !this.options.dryRun &&
+                    reader instanceof LocalFileReader fileReader &&
+                    fileReader.source().compression() != Compression.ORC &&
+                    fileReader.source().compression() != Compression.PARQUET && fileReader.atEndOfReadable()) {
+                    // The read cap can be an exact EOF. Only commit that completion after draining writes.
+                    this.filesEndedAtLimit.put(fileReader.readable(), this.context.newProgress().get(struct.id()));
+                }
 
                 this.handleParseFailure();
                 lines = new ArrayList<>(batchSize);

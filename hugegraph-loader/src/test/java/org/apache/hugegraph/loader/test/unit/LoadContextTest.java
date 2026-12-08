@@ -1354,6 +1354,102 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testCsvDirectoryProgressMovesToNextFileAtExactLimit() throws Exception {
+        Path directory = this.folder.newFolder("csv-limit-boundary").toPath();
+        Files.write(directory.resolve("first.csv"), List.of("id", "a", "b"));
+        Files.write(directory.resolve("second.csv"), List.of("id", "c", "d", "e"));
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.folder.newFile("csv-limit-boundary-mapping.json").toPath();
+            writePersonFileMapping(mapping, directory, Compression.NONE);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            this.loadFile(options);
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Set.of("first.csv"), LoadProgress.parse(options).get("people").loadedItems().keySet());
+        }
+    }
+
+    @Test
+    public void testCsvDirectoryRetainsCompletedFilesAcrossIncreasingCaps() throws Exception {
+        Path directory = this.folder.newFolder("csv-increasing-limit").toPath();
+        Files.write(directory.resolve("first.csv"), List.of("id", "a"));
+        Files.write(directory.resolve("second.csv"), List.of("id", "b", "c"));
+        Files.write(directory.resolve("third.csv"), List.of("id", "d", "e", "f"));
+        List<String> files = List.of("first.csv", "second.csv", "third.csv");
+        List<String> ids = List.of("a", "b", "c", "d", "e", "f");
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.folder.newFile("csv-increasing-limit-mapping.json").toPath();
+            writePersonFileMapping(mapping, directory, Compression.NONE);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            for (int cap = 1; cap <= 3; cap++) {
+                options.maxReadLines = cap;
+                this.loadFile(options);
+                Assert.assertEquals(ids.subList(0, cap * (cap + 1) / 2), List.copyOf(server.submittedVertexIds));
+                InputProgress progress = LoadProgress.parse(options).get("people");
+                Assert.assertEquals(Set.copyOf(files.subList(0, cap)), progress.loadedItems().keySet());
+                Assert.assertTrue(progress.loadingItems().isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void testExactCapProbeDoesNotWriteOrConfirmAdditionalSumRecord() throws Exception {
+        Path source = this.folder.newFile("sum-limit.csv").toPath();
+        Files.write(source, List.of("id,amount", "a,5", "b,5", "c,5"));
+        try (ModeServer server = new ModeServer()) {
+            server.sumAmounts = true;
+            Path mapping = this.folder.newFile("sum-limit-mapping.json").toPath();
+            Files.writeString(mapping, JsonUtil.toJson(Map.of("version", "2.0", "structs", List.of(Map.of(
+                    "id", "people", "input", Map.of("type", "FILE", "path", source.toString()),
+                    "vertices", List.of(Map.of("label", "person", "id", "id",
+                                               "update_strategies", Map.of("amount", "SUM"))))))));
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.timeout = 2;
+            options.retryTimes = 0;
+            this.loadFile(options);
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+            InputProgress progress = LoadProgress.parse(options).get("people");
+            Assert.assertTrue(progress.loadedItems().isEmpty());
+            Assert.assertEquals(3L, progress.loadingItem("sum-limit.csv").offset());
+
+            options.maxReadLines = 1;
+            this.loadFile(options);
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5), server.vertexAmounts);
+            Assert.assertEquals(Set.of("sum-limit.csv"),
+                                LoadProgress.parse(options).get("people").loadedItems().keySet());
+        }
+    }
+
+    @Test
+    public void testFailedExactCapDrainDoesNotPublishCompletedFile() throws Exception {
+        Path directory = this.folder.newFolder("failed-cap-end").toPath();
+        Files.write(directory.resolve("first.csv"), List.of("id", "a", "b"));
+        Files.write(directory.resolve("second.csv"), List.of("id", "c"));
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.folder.newFile("failed-cap-end-mapping.json").toPath();
+            writePersonFileMapping(mapping, directory, Compression.NONE);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.retryTimes = 0;
+            options.batchFailureFallback = false;
+            server.rejectVertices = true;
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            try {
+                Assert.assertFalse(loader.load());
+            } finally {
+                loader.shutdown();
+            }
+            InputProgress progress = LoadProgress.parse(options).get("people");
+            Assert.assertTrue(progress == null || progress.loadedItems().isEmpty());
+
+            server.rejectVertices = false;
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Set.of("first.csv"),
+                                LoadProgress.parse(options).get("people").loadedItems().keySet());
+        }
+    }
+
+    @Test
     public void testIncrementalCsvResumesAfterFiniteLimit() throws Exception {
         try (ModeServer server = new ModeServer()) {
             Path source = this.folder.newFile("people.csv").toPath();
@@ -1916,7 +2012,9 @@ public class LoadContextTest {
         private volatile GraphMode mode = GraphMode.LOADING;
         private final List<String> submittedVertexIds = Collections.synchronizedList(new ArrayList<>());
         private final List<String> submittedEdgeIds = Collections.synchronizedList(new ArrayList<>());
+        private final Map<String, Integer> vertexAmounts = Collections.synchronizedMap(new HashMap<>());
         private volatile boolean rejectVertices;
+        private volatile boolean sumAmounts;
         private volatile String failure;
         private volatile String readFailure;
         private volatile boolean dropModeResponse;
@@ -1997,25 +2095,57 @@ public class LoadContextTest {
                         }
                     }
                 } else if (path.endsWith("/schema/propertykeys")) {
-                    response = "{\"propertykeys\":[]}";
+                    response = this.sumAmounts ? """
+                            {"propertykeys":[{"id":1,"name":"amount","data_type":"INT",
+                                              "cardinality":"SINGLE","aggregate_type":"SUM"}]}
+                            """ : "{\"propertykeys\":[]}";
                 } else if (path.endsWith("/schema/edgelabels")) {
                     response = "{\"edgelabels\":[{\"id\":2,\"name\":\"knows\",\"frequency\":\"SINGLE\"," +
                                "\"links\":[{\"person\":\"person\"}]}]}";
                 } else if (path.endsWith("/schema/vertexlabels")) {
-                    response = "{\"vertexlabels\":[{\"id\":1,\"name\":\"person\"," +
-                               "\"id_strategy\":\"CUSTOMIZE_STRING\"}]}";
-                } else if (path.endsWith("/graph/vertices/batch") && exchange.getRequestMethod().equals("POST")) {
+                    response = this.sumAmounts ? """
+                            {"vertexlabels":[{"id":1,"name":"person","id_strategy":"CUSTOMIZE_STRING",
+                                              "properties":["amount"]}]}
+                            """ : "{\"vertexlabels\":[{\"id\":1,\"name\":\"person\"," +
+                                  "\"id_strategy\":\"CUSTOMIZE_STRING\"}]}";
+                } else if (path.endsWith("/graph/vertices/batch") &&
+                           (exchange.getRequestMethod().equals("POST") ||
+                            this.sumAmounts && exchange.getRequestMethod().equals("PUT"))) {
                     try (InputStream data = new GZIPInputStream(exchange.getRequestBody())) {
-                        List<?> vertices = JsonUtil.fromJson(new String(data.readAllBytes(), StandardCharsets.UTF_8),
-                                                            List.class);
+                        String body = new String(data.readAllBytes(), StandardCharsets.UTF_8);
+                        List<?> vertices;
+                        if (this.sumAmounts) {
+                            if (!exchange.getRequestMethod().equals("PUT")) {
+                                exchange.sendResponseHeaders(400, -1);
+                                exchange.close();
+                                return;
+                            }
+                            Map<?, ?> request = JsonUtil.fromJson(body, Map.class);
+                            if (!Map.of("amount", "SUM").equals(request.get("update_strategies"))) {
+                                exchange.sendResponseHeaders(400, -1);
+                                exchange.close();
+                                return;
+                            }
+                            vertices = (List<?>) request.get("vertices");
+                        } else {
+                            Assert.assertEquals("POST", exchange.getRequestMethod());
+                            vertices = JsonUtil.fromJson(body, List.class);
+                        }
                         List<String> ids = vertices.stream().map(row -> (String) ((Map<?, ?>) row).get("id")).toList();
                         if (this.rejectVertices) {
                             status = 400;
                             response = "{\"exception\":\"java.lang.IllegalArgumentException\",\"message\":\"Rejected\"}";
                         } else {
                             this.submittedVertexIds.addAll(ids);
-                            status = 201;
-                            response = JsonUtil.toJson(ids);
+                            if (this.sumAmounts) {
+                                for (Object vertex : vertices) {
+                                    Map<?, ?> row = (Map<?, ?>) vertex;
+                                    Number amount = (Number) ((Map<?, ?>) row.get("properties")).get("amount");
+                                    this.vertexAmounts.merge((String) row.get("id"), amount.intValue(), Integer::sum);
+                                }
+                            }
+                            status = this.sumAmounts ? 200 : 201;
+                            response = JsonUtil.toJson(this.sumAmounts ? Map.of("vertices", vertices) : ids);
                         }
                     }
                 } else if (path.endsWith("/graph/edges/batch") && exchange.getRequestMethod().equals("POST")) {

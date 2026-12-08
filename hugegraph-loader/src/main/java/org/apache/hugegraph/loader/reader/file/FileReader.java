@@ -49,6 +49,7 @@ public abstract class FileReader extends AbstractReader {
     private Readable readable;
     private FileLineFetcher fetcher;
     private Line nextLine;
+    private boolean readableExhausted;
     private String readableName;
     public FileReader(FileSource source) {
         this.source = source;
@@ -140,6 +141,11 @@ public abstract class FileReader extends AbstractReader {
         this.newProgress.confirmOffset();
     }
 
+    public boolean atEndOfReadable() {
+        return this.readable != null && this.nextLine == null &&
+               (this.readableExhausted || this.fetcher != null && this.fetcher.atEndOfStream());
+    }
+
     @Override
     public boolean hasNext() {
         if (this.nextLine != null) {
@@ -188,6 +194,7 @@ public abstract class FileReader extends AbstractReader {
         Line line;
         try {
             while ((line = this.fetcher.fetch()) == null) {
+                this.readableExhausted = true;
                 // The current file is read at the end, ready to read next one
                 this.fetcher.closeReader();
                 if (!this.openNextReadable()) {
@@ -231,6 +238,7 @@ public abstract class FileReader extends AbstractReader {
     private boolean moveToNextReadable() {
         boolean hasNext = this.readables.hasNext();
         if (hasNext) {
+            this.readableExhausted = false;
             this.readable = this.readables.next();
             this.readableName = this.readable.name();
         }

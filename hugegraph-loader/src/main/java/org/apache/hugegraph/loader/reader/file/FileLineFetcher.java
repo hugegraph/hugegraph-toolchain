@@ -191,6 +191,22 @@ public class FileLineFetcher extends LineFetcher {
         this.source().header(header);
     }
 
+    boolean atEndOfStream() {
+        if (this.reader == null) {
+            return false;
+        }
+        try {
+            // BufferedReader may first skip the LF following a previous readLine() ending in CR.
+            this.reader.mark(2);
+            boolean end = this.reader.read() == -1;
+            this.reader.reset();
+            return end;
+        } catch (IOException e) {
+            LOG.debug("Unable to check end of stream without advancing file progress", e);
+            return false;
+        }
+    }
+
     public void skipOffset(Readable readable, long offset) {
         if (offset <= 0) {
             return;
