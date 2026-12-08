@@ -26,6 +26,7 @@ import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.util.DateUtil;
 import org.apache.hugegraph.loader.util.HugeClientHolder;
+import org.apache.hugegraph.loader.util.LoadUtil;
 import org.slf4j.Logger;
 
 import lombok.SneakyThrows;
@@ -63,6 +64,8 @@ public final class LoadContext implements Cloneable {
     private volatile boolean noError;
     private volatile Throwable failure;
     private final LoadOptions options;
+    private final String ownedProgressDirectory;
+    private final boolean progressDirectoryManaged;
     private final boolean guardedIncremental;
     private volatile boolean progressSaved;
     private final LoadSummary summary;
@@ -83,7 +86,14 @@ public final class LoadContext implements Cloneable {
     }
 
     public LoadContext(LoadOptions options, String guardedBinding) {
-        this(options, null, guardedBinding);
+        this(options, null, guardedBinding, null, false);
+    }
+
+    public static LoadContext forLoader(LoadOptions options, String guardedBinding, String ownedProgressDirectory) {
+        if (ownedProgressDirectory == null && (guardedBinding != null || options.incrementalMode)) {
+            throw new LoadException("Loader has no progress directory");
+        }
+        return new LoadContext(options, null, guardedBinding, ownedProgressDirectory, true);
     }
 
     /**
@@ -93,21 +103,29 @@ public final class LoadContext implements Cloneable {
      */
     public static LoadContext forOffline(LoadOptions options, SchemaCache schemaCache) {
         return new LoadContext(Objects.requireNonNull(options, "options"),
-                               Objects.requireNonNull(schemaCache, "schemaCache"), null);
+                               Objects.requireNonNull(schemaCache, "schemaCache"), null, null, false);
     }
 
     @SneakyThrows
-    private LoadContext(LoadOptions options, SchemaCache schemaCache, String guardedBinding) {
+    private LoadContext(LoadOptions options, SchemaCache schemaCache,
+                        String guardedBinding, String ownedProgressDirectory, boolean progressDirectoryManaged) {
         boolean guardedIncremental = guardedBinding != null;
         this.timestamp = DateUtil.now("yyyyMMdd-HHmmss");
         this.closed = false;
         this.stopReason = null;
         this.noError = true;
         this.options = options;
+        this.ownedProgressDirectory = ownedProgressDirectory;
+        this.progressDirectoryManaged = progressDirectoryManaged;
         this.guardedIncremental = guardedIncremental;
         this.summary = new LoadSummary();
-        this.oldProgress = schemaCache == null ? LoadProgress.parseForLoad(options, guardedBinding) :
-                           LoadProgress.parse(options);
+        if (schemaCache != null) {
+            this.oldProgress = LoadProgress.parse(options);
+        } else if (progressDirectoryManaged && ownedProgressDirectory == null) {
+            this.oldProgress = new LoadProgress();
+        } else {
+            this.oldProgress = LoadProgress.parseForLoad(options, guardedBinding, ownedProgressDirectory);
+        }
         this.newProgress = guardedIncremental ? this.oldProgress.nextGuardedCheckpoint() : new LoadProgress();
         this.loggers = new ConcurrentHashMap<>();
         if (schemaCache != null) {
@@ -189,6 +207,16 @@ public final class LoadContext implements Cloneable {
         if (this.failure != null) {
             throw new LoadException("Loading failed without recoverable progress", this.failure);
         }
+    }
+
+    public String progressDirectory() {
+        if (!this.progressDirectoryManaged) {
+            return LoadUtil.getStructDirPrefix(this.options);
+        }
+        if (this.ownedProgressDirectory == null) {
+            throw new LoadException("Loader has no progress directory");
+        }
+        return this.ownedProgressDirectory;
     }
 
     public LoadOptions options() {

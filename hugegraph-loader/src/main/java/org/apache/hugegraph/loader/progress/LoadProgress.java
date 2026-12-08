@@ -256,10 +256,11 @@ public final class LoadProgress {
     }
 
     public void write(LoadContext context) throws IOException {
-        String fileName = format(context.options(), context.timestamp());
+        String directory = context.progressDirectory();
+        String fileName = format(directory, context.timestamp());
         File file = FileUtils.getFile(fileName);
         String json = JsonUtil.toJson(this);
-        File latest = latestProgressFile(context.options(), context.guardedIncremental());
+        File latest = latestProgressFile(directory, context.guardedIncremental());
         if (context.guardedIncremental()) {
             if (latest != null) {
                 LoadProgress.read(latest).verifyTarget(this.checkpointTarget);
@@ -280,32 +281,43 @@ public final class LoadProgress {
     }
 
     public static LoadProgress parse(LoadOptions options) {
-        if (!options.incrementalMode) {
-            return new LoadProgress();
-        }
+        return options.incrementalMode ? readLatest(LoadUtil.getStructDirPrefix(options)) : new LoadProgress();
+    }
+
+    private static LoadProgress readLatest(String directory) {
         try {
-            File latest = latestProgressFile(options, false);
+            File latest = latestProgressFile(directory, false);
             return latest == null ? new LoadProgress() : LoadProgress.read(latest);
         } catch (IOException | UncheckedIOException e) {
             throw new LoadException("Failed to read progress file", e);
         }
     }
 
-    public static void validateGuardedCheckpoint(LoadOptions options, String guardedBinding) {
-        readGuardedCheckpoint(options, guardedBinding, true);
+    public static void validateGuardedCheckpoint(LoadOptions options, String guardedBinding, String directory) {
+        readGuardedCheckpoint(options, guardedBinding, directory, true);
     }
 
     public static LoadProgress parseForLoad(LoadOptions options, String guardedBinding) {
-        if (guardedBinding != null) {
-            return readGuardedCheckpoint(options, guardedBinding, false);
+        return parseForLoad(options, guardedBinding, null);
+    }
+
+    public static LoadProgress parseForLoad(LoadOptions options, String guardedBinding, String ownedDirectory) {
+        String directory = ownedDirectory;
+        if (directory == null &&
+            (guardedBinding != null || options.incrementalMode ||
+             (options.file != null && options.file.endsWith(Constants.JSON_SUFFIX)))) {
+            directory = LoadUtil.getStructDirPrefix(options);
         }
-        LoadProgress progress = parse(options);
+        if (guardedBinding != null) {
+            return readGuardedCheckpoint(options, guardedBinding, directory, false);
+        }
+        LoadProgress progress = options.incrementalMode ? readLatest(directory) : new LoadProgress();
         if (progress.checkpointTarget != null) {
             throw unguardedCheckpointError();
         }
-        if (!options.incrementalMode && options.file != null && options.file.endsWith(Constants.JSON_SUFFIX)) {
+        if (!options.incrementalMode && directory != null) {
             try {
-                requireUnguardedCheckpoint(latestProgressFile(options, false));
+                requireUnguardedCheckpoint(latestProgressFile(directory, false));
             } catch (IOException e) {
                 throw new LoadException("Failed to read progress file", e);
             }
@@ -314,13 +326,13 @@ public final class LoadProgress {
     }
 
     private static LoadProgress readGuardedCheckpoint(LoadOptions options, String guardedBinding,
-                                                      boolean allowMissingDirectory) {
+                                                      String directory, boolean allowMissingDirectory) {
         if (!options.incrementalMode || options.direct || (options.pdPeers != null && !options.pdPeers.isEmpty())) {
             throw new LoadException("Protected incremental import requires incremental mode " +
                                     "and a configured HTTP endpoint");
         }
         try {
-            File dir = FileUtils.getFile(LoadUtil.getStructDirPrefix(options));
+            File dir = FileUtils.getFile(directory);
             File latest;
             try {
                 latest = latestProgressFile(dir);
@@ -390,8 +402,8 @@ public final class LoadProgress {
         return new LoadException("Checkpoint has a guarded target binding. Use protected incremental import.");
     }
 
-    private static File latestProgressFile(LoadOptions options, boolean guardedIncremental) throws IOException {
-        File dir = FileUtils.getFile(LoadUtil.getStructDirPrefix(options));
+    private static File latestProgressFile(String directory, boolean guardedIncremental) throws IOException {
+        File dir = FileUtils.getFile(directory);
         if (guardedIncremental) {
             return latestProgressFile(dir);
         }
@@ -432,10 +444,13 @@ public final class LoadProgress {
     }
 
     public static String format(LoadOptions options, String timestamp) {
-        String dir = LoadUtil.getStructDirPrefix(options);
-        String name = Constants.LOAD_PROGRESS + Constants.UNDERLINE_STR +
-                      timestamp;
-        return Paths.get(dir, name).toString();
+        return format(LoadUtil.getStructDirPrefix(options), timestamp);
+    }
+
+
+    private static String format(String directory, String timestamp) {
+        String name = Constants.LOAD_PROGRESS + Constants.UNDERLINE_STR + timestamp;
+        return Paths.get(directory, name).toString();
     }
 
     private static final class SortedSetSerializer extends StdSerializer<Set<?>> {

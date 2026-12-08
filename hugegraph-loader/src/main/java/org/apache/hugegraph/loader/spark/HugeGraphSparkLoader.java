@@ -435,7 +435,7 @@ public class HugeGraphSparkLoader implements Serializable {
                 rows.forEachRemaining(row -> loadRow(struct, row, context, builders,
                                                      options.checkVertex));
             } finally {
-                context.close();
+                context.close(false);
             }
         }
     }

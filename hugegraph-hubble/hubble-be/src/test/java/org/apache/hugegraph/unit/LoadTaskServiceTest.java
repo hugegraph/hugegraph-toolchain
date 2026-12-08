@@ -18,21 +18,30 @@
 
 package org.apache.hugegraph.unit;
 
+import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.UndeclaredThrowableException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.GraphConnection;
 import org.apache.hugegraph.entity.enums.LoadStatus;
 import org.apache.hugegraph.entity.load.FileMapping;
@@ -40,15 +49,22 @@ import org.apache.hugegraph.entity.load.FileSetting;
 import org.apache.hugegraph.entity.load.ListFormat;
 import org.apache.hugegraph.entity.load.LoadParameter;
 import org.apache.hugegraph.entity.load.LoadTask;
+import org.apache.hugegraph.entity.load.NullValues;
+import org.apache.hugegraph.entity.load.VertexMapping;
+import org.apache.hugegraph.entity.schema.VertexLabelEntity;
+import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.handler.LoadTaskExecutor;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
+import org.apache.hugegraph.loader.progress.IncrementalRunGuard;
 import org.apache.hugegraph.loader.util.LoadUtil;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.service.load.LoadTaskService;
+import org.apache.hugegraph.service.schema.VertexLabelService;
+import org.apache.hugegraph.structure.constant.IdStrategy;
 import org.apache.hugegraph.mapper.load.LoadTaskMapper;
 import org.apache.hugegraph.testutil.Assert;
 import org.apache.hugegraph.testutil.NativeCleanupTestSupport;
@@ -382,6 +398,123 @@ public class LoadTaskServiceTest {
                 Mockito.verify(construction.constructed().get(0)).shutdown();
             }
         }
+    }
+
+    @Test
+    public void testBuildLoadTaskPublishesMappingUnderLoaderOwnership() throws Exception {
+        Path source = this.folder.newFile("people.csv").toPath();
+        Files.writeString(source, "id\na\n");
+        Path published = source.resolveSibling("mapping.json");
+        Path progress = source.resolveSibling("mapping");
+        byte[] priorMapping = "existing mapping".getBytes(StandardCharsets.UTF_8);
+        Files.write(published, priorMapping);
+
+        FileMapping mapping = new FileMapping("DEFAULT", "hugegraph", "people.csv", source.toString());
+        mapping.getFileSetting().setColumnNames(List.of("id"));
+        mapping.getFileSetting().setHasHeader(true);
+        VertexMapping vertex = new VertexMapping(List.of("id"));
+        vertex.setId("person");
+        vertex.setLabel("person");
+        vertex.setNullValues(new NullValues(Set.of(), Set.of()));
+        mapping.getVertexMappings().add(vertex);
+
+        HugeClient schemaClient = Mockito.mock(HugeClient.class);
+        VertexLabelService labels = Mockito.mock(VertexLabelService.class);
+        Mockito.when(labels.get("person", schemaClient)).thenReturn(VertexLabelEntity.builder()
+               .idStrategy(IdStrategy.CUSTOMIZE_STRING).build());
+        LoadTaskService service = new LoadTaskService();
+        this.setField(service, "vlService", labels);
+        Method buildTask = LoadTaskService.class.getDeclaredMethod("buildLoadTask", GraphConnection.class,
+                                                                  FileMapping.class, HugeClient.class);
+        buildTask.setAccessible(true);
+
+        AtomicInteger requests = new AtomicInteger();
+        AtomicBoolean rejectHandshake = new AtomicBoolean();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            boolean reject = rejectHandshake.get();
+            String response = reject ? "{\"exception\":\"jakarta.ws.rs.NotAuthorizedException\"," +
+                                       "\"message\":\"Authentication rejected\"}" :
+                              "{\"versions\":{\"core\":\"1.8.0\",\"api\":\"0.74\"}}";
+            byte[] body = response.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(reject ? 401 : 200, body.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        });
+        server.start();
+        GraphConnection connection = this.connection(null, null);
+        connection.setPort(server.getAddress().getPort());
+        try {
+            try (var ownership = IncrementalRunGuard.acquireOwnership(progress)) {
+                assertBuildLoadTaskFails(buildTask, service, connection, mapping, schemaClient,
+                                         "Another Loader run is using progress directory");
+                Assert.assertArrayEquals(priorMapping, Files.readAllBytes(published));
+                Assert.assertEquals(0, requests.get());
+                Mockito.verifyNoInteractions(labels);
+            }
+
+            Path checkpoint = progress.resolve("load-progress_guarded");
+            Files.writeString(checkpoint, "{\"checkpoint_target\":{}}");
+            assertBuildLoadTaskFails(buildTask, service, connection, mapping, schemaClient,
+                                     "Checkpoint has a guarded target binding");
+            Assert.assertArrayEquals(priorMapping, Files.readAllBytes(published));
+            Assert.assertEquals(0, requests.get());
+            Mockito.verifyNoInteractions(labels);
+            Files.delete(checkpoint);
+
+            LoadOptions recovery = new LoadOptions();
+            recovery.file = published.toString();
+            recovery.incrementalMode = true;
+            assertMappingPublicationRejectsRecovery(recovery);
+            recovery.incrementalMode = false;
+            recovery.failureMode = true;
+            assertMappingPublicationRejectsRecovery(recovery);
+            Assert.assertArrayEquals(priorMapping, Files.readAllBytes(published));
+
+            LoadTask task = (LoadTask) buildTask.invoke(service, connection, mapping, schemaClient);
+            try {
+                Assert.assertEquals("person", LoadMapping.of(published.toString()).structs()
+                                                        .get(0).vertices().get(0).label());
+                Assert.assertThrows(IOException.class, () -> {
+                    try (var ownership = IncrementalRunGuard.acquireOwnership(progress)) {
+                        Assert.fail("Published task did not retain progress ownership");
+                    }
+                });
+            } finally {
+                task.getLoader().shutdown();
+            }
+
+            int previousRequests = requests.get();
+            rejectHandshake.set(true);
+            assertBuildLoadTaskFails(buildTask, service, connection, mapping, schemaClient, "Authentication rejected");
+            try (var ownership = IncrementalRunGuard.acquireOwnership(progress)) {
+                Assert.assertTrue(task.context().closed());
+                Assert.assertTrue(requests.get() > previousRequests);
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void assertMappingPublicationRejectsRecovery(LoadOptions options) {
+        Throwable rejected = Assert.assertThrows(RuntimeException.class,
+                () -> HugeGraphLoader.withPublishedMapping(options, () -> {
+                    throw new AssertionError("Recovery attempted to build a new mapping");
+                }, false));
+        Assert.assertTrue(rejected.getMessage(),
+                          rejected.getMessage().contains("Cannot publish an import mapping during recovery"));
+    }
+
+    private static void assertBuildLoadTaskFails(Method buildTask, LoadTaskService service, GraphConnection connection,
+                                                FileMapping mapping, HugeClient client, String diagnostic) {
+        Throwable rejected = Assert.assertThrows(InvocationTargetException.class,
+                                                 () -> buildTask.invoke(service, connection, mapping, client));
+        Assert.assertTrue(rejected.getCause() instanceof ExternalException);
+        Throwable cause = rejected.getCause().getCause();
+        Assert.assertTrue(cause.getMessage(), cause.getMessage().contains(diagnostic));
     }
 
     @Test

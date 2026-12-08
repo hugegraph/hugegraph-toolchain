@@ -136,7 +136,9 @@ The standalone Loader protects incremental imports when the mapping has exactly 
 and it is an unsplit, uncompressed local CSV file or a directory of such files using
 SUM or APPEND with a finite read limit. Use a configured HTTP endpoint without
 PD discovery, `--direct`, `--check-vertex`, file ranges, or schema and graph setup options.
-This path rejects prefiltering, short IDs, and vertex edge limits.
+This path rejects prefiltering, short IDs, and vertex edge limits. Other mapping and
+option combinations can reread previously loaded rows after a capped run. For resumable
+non-idempotent imports, use a mapping that meets these requirements.
 
 A normal stop at the read limit saves acknowledged progress. Restart with the same mapping,
 endpoint, graph space and graph. Loader checks the selected files, their contents, and their
@@ -155,7 +157,10 @@ start with a separate mapping and progress directory.
 
 Run a Loader build that supports the incomplete-run marker in every process sharing a progress
 directory. Older builds can ignore the marker even when they report the same version number.
-The directory lock coordinates only loaders that acquire it for the same physical directory.
+The CLI and embedded Loader share the lock for the same physical progress directory. Hubble
+also holds that lock while publishing its mapping. The mapping directory must support atomic
+file replacement. Coordinate imports that write to the same graph from other directories or
+through Spark and Flink separately.
 
 #### Kafka offsets
 

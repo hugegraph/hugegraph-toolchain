@@ -43,7 +43,6 @@ import org.apache.hugegraph.loader.exception.ReadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.mapping.InputStruct;
-import org.apache.hugegraph.loader.util.LoadUtil;
 import org.apache.hugegraph.util.JsonUtil;
 import org.apache.hugegraph.util.Log;
 import org.slf4j.Logger;
@@ -63,7 +62,7 @@ public final class FailLogger {
     public FailLogger(LoadContext context, InputStruct struct) {
         this.options = context.options();
         this.struct = struct;
-        String prefix = LoadUtil.getStructDirPrefix(context.options());
+        String prefix = context.progressDirectory();
         String parentDir = Paths.get(prefix, Constants.FAILURE_DATA).toString();
         // The files under failure path are like:
         // mapping/failure-data/input-1.error

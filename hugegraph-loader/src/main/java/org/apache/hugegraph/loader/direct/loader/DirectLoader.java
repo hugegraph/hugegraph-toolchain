@@ -52,16 +52,19 @@ public abstract class DirectLoader<T, R> implements Serializable {
 
     protected List<ElementBuilder> getElementBuilders() {
         LoadContext context = new LoadContext(loadOptions);
-        context.schemaCache().updateAll();
-        List<ElementBuilder> buildersForGraphElement = new LinkedList<>();
-        for (VertexMapping vertexMapping : struct.vertices()) {
-            buildersForGraphElement.add(new VertexBuilder(context, struct, vertexMapping));
+        try {
+            context.schemaCache().updateAll();
+            List<ElementBuilder> buildersForGraphElement = new LinkedList<>();
+            for (VertexMapping vertexMapping : struct.vertices()) {
+                buildersForGraphElement.add(new VertexBuilder(context, struct, vertexMapping));
+            }
+            for (EdgeMapping edgeMapping : struct.edges()) {
+                buildersForGraphElement.add(new EdgeBuilder(context, struct, edgeMapping));
+            }
+            return buildersForGraphElement;
+        } finally {
+            context.close(false);
         }
-        for (EdgeMapping edgeMapping : struct.edges()) {
-            buildersForGraphElement.add(new EdgeBuilder(context, struct, edgeMapping));
-        }
-        context.close();
-        return buildersForGraphElement;
     }
 
     abstract JavaPairRDD<T, R> buildVertexAndEdge(Dataset<Row> ds);

@@ -2152,6 +2152,94 @@ public class LoadContextTest {
         }
     }
 
+    @Test
+    public void testEmbeddedCheckpointStaysInOwnedDirectoryAfterOptionsFileChanges() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path firstMapping = this.writeIncrementalCliInput(server);
+            Path secondMapping = this.folder.getRoot().toPath().resolve("second-owner.json");
+            Files.copy(firstMapping, secondMapping);
+            LoadOptions firstOptions = finiteFileOptions(server, firstMapping);
+            LoadOptions secondOptions = finiteFileOptions(server, secondMapping);
+            Path secondCheckpoint = Path.of(LoadProgress.format(secondOptions, "2000-01-01"));
+            Files.createDirectories(secondCheckpoint.getParent());
+            byte[] originalSecondCheckpoint = "{\"vertex_progress\":13,\"edge_progress\":0,\"input_progress\":{}}"
+                                              .getBytes(StandardCharsets.UTF_8);
+            Files.write(secondCheckpoint, originalSecondCheckpoint);
+
+            HugeGraphLoader first = new HugeGraphLoader(firstOptions);
+            try {
+                HugeGraphLoader second = new HugeGraphLoader(secondOptions, false);
+                try {
+                    firstOptions.file = secondMapping.toString();
+                    try {
+                        Assert.assertTrue(first.load());
+                    } finally {
+                        first.shutdown();
+                    }
+                    Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+                    Assert.assertFalse(second.context().closed());
+                    Assert.assertArrayEquals(originalSecondCheckpoint, Files.readAllBytes(secondCheckpoint));
+                    Assert.assertEquals(13L, LoadProgress.parse(secondOptions).vertexLoaded());
+                    LoadProgress firstCheckpoint = LoadProgress.parse(finiteFileOptions(server, firstMapping));
+                    Assert.assertEquals(2L, firstCheckpoint.vertexLoaded());
+                    Assert.assertEquals(3L, firstCheckpoint.get("people").loadingItem("cli-people.csv").offset());
+
+                    int requests = server.requests;
+                    String blocked = this.runIncrementalCli(server, secondMapping, 1, "--dry-run", "true");
+                    Assert.assertTrue(blocked, blocked.contains("Another Loader run is using progress directory"));
+                    Assert.assertEquals(requests, server.requests);
+                } finally {
+                    second.shutdown();
+                }
+            } finally {
+                first.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void testEmbeddedLoaderCannotAdoptProgressDirectoryAfterConstruction() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            LoadOptions ownerOptions = finiteFileOptions(server, mapping);
+            Path checkpoint = Path.of(LoadProgress.format(ownerOptions, "2000-01-01"));
+            Files.createDirectories(checkpoint.getParent());
+            byte[] priorCheckpoint = "{\"vertex_progress\":13,\"edge_progress\":0,\"input_progress\":{}}"
+                                     .getBytes(StandardCharsets.UTF_8);
+            Files.write(checkpoint, priorCheckpoint);
+
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.file = null;
+            options.incrementalMode = false;
+            HugeGraphLoader owner = new HugeGraphLoader(ownerOptions, false);
+            try {
+                HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(mapping.toString()), true);
+                try {
+                    options.file = mapping.toString();
+                    Assert.assertTrue(loader.load());
+                    Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+
+                    LoadException rejected = null;
+                    try {
+                        loader.shutdown();
+                    } catch (LoadException e) {
+                        rejected = e;
+                    }
+                    Assert.assertTrue(loader.context().closed());
+                    Assert.assertArrayEquals(priorCheckpoint, Files.readAllBytes(checkpoint));
+                    Assert.assertEquals(13L, LoadProgress.parse(ownerOptions).vertexLoaded());
+                    Assert.assertNotNull(rejected);
+                    Assert.assertTrue(rejected.getMessage(),
+                                      rejected.getMessage().contains("Loader has no progress directory"));
+                } finally {
+                    loader.shutdown();
+                }
+            } finally {
+                owner.shutdown();
+            }
+        }
+    }
+
     private void assertConcurrentCliRejected(ModeServer owner, Path mapping, boolean incremental,
                                              ModeServer contender, Path contenderMapping, String... contenderArgs)
                                              throws Exception {

@@ -21,6 +21,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -35,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -52,6 +54,7 @@ import org.apache.hugegraph.loader.task.ParseTaskBuilder.ParseTask;
 import org.apache.hugegraph.loader.task.TaskManager;
 import org.apache.hugegraph.loader.util.HugeClientHolder;
 import org.apache.hugegraph.loader.util.LoadUtil;
+import org.apache.hugegraph.loader.util.MappingUtil;
 import org.apache.hugegraph.structure.schema.SchemaLabel;
 import org.apache.hugegraph.util.ExecutorUtil;
 import org.apache.hugegraph.loader.util.Printer;
@@ -161,10 +164,11 @@ public final class HugeGraphLoader {
         String guardedBinding = null;
         if (guardIncrementalRun(options, mapping, progressDirectory)) {
             guardedBinding = guardedCheckpointBinding(options, mapping, progressDirectory);
-            LoadProgress.validateGuardedCheckpoint(options, guardedBinding);
+            LoadProgress.validateGuardedCheckpoint(options, guardedBinding, progressDirectory.toString());
             run = IncrementalRunGuard.begin(progressDirectory);
         }
-        HugeGraphLoader loader = new HugeGraphLoader(options, () -> mapping, true, guardedBinding, progressDirectory, false);
+        HugeGraphLoader loader = new HugeGraphLoader(options, (file, directory) -> mapping, true,
+                                                    guardedBinding, progressDirectory, false);
         configureExecutorThreads(options);
 
         boolean success;
@@ -245,7 +249,7 @@ public final class HugeGraphLoader {
 
     /** Embedded callers may close resources without persisting parsed offsets. */
     public HugeGraphLoader(LoadOptions options, boolean saveProgress) {
-        this(options, () -> LoadMapping.of(options.file), saveProgress, null, null, true);
+        this(options, (file, directory) -> LoadMapping.of(file), saveProgress, null, null, true);
     }
 
     private static void configureExecutorThreads(LoadOptions options) {
@@ -258,28 +262,71 @@ public final class HugeGraphLoader {
     }
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
-        this(options, () -> mapping, saveProgress, null, null, false);
+        this(options, (file, directory) -> mapping, saveProgress, null, null, false);
     }
 
-    private HugeGraphLoader(LoadOptions options, Supplier<LoadMapping> getMapping,
+    /**
+     * Publish a mapping for a new import and open its Loader under the same directory ownership.
+     */
+    public static HugeGraphLoader withPublishedMapping(LoadOptions options, Supplier<LoadMapping> buildMapping,
+                                                       boolean saveProgress) {
+        requireNewImport(options);
+        return new HugeGraphLoader(options, (file, directory) -> {
+            if (directory == null) {
+                throw new LoadException("Loader has no progress directory");
+            }
+            LoadProgress.parseForLoad(options, null, directory.toString());
+            LoadMapping mapping = buildMapping.get();
+            requireNewImport(options);
+            return publishMapping(mapping, Path.of(file).toAbsolutePath());
+        }, saveProgress, null, null, true);
+    }
+
+    private static void requireNewImport(LoadOptions options) {
+        if (options.incrementalMode || options.failureMode) {
+            throw new LoadException("Cannot publish an import mapping during recovery");
+        }
+    }
+
+    private static LoadMapping publishMapping(LoadMapping mapping, Path file) {
+        try {
+            Path temporary = Files.createTempFile(file.getParent(), ".loader-mapping-", ".json");
+            try {
+                MappingUtil.write(mapping, temporary.toString());
+                LoadMapping published = LoadMapping.of(temporary.toString());
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                return published;
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+        } catch (IOException e) {
+            throw new LoadException("Failed to publish import mapping '%s'", e, file);
+        }
+    }
+
+    private HugeGraphLoader(LoadOptions options, BiFunction<String, Path, LoadMapping> getMapping,
                             boolean saveProgress, String guardedBinding,
                             Path cliDirectory, boolean configureThreads) {
         this.saveProgress = saveProgress;
-        this.progressDirectory = cliDirectory != null ? cliDirectory :
-                                 options.file != null && options.file.endsWith(Constants.JSON_SUFFIX) ?
-                                 Path.of(LoadUtil.getStructDirPrefix(options)) : null;
+        String mappingFile = options.file;
+        Path embeddedDirectory = cliDirectory == null && mappingFile != null &&
+                                 mappingFile.endsWith(Constants.JSON_SUFFIX) ?
+                                 Path.of(LoadUtil.getStructDirPrefix(mappingFile)) : null;
+        this.embeddedOwnership = acquireEmbeddedOwnership(embeddedDirectory);
+        this.progressDirectory = this.embeddedOwnership == null ? cliDirectory : this.embeddedOwnership.directory();
         this.guardedBinding = guardedBinding;
-        this.embeddedOwnership = cliDirectory == null ? acquireEmbeddedOwnership(this.progressDirectory) : null;
         this.options = options;
         LoadContext initializedContext = null;
         TaskManager initializedManager = null;
         try {
-            this.mapping = getMapping.get();
+            this.mapping = getMapping.apply(mappingFile, this.progressDirectory);
             if (!options.failureMode && options.startFile <= 0 && options.endFile == -1) {
                 requireJdbcTableImports(this.mapping.structs().stream().filter(struct -> !skipInput(struct))
                                                    .map(InputStruct::input));
             }
-            initializedContext = new LoadContext(options, guardedBinding);
+            initializedContext = LoadContext.forLoader(options, guardedBinding,
+                                                       this.progressDirectory == null ? null :
+                                                       this.progressDirectory.toString());
             this.context = initializedContext;
             initializedManager = new TaskManager(this.context);
             this.manager = initializedManager;
@@ -921,7 +968,8 @@ public final class HugeGraphLoader {
         summary.startTotalTimer();
         boolean keepPartialProgress = false;
         try {
-            List<InputStruct> inputs = options.failureMode ? this.mapping.structsForFailure(options) :
+            List<InputStruct> inputs = options.failureMode ?
+                                       this.mapping.structsForFailure(this.context.progressDirectory()) :
                                       this.mapping.structs();
             boolean singleResumableCsv = this.loadInputs(inputs, prepared);
             this.manager.waitFinished();
