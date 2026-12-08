@@ -36,6 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class IncrementalRunGuard {
 
     private static final String MARKER_NAME = ".incremental-import-incomplete";
+    private static final String ORDINARY_MARKER = ".incremental-csv-reconciliation";
 
     private static final Set<Object> OWNED_FILES = ConcurrentHashMap.newKeySet();
 
@@ -139,25 +140,50 @@ public final class IncrementalRunGuard {
     }
 
     public static boolean isMarker(Path path) {
-        return MARKER_NAME.equals(path.getFileName().toString());
+        String name = path.getFileName().toString();
+        return MARKER_NAME.equals(name) || ORDINARY_MARKER.equals(name);
     }
 
     public static void requireClear(Path directory) throws IOException {
-        Path marker = directory.resolve(MARKER_NAME);
+        requireClearForCli(directory, false);
+    }
+
+    public static boolean requireClearForCli(Path directory, boolean failureMode) throws IOException {
+        Path guarded = directory.resolve(MARKER_NAME);
+        if (markerExists(guarded)) {
+            throw incompleteRun(guarded, null);
+        }
+        Path ordinary = directory.resolve(ORDINARY_MARKER);
+        boolean reconciling = markerExists(ordinary);
+        if (reconciling && !failureMode) {
+            throw incompleteRun(ordinary, null);
+        }
+        return reconciling;
+    }
+
+    private static boolean markerExists(Path marker) throws IOException {
         try {
             Files.readAttributes(marker, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         } catch (NoSuchFileException absent) {
-            return;
+            return false;
         }
-        throw incompleteRun(marker, null);
+        return true;
     }
 
     public static IncrementalRunGuard begin(Path directory) throws IOException {
+        return begin(directory, MARKER_NAME);
+    }
+
+    public static IncrementalRunGuard beginOrdinaryCsv(Path directory) throws IOException {
+        return begin(directory, ORDINARY_MARKER);
+    }
+
+    private static IncrementalRunGuard begin(Path directory, String markerName) throws IOException {
         directory = ensureDirectory(directory);
         // Persist a newly created progress directory and verify directory sync before admission.
         forceDirectory(directory.getParent());
         forceDirectory(directory);
-        Path marker = directory.resolve(MARKER_NAME);
+        Path marker = directory.resolve(markerName);
         try {
             Files.createFile(marker);
         } catch (FileAlreadyExistsException conflict) {

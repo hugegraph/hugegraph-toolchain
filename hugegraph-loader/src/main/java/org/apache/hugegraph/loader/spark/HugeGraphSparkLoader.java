@@ -429,7 +429,7 @@ public class HugeGraphSparkLoader implements Serializable {
             LoadOptions options = JsonUtil.fromJson(this.optionsJson, LoadOptions.class);
             InputStruct struct = JsonUtil.fromJson(this.structJson, InputStruct.class);
             Map<ElementBuilder, List<GraphElement>> builders = new HashMap<>();
-            LoadContext context = new LoadContext(options);
+            LoadContext context = LoadContext.forNonResumableImport(options);
             try {
                 initPartition(context, struct, builders);
                 rows.forEachRemaining(row -> loadRow(struct, row, context, builders,

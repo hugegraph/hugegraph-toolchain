@@ -260,17 +260,18 @@ public final class LoadProgress {
         String fileName = format(directory, context.timestamp());
         File file = FileUtils.getFile(fileName);
         String json = JsonUtil.toJson(this);
-        File latest = latestProgressFile(directory, context.guardedIncremental());
-        if (context.guardedIncremental()) {
-            if (latest != null) {
-                LoadProgress.read(latest).verifyTarget(this.checkpointTarget);
-                if (latest.getName().compareTo(file.getName()) > 0) {
-                    throw new IOException("The new checkpoint is older than the existing checkpoint " + latest);
-                }
+        File latest = latestProgressFile(directory, context.durableCheckpoint());
+        if (context.guardedIncremental() && latest != null) {
+            LoadProgress.read(latest).verifyTarget(this.checkpointTarget);
+        } else if (!context.guardedIncremental()) {
+            requireUnguardedCheckpoint(latest);
+        }
+        if (context.durableCheckpoint()) {
+            if (latest != null && latest.getName().compareTo(file.getName()) > 0) {
+                throw new IOException("The new checkpoint is older than the existing checkpoint " + latest);
             }
             IncrementalRunGuard.publish(Path.of(fileName), json.getBytes(Constants.CHARSET));
         } else {
-            requireUnguardedCheckpoint(latest);
             FileUtils.write(file, json, Constants.CHARSET, false);
         }
     }

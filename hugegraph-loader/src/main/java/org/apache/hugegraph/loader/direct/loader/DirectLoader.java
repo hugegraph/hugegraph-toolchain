@@ -51,7 +51,7 @@ public abstract class DirectLoader<T, R> implements Serializable {
     }
 
     protected List<ElementBuilder> getElementBuilders() {
-        LoadContext context = new LoadContext(loadOptions);
+        LoadContext context = LoadContext.forNonResumableImport(loadOptions);
         try {
             context.schemaCache().updateAll();
             List<ElementBuilder> buildersForGraphElement = new LinkedList<>();

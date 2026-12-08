@@ -162,6 +162,18 @@ also holds that lock while publishing its mapping. The mapping directory must su
 file replacement. Coordinate imports that write to the same graph from other directories or
 through Spark and Flink separately.
 
+Other CLI incremental runs over local CSV directories keep compatible checkpoints.
+With one plain unsplit CSV input and no file ranges, split vertex/edge loading, stateful
+filters or graph setup, a successful capped run can also resume inside a file. For other
+combinations, verify what the previous run loaded before restarting at a read limit.
+If such a run fails or is interrupted, `.incremental-csv-reconciliation`
+preserves the last confirmed checkpoint and blocks ordinary restart. An explicit
+`--failure-mode true` can still replay its failure journal and leaves the checkpoint and
+marker in place. A successful replay does not consume the original journal. Before
+replaying again or removing the marker, verify what reached the graph.
+A missing response can mean a write already succeeded. Resume only when the graph and
+checkpoint match.
+
 #### Kafka offsets
 
 Loader commits Kafka offsets after all graph writes for the fetched records succeed, including any

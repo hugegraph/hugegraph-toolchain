@@ -117,7 +117,9 @@ public final class HugeGraphLoader {
     private final Map<Readable, InputProgress> filesEndedAtLimit = new ConcurrentHashMap<>();
     private final Thread shutdownHook;
     private volatile boolean loadStarted;
+    private volatile boolean loadFinished;
     private volatile boolean shutdownHookStarted;
+    private IncrementalRunGuard ordinaryCsvGuard;
     private final boolean saveProgress;
     private final Path progressDirectory;
     private final String guardedBinding;
@@ -158,23 +160,30 @@ public final class HugeGraphLoader {
     }
 
     private static boolean loadFromCli(LoadOptions options, Path progressDirectory) throws IOException {
-        IncrementalRunGuard.requireClear(progressDirectory);
+        boolean reconciling = IncrementalRunGuard.requireClearForCli(progressDirectory, options.failureMode);
         LoadMapping mapping = LoadMapping.of(options.file);
         IncrementalRunGuard run = null;
         String guardedBinding = null;
+        boolean ordinaryCsv = false;
         if (guardIncrementalRun(options, mapping, progressDirectory)) {
             guardedBinding = guardedCheckpointBinding(options, mapping, progressDirectory);
             LoadProgress.validateGuardedCheckpoint(options, guardedBinding, progressDirectory.toString());
             run = IncrementalRunGuard.begin(progressDirectory);
+        } else {
+            ordinaryCsv = requiresCsvReconciliation(options, mapping);
         }
-        HugeGraphLoader loader = new HugeGraphLoader(options, (file, directory) -> mapping, true,
-                                                    guardedBinding, progressDirectory, false);
+        HugeGraphLoader loader = new HugeGraphLoader(options, (file, directory) -> mapping, !reconciling,
+                                                    guardedBinding, progressDirectory, false,
+                                                    run != null || ordinaryCsv);
         configureExecutorThreads(options);
 
         boolean success;
         try {
             try {
                 success = loader.load(true);
+                if (ordinaryCsv) {
+                    run = loader.ordinaryCsvGuard;
+                }
             } finally {
                 try {
                     loader.shutdown();
@@ -201,6 +210,14 @@ public final class HugeGraphLoader {
             run.complete();
         }
         return success;
+    }
+
+    private static boolean requiresCsvReconciliation(LoadOptions options, LoadMapping mapping) {
+        return options.incrementalMode && !options.failureMode && !options.dryRun &&
+               mapping.structs().stream().anyMatch(
+                       struct -> !skipInput(struct) && struct.input() instanceof FileSource source &&
+                                 source.type() == SourceType.FILE && source.format() == FileFormat.CSV &&
+                                 Files.isDirectory(Path.of(source.path())));
     }
 
     private static boolean guardIncrementalRun(LoadOptions options, LoadMapping mapping,
@@ -249,7 +266,7 @@ public final class HugeGraphLoader {
 
     /** Embedded callers may close resources without persisting parsed offsets. */
     public HugeGraphLoader(LoadOptions options, boolean saveProgress) {
-        this(options, (file, directory) -> LoadMapping.of(file), saveProgress, null, null, true);
+        this(options, (file, directory) -> LoadMapping.of(file), saveProgress, null, null, true, false);
     }
 
     private static void configureExecutorThreads(LoadOptions options) {
@@ -262,7 +279,7 @@ public final class HugeGraphLoader {
     }
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
-        this(options, (file, directory) -> mapping, saveProgress, null, null, false);
+        this(options, (file, directory) -> mapping, saveProgress, null, null, false, false);
     }
 
     /**
@@ -279,7 +296,7 @@ public final class HugeGraphLoader {
             LoadMapping mapping = buildMapping.get();
             requireNewImport(options);
             return publishMapping(mapping, Path.of(file).toAbsolutePath());
-        }, saveProgress, null, null, true);
+        }, saveProgress, null, null, true, false);
     }
 
     private static void requireNewImport(LoadOptions options) {
@@ -306,7 +323,7 @@ public final class HugeGraphLoader {
 
     private HugeGraphLoader(LoadOptions options, BiFunction<String, Path, LoadMapping> getMapping,
                             boolean saveProgress, String guardedBinding,
-                            Path cliDirectory, boolean configureThreads) {
+                            Path cliDirectory, boolean configureThreads, boolean durableCheckpoint) {
         this.saveProgress = saveProgress;
         String mappingFile = options.file;
         Path embeddedDirectory = cliDirectory == null && mappingFile != null &&
@@ -326,7 +343,7 @@ public final class HugeGraphLoader {
             }
             initializedContext = LoadContext.forLoader(options, guardedBinding,
                                                        this.progressDirectory == null ? null :
-                                                       this.progressDirectory.toString());
+                                                       this.progressDirectory.toString(), durableCheckpoint);
             this.context = initializedContext;
             initializedManager = new TaskManager(this.context);
             this.manager = initializedManager;
@@ -497,6 +514,9 @@ public final class HugeGraphLoader {
                     throw new LoadException("Protected CSV input files changed before reading");
                 }
             }
+            if (this.context.durableCheckpoint() && this.guardedBinding == null) {
+                this.ordinaryCsvGuard = IncrementalRunGuard.beginOrdinaryCsv(this.progressDirectory);
+            }
             this.loadStarted = true;
             this.options.dumpParams();
             // check graph exists
@@ -531,6 +551,7 @@ public final class HugeGraphLoader {
             }
         }
 
+        this.loadFinished = true;
         return this.context.noError();
     }
 
@@ -971,10 +992,10 @@ public final class HugeGraphLoader {
             List<InputStruct> inputs = options.failureMode ?
                                        this.mapping.structsForFailure(this.context.progressDirectory()) :
                                       this.mapping.structs();
-            boolean singleResumableCsv = this.loadInputs(inputs, prepared);
+            boolean resumableCsv = this.loadInputs(inputs, prepared);
             this.manager.waitFinished();
             boolean clean = !options.failureMode && !options.dryRun && this.context.noError();
-            keepPartialProgress = (singleResumableCsv || this.context.guardedIncremental()) &&
+            keepPartialProgress = (resumableCsv || this.context.guardedIncremental()) &&
                                   options.incrementalMode &&
                                   clean && this.context.stoppedAtReadLimit();
             if (!this.filesEndedAtLimit.isEmpty() && this.context.stoppedAtReadLimit() && this.context.noError() &&
@@ -989,7 +1010,7 @@ public final class HugeGraphLoader {
             summary.calculateTotalTime(ElemType.EDGE);
             summary.stopTotalTimer();
         }
-        if (keepPartialProgress && this.context.guardedIncremental()) {
+        if (keepPartialProgress && this.context.durableCheckpoint()) {
             Map<String, InputProgress> next = this.context.newProgress().inputProgress();
             this.context.oldProgress().inputProgress()
                 .forEach((id, progress) -> next.merge(id, progress, (current, saved) -> {
@@ -1162,7 +1183,7 @@ public final class HugeGraphLoader {
         try {
             List<InputTaskItem> taskItems = prepared == null ? this.prepareTaskItems(structs, false) : prepared;
 
-            boolean singleResumableCsv = singleResumableCsv(taskItems);
+            boolean resumableCsv = singleResumableCsv(taskItems) || this.resumableCsvDirectory(taskItems);
             if (this.context.guardedIncremental() && (prepared == null || taskItems.isEmpty())) {
                 LoadException failure = new LoadException("The protected incremental input changed before reading");
                 closeReaders(taskItems, failure);
@@ -1177,7 +1198,7 @@ public final class HugeGraphLoader {
             if (this.reachedMaxReadLines()) {
                 this.context.stopLoadingAtReadLimit();
             }
-            return singleResumableCsv;
+            return resumableCsv;
         } catch (CompletionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtimeException) {
@@ -1199,6 +1220,18 @@ public final class HugeGraphLoader {
             return source.format() == FileFormat.CSV && source.compression() == Compression.NONE;
         }
         return false;
+    }
+
+    private boolean resumableCsvDirectory(List<InputTaskItem> tasks) {
+        return this.context.durableCheckpoint() && tasks.size() > 1 && this.mapping.structs().size() == 1 &&
+               !this.hasFileRange() && !this.options.restore && !this.options.clearAllData &&
+               !this.options.createGraph && StringUtils.isEmpty(this.options.schema) &&
+               !this.options.usePrefilter && this.options.vertexEdgeLimit <= 0 &&
+               this.options.shorterIDConfigs.isEmpty() && tasks.stream().allMatch(
+                       task -> task.reader instanceof LocalFileReader reader &&
+                               reader.source().format() == FileFormat.CSV &&
+                               reader.source().compression() == Compression.NONE &&
+                               reader.source().splitCount() <= 1);
     }
 
     private void runReaderTasks(List<InputTaskItem> taskItems, int parseThreads) {
@@ -1554,11 +1587,15 @@ public final class HugeGraphLoader {
             try {
                 // Keep dependencies alive if cancellation could not terminate the workers.
                 if (tasksStopped) {
+                    boolean durable = this.context.durableCheckpoint();
+                    boolean saveCheckpoint = this.loadStarted && this.saveProgress &&
+                                             (!durable || (this.loadFinished && !interrupted &&
+                                                           !this.shutdownHookStarted));
                     try {
                         this.context.unsetLoadingMode();
                     } catch (Throwable resetFailure) {
                         try {
-                            this.context.close(this.loadStarted && this.saveProgress);
+                            this.context.close(saveCheckpoint && !durable);
                         } catch (Throwable closeFailure) {
                             if (closeFailure instanceof Error && !(resetFailure instanceof Error)) {
                                 suppressCleanupFailure(closeFailure, resetFailure);
@@ -1568,7 +1605,7 @@ public final class HugeGraphLoader {
                         }
                         throw resetFailure;
                     }
-                    this.context.close(this.loadStarted && this.saveProgress);
+                    this.context.close(saveCheckpoint);
                 }
             } finally {
                 if (interrupted) {

@@ -2383,6 +2383,111 @@ public class LoadContextTest {
         }
     }
 
+    @Test
+    public void testOrdinaryCsvRejectionKeepsCheckpointAndAllowsFailureReplay() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path inputs = this.folder.newFolder("ordinary-recovery").toPath();
+            Files.write(inputs.resolve("a.csv"), List.of("id", "a", "b"));
+            Path mapping = this.folder.newFile("resume-ordinary.json").toPath();
+            writePersonFileMapping(mapping, inputs, Compression.NONE);
+            String[] capped = {"--incremental-mode", "true", "--max-read-lines", "2",
+                               "--batch-failure-fallback", "false"};
+            this.runIncrementalCli(server, mapping, 0, capped);
+            Path checkpoint = incrementalCliCheckpoint(finiteFileOptions(server, mapping));
+            Path directory = checkpoint.getParent();
+            byte[] confirmed = Files.readAllBytes(checkpoint);
+            Assert.assertFalse(LoadProgress.read(checkpoint.toFile()).guarded());
+            IncrementalRunGuard.requireClear(directory);
+            // A later file can be added to an ordinary directory between successful imports.
+            Files.write(inputs.resolve("b.csv"), List.of("id", "c", "d"));
+
+            server.rejectVertices = true;
+            String failed = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true",
+                                                   "--batch-failure-fallback", "false");
+            Assert.assertTrue(failed, failed.contains("Reconcile the target"));
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            Assert.assertArrayEquals(confirmed, Files.readAllBytes(checkpoint));
+
+            server.rejectVertices = false;
+            int requests = server.requests;
+            String blocked = this.runIncrementalCli(server, mapping, 1, capped);
+            Assert.assertTrue(blocked, blocked.contains("before removing"));
+            Assert.assertEquals(requests, server.requests);
+
+            this.runIncrementalCli(server, mapping, 0, "--failure-mode", "true");
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            assertOnlyCheckpoint(checkpoint, confirmed);
+            Assert.assertThrows(IOException.class, () -> IncrementalRunGuard.requireClear(directory));
+        }
+    }
+
+    @Test
+    public void testOrdinaryCsvDirectoryResumesBeforeFirstFileCompletes() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path inputs = this.folder.newFolder("ordinary-capped").toPath();
+            Files.write(inputs.resolve("a.csv"), List.of("id", "a", "b", "c", "d"));
+            Files.write(inputs.resolve("b.csv"), List.of("id", "e", "f"));
+            Path mapping = this.folder.newFile("capped-ordinary.json").toPath();
+            writePersonFileMapping(mapping, inputs, Compression.NONE);
+            String[] capped = {"--incremental-mode", "true", "--max-read-lines", "2"};
+
+            this.runIncrementalCli(server, mapping, 0, capped);
+            InputProgress progress = LoadProgress.parse(finiteFileOptions(server, mapping)).get("people");
+            Assert.assertTrue(progress.loadedItems().isEmpty());
+            Assert.assertEquals(3L, progress.loadingItem("a.csv").offset());
+            this.runIncrementalCli(server, mapping, 0, capped);
+            this.runIncrementalCli(server, mapping, 0, capped);
+            Assert.assertEquals(List.of("a", "b", "c", "d", "e", "f"), List.copyOf(server.submittedVertexIds));
+        }
+    }
+
+    @Test
+    public void testOrdinaryCsvShutdownKeepsPreviousCheckpoint() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path inputs = this.folder.newFolder("ordinary-shutdown").toPath();
+            Files.write(inputs.resolve("a.csv"), List.of("id", "a", "b"));
+            Path mapping = this.folder.newFile("shutdown-ordinary.json").toPath();
+            writePersonFileMapping(mapping, inputs, Compression.NONE);
+            String[] capped = {"--incremental-mode", "true", "--max-read-lines", "2"};
+            this.runIncrementalCli(server, mapping, 0, capped);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            Path checkpoint = incrementalCliCheckpoint(options);
+            byte[] confirmed = Files.readAllBytes(checkpoint);
+            Files.write(inputs.resolve("b.csv"), List.of("id", "c", "d"));
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            server.afterVertexWrite = () -> {
+                entered.countDown();
+                awaitGate(release, 20);
+            };
+            Path log = this.folder.newFile().toPath();
+            Process process = this.startIncrementalCli(server, mapping, log, 3, capped);
+            try {
+                Assert.assertTrue("Server never applied the batch", entered.await(10, TimeUnit.SECONDS));
+                process.destroy();
+                // Keep the response pending until the process has shut down.
+                Assert.assertTrue("Loader did not exit", process.waitFor(15, TimeUnit.SECONDS));
+                Assert.assertNotEquals(0, process.exitValue());
+                Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+                assertOnlyCheckpoint(checkpoint, confirmed);
+                Assert.assertThrows(IOException.class,
+                                    () -> IncrementalRunGuard.requireClear(checkpoint.getParent()));
+            } finally {
+                release.countDown();
+                stopIncrementalCli(process);
+            }
+        }
+    }
+
+    private static void assertOnlyCheckpoint(Path checkpoint, byte[] contents) throws IOException {
+        try (var files = Files.list(checkpoint.getParent())) {
+            Assert.assertEquals(List.of(checkpoint),
+                                files.filter(path -> path.getFileName().toString().startsWith(Constants.LOAD_PROGRESS))
+                                     .toList());
+        }
+        Assert.assertArrayEquals(contents, Files.readAllBytes(checkpoint));
+    }
+
     private Path writeIncrementalCliInput(ModeServer server) throws IOException {
         server.sumAmounts = true;
         Path source = this.folder.newFile("cli-people.csv").toPath();
@@ -2996,6 +3101,7 @@ public class LoadContextTest {
         private volatile String readFailure;
         private volatile boolean dropModeResponse;
         private volatile Runnable beforeLoadingModeWrite = () -> {};
+        private volatile Runnable afterVertexWrite = () -> {};
         private volatile int modeReads;
         private volatile int modeWrites;
         private String ownerCapability;
@@ -3122,6 +3228,7 @@ public class LoadContextTest {
                                     this.vertexAmounts.merge((String) row.get("id"), amount.intValue(), Integer::sum);
                                 }
                             }
+                            this.afterVertexWrite.run();
                             if (this.dropVertexWriteResponse) {
                                 exchange.close();
                                 return;

@@ -48,7 +48,7 @@ public class SparkPartitionWriterTest {
     public TemporaryFolder folder = new TemporaryFolder();
 
     @Test
-    public void testPartitionDoesNotPublishCliProgress() throws Exception {
+    public void testPartitionIgnoresCliProgress() throws Exception {
         Path mapping = this.folder.newFile("mapping.json").toPath();
         Path directory = mapping.resolveSibling("mapping");
         Map<String, String> schema = Map.of("propertykeys", "{\"propertykeys\":[]}",
@@ -69,6 +69,9 @@ public class SparkPartitionWriterTest {
         });
         server.start();
         try (var ownership = IncrementalRunGuard.acquireOwnership(directory)) {
+            Path checkpoint = directory.resolve("load-progress_2000-01-01");
+            String saved = "{\"checkpoint_target\":{}}";
+            Files.writeString(checkpoint, saved);
             LoadOptions options = new LoadOptions();
             options.file = mapping.toString();
             options.host = "http://127.0.0.1";
@@ -80,8 +83,9 @@ public class SparkPartitionWriterTest {
                 Set<String> progressFiles = files.map(path -> path.getFileName().toString())
                                                  .filter(name -> name.startsWith("load-progress"))
                                                  .collect(Collectors.toSet());
-                Assert.assertTrue("Unexpected CLI progress files: " + progressFiles, progressFiles.isEmpty());
+                Assert.assertEquals(Set.of(checkpoint.getFileName().toString()), progressFiles);
             }
+            Assert.assertEquals(saved, Files.readString(checkpoint));
         } finally {
             server.stop(0);
         }

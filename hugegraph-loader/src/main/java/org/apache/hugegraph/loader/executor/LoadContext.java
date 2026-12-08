@@ -67,6 +67,8 @@ public final class LoadContext implements Cloneable {
     private final String ownedProgressDirectory;
     private final boolean progressDirectoryManaged;
     private final boolean guardedIncremental;
+    private final boolean durableCheckpoint;
+    private final boolean checkpointDisabled;
     private volatile boolean progressSaved;
     private final LoadSummary summary;
     // The old progress just used to read
@@ -86,14 +88,19 @@ public final class LoadContext implements Cloneable {
     }
 
     public LoadContext(LoadOptions options, String guardedBinding) {
-        this(options, null, guardedBinding, null, false);
+        this(options, null, guardedBinding, null, false, false, false);
     }
 
-    public static LoadContext forLoader(LoadOptions options, String guardedBinding, String ownedProgressDirectory) {
+    public static LoadContext forNonResumableImport(LoadOptions options) {
+        return new LoadContext(options, null, null, null, false, false, true);
+    }
+
+    public static LoadContext forLoader(LoadOptions options, String guardedBinding,
+                                        String ownedProgressDirectory, boolean durableCheckpoint) {
         if (ownedProgressDirectory == null && (guardedBinding != null || options.incrementalMode)) {
             throw new LoadException("Loader has no progress directory");
         }
-        return new LoadContext(options, null, guardedBinding, ownedProgressDirectory, true);
+        return new LoadContext(options, null, guardedBinding, ownedProgressDirectory, true, durableCheckpoint, false);
     }
 
     /**
@@ -103,12 +110,13 @@ public final class LoadContext implements Cloneable {
      */
     public static LoadContext forOffline(LoadOptions options, SchemaCache schemaCache) {
         return new LoadContext(Objects.requireNonNull(options, "options"),
-                               Objects.requireNonNull(schemaCache, "schemaCache"), null, null, false);
+                               Objects.requireNonNull(schemaCache, "schemaCache"), null, null, false, false, false);
     }
 
     @SneakyThrows
     private LoadContext(LoadOptions options, SchemaCache schemaCache,
-                        String guardedBinding, String ownedProgressDirectory, boolean progressDirectoryManaged) {
+                        String guardedBinding, String ownedProgressDirectory,
+                        boolean progressDirectoryManaged, boolean durableCheckpoint, boolean checkpointDisabled) {
         boolean guardedIncremental = guardedBinding != null;
         this.timestamp = DateUtil.now("yyyyMMdd-HHmmss");
         this.closed = false;
@@ -118,8 +126,12 @@ public final class LoadContext implements Cloneable {
         this.ownedProgressDirectory = ownedProgressDirectory;
         this.progressDirectoryManaged = progressDirectoryManaged;
         this.guardedIncremental = guardedIncremental;
+        this.durableCheckpoint = guardedIncremental || durableCheckpoint;
+        this.checkpointDisabled = checkpointDisabled;
         this.summary = new LoadSummary();
-        if (schemaCache != null) {
+        if (this.checkpointDisabled) {
+            this.oldProgress = new LoadProgress();
+        } else if (schemaCache != null) {
             this.oldProgress = LoadProgress.parse(options);
         } else if (progressDirectoryManaged && ownedProgressDirectory == null) {
             this.oldProgress = new LoadProgress();
@@ -175,6 +187,10 @@ public final class LoadContext implements Cloneable {
 
     public boolean guardedIncremental() {
         return this.guardedIncremental;
+    }
+
+    public boolean durableCheckpoint() {
+        return this.durableCheckpoint;
     }
 
     public boolean progressSaved() {
@@ -381,7 +397,8 @@ public final class LoadContext implements Cloneable {
             boolean clean = this.noError() && this.summary.totalReadFailures() == 0 &&
                             this.summary.totalParseFailures() == 0 &&
                             this.summary.totalInsertFailures() == 0;
-            if (this.client != null && saveProgress && (!this.guardedIncremental || clean)) {
+            boolean saveCheckpoint = saveProgress && !this.checkpointDisabled && (!this.durableCheckpoint || clean);
+            if (this.client != null && saveCheckpoint) {
                 try {
                     this.newProgress.write(this);
                     this.progressSaved = true;
