@@ -83,6 +83,7 @@ import org.apache.hugegraph.loader.source.file.Compression;
 import org.apache.hugegraph.loader.source.file.FileFormat;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
+import org.apache.hugegraph.loader.source.hdfs.HDFSSource;
 import org.apache.hugegraph.loader.source.kafka.KafkaSource;
 import org.apache.hugegraph.structure.constant.HugeType;
 import org.apache.hugegraph.structure.schema.PropertyKey;
@@ -223,11 +224,11 @@ public final class HugeGraphLoader {
     }
 
     public boolean load() {
-        this.checkKafkaInputs();
-        this.loadStarted = true;
-        this.options.dumpParams();
-
+        PreparedPhases prepared = this.checkKafkaInputs();
+        Throwable failure = null;
         try {
+            this.loadStarted = true;
+            this.options.dumpParams();
             // check graph exists
             this.checkGraphExists();
             // set GraphMode
@@ -236,10 +237,11 @@ public final class HugeGraphLoader {
             this.clearAllDataIfNeeded();
             // Create schema
             this.createSchema();
-            this.loadInputs();
+            this.loadInputs(prepared);
             // Print load summary
             Printer.printSummary(this.context);
         } catch (Throwable t) {
+            failure = t;
             this.context.failLoading(t);
 
             if (t instanceof ServerException e) {
@@ -253,46 +255,78 @@ public final class HugeGraphLoader {
             }
 
             throw LoadUtil.targetRuntimeException(t);
+        } finally {
+            if (prepared != null) {
+                prepared.close(failure);
+            }
         }
 
         return this.context.noError();
     }
 
-    private void checkKafkaInputs() {
+    private PreparedPhases checkKafkaInputs() {
         if (this.options.failureMode) {
-            return;
+            return null;
         }
-        Set<List<String>> vertexSources = new HashSet<>();
-        Set<List<String>> edgeSources = new HashSet<>();
-        for (InputStruct struct : this.mapping.structs()) {
-            if (!(struct.input() instanceof KafkaSource source) || skipInput(struct)) {
-                continue;
+        List<InputStruct> inputs = this.mapping.structs();
+        if (inputs.stream().noneMatch(HugeGraphLoader::activeKafkaInput)) {
+            return null;
+        }
+        if (this.options.dryRun) {
+            throw new LoadException("Dry run does not support live Kafka input");
+        }
+        if (!this.options.checkVertex) {
+            return null;
+        }
+
+        SplitInputStructs split = this.splitStructs(inputs);
+        if (!shareKafkaSources(split.vertexInputStructs.stream(), split.edgeInputStructs.stream())) {
+            return null;
+        }
+        if (this.options.startFile <= 0 && this.options.endFile == -1) {
+            throw kafkaPhaseConflict();
+        }
+
+        // Reuse the scanned splits for loading so a directory change cannot shift phase indices.
+        PreparedPhases prepared = new PreparedPhases();
+        try {
+            prepared.vertices = this.prepareTaskItems(split.vertexInputStructs, true);
+            prepared.edges = this.prepareTaskItems(split.edgeInputStructs, true);
+            if (shareKafkaSources(prepared.vertices.stream().map(item -> item.struct),
+                                  prepared.edges.stream().map(item -> item.struct))) {
+                throw kafkaPhaseConflict();
             }
-            if (this.options.dryRun) {
-                throw new LoadException("Dry run does not support live Kafka input");
-            }
-            if (!this.options.checkVertex) {
-                continue;
-            }
-            boolean readsVertices = struct.vertices().stream().anyMatch(mapping -> !mapping.skip());
-            boolean readsEdges = struct.edges().stream().anyMatch(mapping -> !mapping.skip());
+            return prepared;
+        } catch (RuntimeException | Error failure) {
+            prepared.close(failure);
+            throw failure;
+        }
+    }
+
+    private static boolean activeKafkaInput(InputStruct struct) {
+        return struct.input() instanceof KafkaSource && !skipInput(struct);
+    }
+
+    private static boolean shareKafkaSources(Stream<InputStruct> vertices, Stream<InputStruct> edges) {
+        return !Collections.disjoint(kafkaKeys(vertices), kafkaKeys(edges));
+    }
+
+    private static Set<List<String>> kafkaKeys(Stream<InputStruct> inputs) {
+        Set<List<String>> keys = new HashSet<>();
+        inputs.filter(HugeGraphLoader::activeKafkaInput).forEach(struct -> {
+            KafkaSource source = (KafkaSource) struct.input();
             for (String endpoint : source.getBootstrapServer().split(",")) {
                 String broker = endpoint.trim();
-                if (broker.isEmpty()) {
-                    continue;
-                }
-                List<String> key = List.of(broker.toLowerCase(Locale.ROOT), source.getGroup().trim(), source.getTopic());
-                if (readsVertices) {
-                    vertexSources.add(key);
-                }
-                if (readsEdges) {
-                    edgeSources.add(key);
+                if (!broker.isEmpty()) {
+                    keys.add(List.of(broker.toLowerCase(Locale.ROOT), source.getGroup().trim(), source.getTopic()));
                 }
             }
-        }
-        if (!Collections.disjoint(vertexSources, edgeSources)) {
-            throw new LoadException("Vertex and edge phases cannot share a live Kafka consumer group and topic");
-        }
+        });
+        return keys;
+    }
+
+    private static LoadException kafkaPhaseConflict() {
+        return new LoadException("Vertex and edge phases cannot share a live Kafka consumer group and topic");
     }
 
     private static boolean skipInput(InputStruct struct) {
@@ -627,7 +661,7 @@ public final class HugeGraphLoader {
         }
     }
 
-    private void loadInputs() {
+    private void loadInputs(PreparedPhases prepared) {
         Printer.printRealtimeProgress(this.context);
         LoadOptions options = this.context.options();
         LoadSummary summary = this.context.summary();
@@ -638,7 +672,7 @@ public final class HugeGraphLoader {
         try {
             List<InputStruct> inputs = options.failureMode ? this.mapping.structsForFailure(options) :
                                       this.mapping.structs();
-            boolean singleResumableCsv = this.loadInputs(inputs);
+            boolean singleResumableCsv = this.loadInputs(inputs, prepared);
             this.manager.waitFinished();
             keepPartialProgress = singleResumableCsv && options.incrementalMode && !options.failureMode &&
                                   !options.dryRun && this.context.stoppedAtReadLimit() && this.context.noError();
@@ -651,42 +685,38 @@ public final class HugeGraphLoader {
         Printer.printFinalProgress(this.context);
     }
 
-    private boolean loadInputs(List<InputStruct> structs) {
+    private boolean loadInputs(List<InputStruct> structs, PreparedPhases prepared) {
         if (this.context.options().checkVertex) {
             LOG.info("Forced to load vertices before edges since set " +
                      "option check-vertex=true");
             SplitInputStructs split = this.splitStructs(structs);
             // Load all vertex structs
-            this.loadStructs(split.vertexInputStructs);
+            this.loadStructs(split.vertexInputStructs, prepared == null ? null : prepared.takeVertices());
             // Point and edge passes reuse the same input checkpoint key.
             this.cleanupEmptyProgress(false);
             this.manager.waitFinished("vertex insert tasks");
-            this.loadStructs(split.edgeInputStructs);
+            this.loadStructs(split.edgeInputStructs, prepared == null ? null : prepared.takeEdges());
             return false;
         }
-        return this.loadStructs(structs);
+        return this.loadStructs(structs, null);
     }
 
-    private List<InputTaskItem> prepareTaskItems(List<InputStruct> structs,
-                                                 boolean scatter) {
+    private List<InputTaskItem> prepareTaskItems(List<InputStruct> structs, boolean preflight) {
         ArrayList<InputTaskItem> tasks = new ArrayList<>();
-        ArrayList<InputReader> readers = new ArrayList<>();
         int curFile = 0;
         int curIndex = 0;
         for (InputStruct struct : structs) {
+            if (preflight && this.options.endFile != -1 && curFile >= this.options.endFile) {
+                break;
+            }
             if (skipInput(struct)) {
                 continue;
             }
 
-            // Create and init InputReader
             try {
                 LOG.info("Start loading: '{}'", struct);
 
-                InputReader reader = InputReader.create(struct.input());
-                List<InputReader> readerList = reader.multiReaders() ?
-                                               reader.split() :
-                                               ImmutableList.of(reader);
-                readers.addAll(readerList);
+                List<InputReader> readerList = prepareReaders(struct.input(), preflight);
 
                 LOG.info("total {} found in '{}'", readerList.size(), struct);
                 tasks.ensureCapacity(tasks.size() + readerList.size());
@@ -698,7 +728,7 @@ public final class HugeGraphLoader {
                         // Load data from current input mapping
                         tasks.add(new InputTaskItem(struct, r, seq, curIndex));
                     } else {
-                        r.close();
+                        closeReader(r, null);
                     }
                     seq += 1;
                     curFile += 1;
@@ -707,34 +737,77 @@ public final class HugeGraphLoader {
                     curFile >= this.context.options().endFile) {
                     break;
                 }
-            } catch (InitException e) {
-                throw new LoadException("Failed to init input reader", e);
-            } finally {
-                Set<InputReader> usedReaders = tasks.stream()
-                                                    .map(item -> item.reader)
-                                                    .collect(Collectors.toSet());
-                for (InputReader r : readers) {
-                    if (!usedReaders.contains(r)) {
-                        try {
-                            r.close();
-                        } catch (Exception ex) {
-                            LOG.warn("Failed to close reader", ex);
-                        }
-                    }
+            } catch (RuntimeException | Error failure) {
+                closeReaders(tasks, failure);
+                if (failure instanceof InitException) {
+                    throw new LoadException("Failed to init input reader", failure);
                 }
+                throw failure;
             }
             curIndex += 1;
         }
         // sort by seqNumber to allow scatter loading from different sources
-        if (scatter) {
+        if (this.options.scatterSources) {
             tasks.sort(Comparator.comparingInt((InputTaskItem o) -> o.structIndex)
-                     .thenComparingInt(o -> o.seqNumber));
+                                 .thenComparingInt(o -> o.seqNumber));
         }
 
         return tasks;
     }
 
-    private boolean loadStructs(List<InputStruct> structs) {
+    private static List<InputReader> prepareReaders(InputSource source, boolean preflight) {
+        if (preflight) {
+            switch (source.type()) {
+                case KAFKA, JDBC, GRAPH:
+                    // A non-file input occupies one slot. Open it only if selected for loading.
+                    return Collections.singletonList(null);
+                case HDFS:
+                    HDFSSource hdfs = (HDFSSource) source;
+                    // Kerberos login and relogin are process-wide, including on a rejected load.
+                    if (hdfs.kerberosConfig() != null && hdfs.kerberosConfig().enable()) {
+                        throw kafkaPhaseConflict();
+                    }
+                    break;
+                case FILE:
+                    break;
+                default:
+                    throw new AssertionError("Unsupported input source " + source.type());
+            }
+        }
+        return splitReader(InputReader.create(source));
+    }
+
+    private static List<InputReader> splitReader(InputReader reader) {
+        if (!reader.multiReaders()) {
+            return ImmutableList.of(reader);
+        }
+        try (reader) {
+            return reader.split();
+        }
+    }
+
+    private static void closeReaders(List<InputTaskItem> tasks, Throwable failure) {
+        for (InputTaskItem task : tasks) {
+            closeReader(task.reader, failure);
+        }
+    }
+
+    private static void closeReader(InputReader reader, Throwable failure) {
+        if (reader == null) {
+            return;
+        }
+        try {
+            reader.close();
+        } catch (RuntimeException | Error closeFailure) {
+            if (failure != null) {
+                suppressCleanupFailure(failure, closeFailure);
+            } else {
+                LOG.warn("Failed to close reader", closeFailure);
+            }
+        }
+    }
+
+    private boolean loadStructs(List<InputStruct> structs, List<InputTaskItem> prepared) {
         int parseThreads = this.context.options().parseThreads;
         if (structs.size() == 0) {
             return false;
@@ -747,29 +820,15 @@ public final class HugeGraphLoader {
                  this.context.options().endFile,
                  scatter ? "scatter" : "sequential");
 
-        ExecutorService loadService = null;
         try {
-            loadService = ExecutorUtil.newFixedThreadPool(parseThreads, "loader");
-            List<InputTaskItem> taskItems = prepareTaskItems(structs, scatter);
-            List<CompletableFuture<Void>> loadTasks = new ArrayList<>();
+            List<InputTaskItem> taskItems = prepared == null ? this.prepareTaskItems(structs, false) : prepared;
 
             if (taskItems.isEmpty()) {
                 LOG.info("No tasks to execute after filtering");
                 return false;
             }
 
-            for (InputTaskItem item : taskItems) {
-                // Init reader
-                item.reader.init(this.context, item.struct);
-                // Load data from current input mapping
-                loadTasks.add(
-                        this.asyncLoadStruct(item.struct, item.reader,
-                                             loadService));
-            }
-
-            LOG.info("waiting for loading finish {}", loadTasks.size());
-            CompletableFuture.allOf(loadTasks.toArray(new CompletableFuture[0]))
-                             .join();
+            this.runReaderTasks(taskItems, parseThreads);
             if (this.reachedMaxReadLines()) {
                 this.context.stopLoadingAtReadLimit();
             }
@@ -789,19 +848,69 @@ public final class HugeGraphLoader {
                 throw e;
             }
         } finally {
-            // Shutdown service
-            if (loadService != null) {
-                loadService.shutdownNow();
-            }
             LOG.info("Load end");
         }
+    }
+
+    private void runReaderTasks(List<InputTaskItem> taskItems, int parseThreads) {
+        this.runReaderTasks(taskItems, () -> ExecutorUtil.newFixedThreadPool(parseThreads, "loader"));
+    }
+
+    private void runReaderTasks(List<InputTaskItem> taskItems, Supplier<ExecutorService> executor) {
+        ExecutorService loadService = null;
+        List<CompletableFuture<Void>> loadTasks = new ArrayList<>(taskItems.size());
+        try {
+            // Finish setup before a parser can start or use the graph clients.
+            for (int i = 0; i < taskItems.size(); i++) {
+                InputTaskItem item = taskItems.get(i);
+                if (item.reader == null) {
+                    InputReader reader = InputReader.create(item.struct.input());
+                    item = new InputTaskItem(item.struct, reader, item.structIndex, item.seqNumber);
+                    taskItems.set(i, item);
+                }
+                item.reader.init(this.context, item.struct);
+            }
+
+            loadService = executor.get();
+            for (InputTaskItem item : taskItems) {
+                loadTasks.add(this.asyncLoadStruct(item.struct, item.reader, loadService));
+            }
+
+            LOG.info("waiting for loading finish {}", loadTasks.size());
+            awaitReaderTasks(loadTasks);
+        } catch (RuntimeException | Error failure) {
+            if (loadTasks.size() < taskItems.size()) {
+                if (!loadTasks.isEmpty()) {
+                    this.context.failLoading(failure);
+                }
+                closeReaders(taskItems.subList(loadTasks.size(), taskItems.size()), failure);
+                // Accepted tasks still own their readers, including those waiting in the queue.
+                try {
+                    awaitReaderTasks(loadTasks);
+                } catch (CompletionException drainFailure) {
+                    Throwable cause = drainFailure.getCause();
+                    suppressCleanupFailure(failure, cause != null ? cause : drainFailure);
+                }
+            }
+            throw failure;
+        } finally {
+            if (loadService != null) {
+                loadService.shutdown();
+            }
+        }
+    }
+
+    private static void awaitReaderTasks(List<CompletableFuture<Void>> loadTasks) {
+        CompletableFuture.allOf(loadTasks.toArray(new CompletableFuture<?>[0])).join();
     }
 
     private CompletableFuture<Void> asyncLoadStruct(
             InputStruct struct, InputReader reader, ExecutorService service) {
         return CompletableFuture.runAsync(() -> {
             try (reader) {
-                this.loadStruct(struct, reader);
+                if (!this.context.stopped()) {
+                    this.loadStruct(struct, reader);
+                }
             } catch (RuntimeException | Error failure) {
                 // Unblock the other inputs before waiting for the group of readers.
                 this.context.failLoading(failure);
@@ -1140,6 +1249,33 @@ public final class HugeGraphLoader {
         }
         inputProgressMap.values().removeIf(progress -> progress.loadedItems().isEmpty() &&
                                                        (!keepPartialProgress || progress.loadingItems().isEmpty()));
+    }
+
+    private static final class PreparedPhases implements AutoCloseable {
+        private List<InputTaskItem> vertices = List.of();
+        private List<InputTaskItem> edges = List.of();
+
+        private List<InputTaskItem> takeVertices() {
+            List<InputTaskItem> tasks = this.vertices;
+            this.vertices = List.of();
+            return tasks;
+        }
+
+        private List<InputTaskItem> takeEdges() {
+            List<InputTaskItem> tasks = this.edges;
+            this.edges = List.of();
+            return tasks;
+        }
+
+        @Override
+        public void close() {
+            this.close(null);
+        }
+
+        private void close(Throwable failure) {
+            closeReaders(this.takeVertices(), failure);
+            closeReaders(this.takeEdges(), failure);
+        }
     }
 
     private static class SplitInputStructs {

@@ -24,8 +24,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
+import java.io.UncheckedIOException;
 import java.io.StringWriter;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -40,7 +44,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.zip.GZIPInputStream;
 
 import org.apache.hadoop.conf.Configuration;
@@ -53,8 +67,10 @@ import org.apache.hugegraph.driver.HugeClientBuilder;
 import org.apache.hugegraph.exception.ServerException;
 import org.apache.hugegraph.exception.InvalidResponseException;
 import org.apache.hugegraph.loader.HugeGraphLoader;
+import org.apache.hugegraph.loader.HugeGraphLoader.InputTaskItem;
 import org.apache.hugegraph.loader.builder.SchemaCache;
 import org.apache.hugegraph.loader.constant.ElemType;
+import org.apache.hugegraph.loader.exception.InitException;
 import org.apache.hugegraph.loader.exception.InsertException;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.exception.ParseException;
@@ -68,6 +84,8 @@ import org.apache.hugegraph.loader.mapping.VertexMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
+import org.apache.hugegraph.loader.reader.AbstractReader;
+import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.file.Compression;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
@@ -955,6 +973,303 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testReaderTasksCloseOnceAfterSuccessfulLoading() throws Exception {
+        LoadContext context = this.readLimitContext();
+        InputStruct struct = readerTaskStruct(context);
+        TrackingReader first = new TrackingReader();
+        TrackingReader second = new TrackingReader();
+        first.onRead = () -> Assert.assertEquals(1, second.initCalls);
+        try {
+            runReaderTasks(loader(context, struct), struct, first, second);
+            Assert.assertEquals(1, first.readCalls.get());
+            Assert.assertEquals(1, second.readCalls.get());
+            Assert.assertEquals(1, first.closeCalls.get());
+            Assert.assertEquals(1, second.closeCalls.get());
+        } finally {
+            context.close(false);
+        }
+    }
+
+    @Test
+    public void testReaderSetupFailureClosesAllReadersWithoutStartingThem() throws Exception {
+        LoadContext context = this.readLimitContext();
+        InputStruct struct = readerTaskStruct(context);
+        TrackingReader ready = new TrackingReader();
+        TrackingReader failing = new TrackingReader();
+        TrackingReader untouched = new TrackingReader();
+
+        CountDownLatch readStarted = new CountDownLatch(1);
+        ready.onRead = readStarted::countDown;
+        InitException setupFailure = new InitException("later reader could not initialize");
+        IllegalStateException closeFailure = new IllegalStateException("prepared reader could not close");
+        ready.onClose = () -> {
+            throw closeFailure;
+        };
+        failing.onInit = () -> {
+            try {
+                Assert.assertFalse(readStarted.await(500, TimeUnit.MILLISECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            throw setupFailure;
+        };
+
+        try {
+            InvocationTargetException failure = (InvocationTargetException) Assert.assertThrows(
+                    InvocationTargetException.class,
+                    () -> runReaderTasks(loader(context, struct), struct, ready, failing, untouched));
+
+            Assert.assertSame(setupFailure, failure.getCause());
+            Assert.assertEquals(List.of(closeFailure), List.of(setupFailure.getSuppressed()));
+            Assert.assertEquals(1, ready.initCalls);
+            Assert.assertEquals(1, failing.initCalls);
+            Assert.assertEquals(0, untouched.initCalls);
+            for (TrackingReader reader : List.of(ready, failing, untouched)) {
+                Assert.assertEquals(0, reader.readCalls.get());
+                Assert.assertEquals(1, reader.closeCalls.get());
+            }
+        } finally {
+            context.close(false);
+        }
+    }
+
+    @Test
+    public void testReaderSubmissionFailureWaitsForAcceptedReadersToClose() throws Exception {
+        LoadContext context = this.readLimitContext();
+        InputStruct struct = readerTaskStruct(context);
+        HugeGraphLoader loader = loader(context, struct);
+        TrackingReader running = new TrackingReader();
+        TrackingReader queued = new TrackingReader();
+        TrackingReader rejected = new TrackingReader();
+        TrackingReader untouched = new TrackingReader();
+        CountDownLatch runningStarted = new CountDownLatch(1);
+        CountDownLatch releaseRunning = new CountDownLatch(1);
+        CountDownLatch unsubmittedClosed = new CountDownLatch(2);
+        AtomicInteger submissions = new AtomicInteger();
+        RejectedExecutionException rejection = new RejectedExecutionException("third task rejected");
+        IllegalStateException drainFailure = new IllegalStateException("queued close failed");
+        ExecutorService readers = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                                                          new LinkedBlockingQueue<>()) {
+            @Override
+            public void execute(Runnable task) {
+                if (submissions.incrementAndGet() == 3) {
+                    awaitGate(runningStarted);
+                    throw rejection;
+                }
+                super.execute(task);
+            }
+        };
+        running.onRead = () -> {
+            runningStarted.countDown();
+            awaitGate(releaseRunning);
+        };
+        queued.onClose = () -> {
+            throw drainFailure;
+        };
+        rejected.onClose = unsubmittedClosed::countDown;
+        untouched.onClose = unsubmittedClosed::countDown;
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            Method method = HugeGraphLoader.class.getDeclaredMethod("runReaderTasks", List.class, Supplier.class);
+            method.setAccessible(true);
+            List<InputTaskItem> items = readerTaskItems(struct, running, queued, rejected, untouched);
+            Supplier<ExecutorService> executor = () -> readers;
+            Future<Throwable> result = caller.submit(() -> {
+                InvocationTargetException failure = (InvocationTargetException) Assert.assertThrows(
+                        InvocationTargetException.class, () -> method.invoke(loader, items, executor));
+                return failure.getCause();
+            });
+
+            awaitGate(unsubmittedClosed);
+            Assert.assertTrue(context.stopped());
+            Assert.assertThrows(TimeoutException.class, () -> result.get(100, TimeUnit.MILLISECONDS));
+            Assert.assertEquals(0, running.closeCalls.get());
+            Assert.assertEquals(0, queued.closeCalls.get());
+
+            releaseRunning.countDown();
+            Assert.assertSame(rejection, result.get(5, TimeUnit.SECONDS));
+            Assert.assertSame(rejection, Assert.assertThrows(RejectedExecutionException.class, context::throwIfFailed));
+            Assert.assertEquals(List.of(drainFailure), List.of(rejection.getSuppressed()));
+            Assert.assertEquals(1, running.readCalls.get());
+            Assert.assertEquals(0, queued.readCalls.get());
+            Assert.assertEquals(0, rejected.readCalls.get());
+            Assert.assertEquals(0, untouched.readCalls.get());
+            for (TrackingReader reader : List.of(running, queued, rejected, untouched)) {
+                Assert.assertEquals(1, reader.initCalls);
+                Assert.assertEquals(1, reader.closeCalls.get());
+            }
+            Assert.assertTrue(readers.isShutdown());
+        } finally {
+            releaseRunning.countDown();
+            caller.shutdown();
+            try {
+                Assert.assertTrue(caller.awaitTermination(5, TimeUnit.SECONDS));
+            } finally {
+                readers.shutdownNow();
+                try {
+                    context.close(false);
+                } catch (RejectedExecutionException failure) {
+                    Assert.assertSame(rejection, failure);
+                }
+            }
+        }
+    }
+
+    private static void awaitGate(CountDownLatch gate) {
+        try {
+            Assert.assertTrue(gate.await(5, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    private static InputStruct readerTaskStruct(LoadContext context) {
+        InputStruct struct = new InputStruct(null, null);
+        struct.id("reader-setup");
+        struct.input(new FileSource());
+        context.summary().initMetrics(new LoadMapping(List.of(struct)));
+        return struct;
+    }
+
+    private static void runReaderTasks(HugeGraphLoader loader, InputStruct struct, TrackingReader... readers)
+                                       throws Exception {
+        Method method = HugeGraphLoader.class.getDeclaredMethod("runReaderTasks", List.class, int.class);
+        method.setAccessible(true);
+        method.invoke(loader, readerTaskItems(struct, readers), 1);
+    }
+
+    private static List<InputTaskItem> readerTaskItems(InputStruct struct, TrackingReader... readers) {
+        return Arrays.stream(readers).map(reader -> new InputTaskItem(struct, reader, 0, 0)).toList();
+    }
+
+    private static final class TrackingReader extends AbstractReader {
+        private final AtomicInteger readCalls = new AtomicInteger();
+        private final AtomicInteger closeCalls = new AtomicInteger();
+        private int initCalls;
+        private Runnable onInit = () -> {};
+        private Runnable onRead = () -> {};
+        private Runnable onClose = () -> {};
+
+        @Override
+        public void init(LoadContext context, InputStruct struct) {
+            this.initCalls += 1;
+            this.onInit.run();
+            this.progress(context, struct);
+        }
+
+        @Override
+        public boolean hasNext() {
+            this.readCalls.incrementAndGet();
+            this.onRead.run();
+            return false;
+        }
+
+        @Override
+        public Line next() {
+            throw new AssertionError("The fixture reader has no records");
+        }
+
+        @Override
+        public void confirmOffset() {
+        }
+
+        @Override
+        public void close() {
+            this.closeCalls.incrementAndGet();
+            this.onClose.run();
+        }
+
+        @Override
+        public boolean multiReaders() {
+            return false;
+        }
+    }
+
+    @Test
+    public void testPreparedPhaseCleanupClosesOnlyUnclaimedReaders() throws Exception {
+        Class<?> phases = Class.forName(HugeGraphLoader.class.getName() + "$PreparedPhases");
+        Constructor<?> constructor = phases.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        Method takeVertices = phases.getDeclaredMethod("takeVertices");
+        takeVertices.setAccessible(true);
+        Method close = phases.getDeclaredMethod("close", Throwable.class);
+        close.setAccessible(true);
+        Method run = HugeGraphLoader.class.getDeclaredMethod("runReaderTasks", List.class, int.class);
+        run.setAccessible(true);
+
+        for (boolean executeVertices : List.of(true, false)) {
+            LoadContext context = this.readLimitContext();
+            InputStruct struct = readerTaskStruct(context);
+            TrackingReader vertex = new TrackingReader();
+            TrackingReader edge = new TrackingReader();
+            IllegalStateException closeFailure = new IllegalStateException("unused edge could not close");
+            edge.onClose = () -> {
+                throw closeFailure;
+            };
+            LoadException failure = new LoadException("could not finish Kafka phase setup");
+            try (AutoCloseable prepared = (AutoCloseable) constructor.newInstance()) {
+                set(prepared, "vertices", readerTaskItems(struct, vertex));
+                set(prepared, "edges", readerTaskItems(struct, edge));
+                if (executeVertices) {
+                    run.invoke(loader(context, struct), takeVertices.invoke(prepared), 1);
+                }
+                close.invoke(prepared, failure);
+                prepared.close();
+
+                Assert.assertEquals(executeVertices ? 1 : 0, vertex.readCalls.get());
+                Assert.assertEquals(0, edge.readCalls.get());
+                Assert.assertEquals(1, vertex.closeCalls.get());
+                Assert.assertEquals(1, edge.closeCalls.get());
+                Assert.assertEquals(List.of(closeFailure), List.of(failure.getSuppressed()));
+            } finally {
+                context.close(false);
+            }
+        }
+    }
+
+    @Test
+    public void testKafkaPhaseRangeLoadsOriginalFileSelectionAfterDirectoryChange() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path files = this.folder.newFolder("phase-inputs").toPath();
+            Files.writeString(files.resolve("10.csv"), "id,src,dst\noriginal,original,original\n");
+            Files.writeString(files.resolve("20.csv"), "id,src,dst\nlater,later,later\n");
+            Path added = files.resolve("00.csv");
+            server.beforeLoadingModeWrite = () -> {
+                try {
+                    Files.writeString(added, "id,src,dst\nadded,added,added\n");
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            };
+
+            Path mapping = this.folder.newFile("phases.json").toPath();
+            List<Map<String, Object>> vertices = List.of(Map.of(
+                    "label", "person", "id", "id", "ignored", List.of("src", "dst")));
+            List<Map<String, Object>> edges = List.of(Map.of(
+                    "label", "knows", "source", List.of("src"), "target", List.of("dst"), "ignored", List.of("id")));
+            Files.writeString(mapping, JsonUtil.toJson(Map.of("version", "2.0", "structs", List.of(
+                    Map.of("id", "files", "input", Map.of("type", "FILE", "path", files.toString()),
+                           "vertices", vertices, "edges", edges),
+                    Map.of("id", "kafka", "input", Map.of("type", "KAFKA", "format", "JSON",
+                                                         "bootstrap_server", "invalid-bootstrap-address",
+                                                         "group", "fixture", "topic", "input"),
+                           "vertices", vertices, "edges", edges)))));
+
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.checkVertex = true;
+            options.endFile = 1;
+            options.maxReadLines = -1;
+            this.loadFile(options);
+
+            Assert.assertTrue(Files.exists(added));
+            Assert.assertEquals(List.of("original"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(List.of("original->original"), List.copyOf(server.submittedEdgeIds));
+        }
+    }
+
+    @Test
     public void testIncrementalCsvResumesAfterFiniteLimit() throws Exception {
         try (ModeServer server = new ModeServer()) {
             Path source = this.folder.newFile("people.csv").toPath();
@@ -1521,6 +1836,7 @@ public class LoadContextTest {
         private volatile String failure;
         private volatile String readFailure;
         private volatile boolean dropModeResponse;
+        private volatile Runnable beforeLoadingModeWrite = () -> {};
         private volatile int modeReads;
         private volatile int modeWrites;
         private String ownerCapability;
@@ -1578,6 +1894,9 @@ public class LoadContextTest {
                         } else {
                             String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                             this.mode = GraphMode.valueOf(JsonUtil.fromJson(body, String.class));
+                            if (this.mode == GraphMode.LOADING) {
+                                this.beforeLoadingModeWrite.run();
+                            }
                             if (this.dropModeResponse) {
                                 exchange.close();
                                 return;

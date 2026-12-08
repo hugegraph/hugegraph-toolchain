@@ -216,6 +216,61 @@ public class HugeGraphLoaderReadLimitTest {
         }
     }
 
+    @Test
+    public void testKafkaPhasePreflightCountsSplitFilesBeforeKafka() throws Exception {
+        Path directory = this.folder.newFolder("edge-inputs").toPath();
+        Files.writeString(directory.resolve("01.csv"), "id\none\n");
+        Files.writeString(directory.resolve("02.csv"), "id\ntwo\n");
+        FileSource fileSource = new FileSource();
+        fileSource.path(directory.toString());
+        EdgeMapping edge = new EdgeMapping(List.of("src"), false, List.of("dst"), false);
+        InputStruct files = new InputStruct(null, List.of(edge));
+        files.id("files");
+        files.input(fileSource);
+        InputStruct vertexKafka = kafkaStruct(List.of(new VertexMapping("id", false)));
+        ((KafkaSource) vertexKafka.input()).setBootstrapServer("other.invalid:9092,BROKER.invalid:9092");
+        InputStruct edgeKafka = new InputStruct(null, List.of(edge));
+        edgeKafka.id("kafka-edges");
+        KafkaSource source = new KafkaSource();
+        source.setBootstrapServer(" broker.invalid:9092 ");
+        source.setGroup(" fixture ");
+        source.setTopic("input");
+        source.setFormat(FileFormat.JSON);
+        edgeKafka.input(source);
+
+        HttpServer server = versionsServer();
+        try {
+            LoadOptions options = new LoadOptions();
+            options.host = "127.0.0.1";
+            options.port = server.getAddress().getPort();
+            options.file = this.folder.newFile("range.json").getAbsolutePath();
+            options.checkVertex = true;
+            HugeGraphLoader loader = new HugeGraphLoader(
+                    options, new LoadMapping(List.of(files, vertexKafka, edgeKafka)), false);
+            try {
+                options.endFile = 2;
+                try (AutoCloseable prepared = (AutoCloseable) checkKafkaInputs(loader)) {
+                    Assert.assertNotNull(prepared);
+                }
+
+                options.startFile = 2;
+                options.endFile = -1;
+                try (AutoCloseable prepared = (AutoCloseable) checkKafkaInputs(loader)) {
+                    Assert.assertNotNull(prepared);
+                }
+
+                options.startFile = 0;
+                options.endFile = 3;
+                Throwable failure = Assert.assertThrows(LoadException.class, loader::load);
+                Assert.assertTrue(failure.getMessage().contains("Vertex and edge phases cannot share"));
+            } finally {
+                loader.shutdown();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static InputStruct kafkaStruct(List<VertexMapping> vertices) {
         KafkaSource source = new KafkaSource();
         source.setBootstrapServer("invalid-bootstrap-address");
