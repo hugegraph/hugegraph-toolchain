@@ -107,6 +107,7 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -1373,6 +1374,28 @@ public class LoadContextTest {
     @Test
     public void testCsvDefaultIgnoredTailDoesNotStallNextFile() throws Exception {
         this.assertIgnoredTailDoesNotStall(Compression.NONE, null, List.of("", "# comment", "// note"));
+    }
+
+    @Test
+    public void testExactCapCompletesRelativeCsvWithColonInName() throws Exception {
+        Assume.assumeTrue(File.separatorChar != '\\');
+        Path source = Files.createTempFile(Path.of("."), "people:", ".csv").getFileName();
+        try (ModeServer server = new ModeServer()) {
+            Files.write(source, List.of("id", "a", "b", "# comment"));
+            Path mapping = this.folder.newFile("relative-csv-with-colon.json").toPath();
+            writePersonFileMapping(mapping, source, Compression.NONE);
+            LoadOptions options = finiteFileOptions(server, mapping);
+
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            InputProgress progress = LoadProgress.parse(options).get("people");
+            Assert.assertEquals(3L, progress.loadedItem(source.toString()).offset());
+
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+        } finally {
+            Files.deleteIfExists(source);
+        }
     }
 
     @Test

@@ -148,8 +148,7 @@ public abstract class FileReader extends AbstractReader {
      */
     public boolean atEndOfReadable() {
         return this.readable != null && this.nextLine == null &&
-               (this.readableExhausted ||
-                this.fetcher != null && this.fetcher.atEndOfStream(this.readable.path().getName()));
+               (this.readableExhausted || this.fetcher != null && this.fetcher.atEndOfStream(this.readable.name()));
     }
 
     @Override
