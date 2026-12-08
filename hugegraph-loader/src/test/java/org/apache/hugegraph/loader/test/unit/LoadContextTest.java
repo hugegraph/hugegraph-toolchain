@@ -56,6 +56,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.ql.io.orc.OrcFile;
@@ -1370,6 +1371,73 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testCsvDefaultIgnoredTailDoesNotStallNextFile() throws Exception {
+        this.assertIgnoredTailDoesNotStall(Compression.NONE, null, List.of("", "# comment", "// note"));
+    }
+
+    @Test
+    public void testGzipCsvCustomIgnoredTailDoesNotStallNextFile() throws Exception {
+        this.assertIgnoredTailDoesNotStall(Compression.GZIP, "@ignore.*",
+                                           List.of("@ignore short", "@ignore " + "x".repeat(8192)));
+    }
+
+    private void assertIgnoredTailDoesNotStall(Compression compression, String regex, List<String> tail)
+                                               throws Exception {
+        String extension = compression == Compression.GZIP ? ".csv.gz" : ".csv";
+        Path directory = this.folder.newFolder("csv-ignored-tail").toPath();
+        String first = "first" + extension;
+        List<String> firstLines = new ArrayList<>(List.of("id", "a", "b"));
+        firstLines.addAll(tail);
+        writeCsv(directory.resolve(first), firstLines, compression);
+        writeCsv(directory.resolve("second" + extension), List.of("id", "c", "d", "e"), compression);
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.folder.newFile("csv-ignored-tail-mapping.json").toPath();
+            writePersonFileMapping(mapping, directory, compression, regex);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            InputProgress checkpoint = LoadProgress.parse(options).get("people");
+
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Set.of(first), checkpoint.loadedItems().keySet());
+            Assert.assertEquals(3L, checkpoint.loadedItem(first).offset());
+        }
+    }
+
+    private static void writeCsv(Path file, List<String> lines, Compression compression) throws IOException {
+        if (compression == Compression.GZIP) {
+            try (GZIPOutputStream stream = new GZIPOutputStream(Files.newOutputStream(file))) {
+                stream.write(String.join(System.lineSeparator(), lines).getBytes(StandardCharsets.UTF_8));
+            }
+        } else {
+            Files.write(file, lines);
+        }
+    }
+
+    @Test
+    public void testIgnoredTailProbeDoesNotParseAnUnadmittedMalformedRow() throws Exception {
+        Path source = this.folder.newFile("ignored-then-malformed.csv").toPath();
+        Files.write(source, List.of("id", "a", "b", "", "# comment", "c,unexpected"));
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.folder.newFile("ignored-then-malformed-mapping.json").toPath();
+            writePersonFileMapping(mapping, source, Compression.NONE);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            try {
+                Assert.assertTrue(loader.load());
+                Assert.assertEquals(2L, loader.context().summary().totalReadLines());
+            } finally {
+                loader.shutdown();
+            }
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            InputProgress progress = LoadProgress.parse(options).get("people");
+            Assert.assertTrue(progress.loadedItems().isEmpty());
+            Assert.assertEquals(3L, progress.loadingItem("ignored-then-malformed.csv").offset());
+        }
+    }
+
+    @Test
     public void testCsvDirectoryRetainsCompletedFilesAcrossIncreasingCaps() throws Exception {
         Path directory = this.folder.newFolder("csv-increasing-limit").toPath();
         Files.write(directory.resolve("first.csv"), List.of("id", "a"));
@@ -1614,11 +1682,19 @@ public class LoadContextTest {
 
     private static void writePersonFileMapping(Path mapping, Path source, Compression compression)
                                                throws IOException {
+        writePersonFileMapping(mapping, source, compression, null);
+    }
+
+    private static void writePersonFileMapping(Path mapping, Path source, Compression compression, String skipRegex)
+                                               throws IOException {
         Map<String, Object> input = new HashMap<>();
         input.put("type", "FILE");
         input.put("path", source.toString());
         input.put("format", "CSV");
         input.put("compression", compression.name());
+        if (skipRegex != null) {
+            input.put("skipped_line", Map.of("regex", skipRegex));
+        }
         if (compression == Compression.ORC || compression == Compression.PARQUET) {
             input.put("file_filter", Map.of("extensions", List.of(compression.string())));
         }
