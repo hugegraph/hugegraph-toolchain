@@ -81,6 +81,7 @@ import org.apache.hugegraph.loader.reader.kafka.KafkaReader;
 import org.apache.hugegraph.loader.reader.kafka.KafkaReader.PolledWindow;
 import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.InputSource;
+import org.apache.hugegraph.loader.source.jdbc.JDBCSource;
 import org.apache.hugegraph.loader.source.SourceType;
 import org.apache.hugegraph.loader.source.file.Compression;
 import org.apache.hugegraph.loader.source.file.FileFormat;
@@ -171,6 +172,10 @@ public final class HugeGraphLoader {
     }
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
+        if (!options.failureMode && options.startFile <= 0 && options.endFile == -1) {
+            requireJdbcTableImports(mapping.structs().stream().filter(struct -> !skipInput(struct))
+                                           .map(InputStruct::input));
+        }
         this.saveProgress = saveProgress;
         this.context = new LoadContext(options);
         this.options = options;
@@ -295,7 +300,10 @@ public final class HugeGraphLoader {
                                                      split.edgeInputStructs.stream());
         boolean securedHdfs = inputs.stream().filter(struct -> !skipInput(struct))
                                    .map(InputStruct::input).anyMatch(HDFSFileReader::secured);
-        if (!overlappingKafka && !securedHdfs) {
+        boolean checkJdbcRange = inputs.stream().filter(struct -> !skipInput(struct)).map(InputStruct::input)
+                                       .anyMatch(source -> source instanceof JDBCSource jdbc &&
+                                                           StringUtils.isNotBlank(jdbc.customSQL()));
+        if (!overlappingKafka && !securedHdfs && !checkJdbcRange) {
             return null;
         }
         if (overlappingKafka && this.options.startFile <= 0 && this.options.endFile == -1) {
@@ -313,11 +321,19 @@ public final class HugeGraphLoader {
                                                       prepared.edges.stream().map(item -> item.struct))) {
                 throw kafkaPhaseConflict();
             }
+            if (checkJdbcRange) {
+                requireJdbcTableImports(prepared.inputs());
+            }
             return prepared;
         } catch (RuntimeException | Error failure) {
             prepared.close(failure);
             throw failure;
         }
+    }
+
+    private static void requireJdbcTableImports(Stream<InputSource> sources) {
+        sources.filter(JDBCSource.class::isInstance).map(JDBCSource.class::cast)
+               .forEach(JDBCSource::requireTableImport);
     }
 
     private static boolean activeKafkaInput(InputStruct struct) {

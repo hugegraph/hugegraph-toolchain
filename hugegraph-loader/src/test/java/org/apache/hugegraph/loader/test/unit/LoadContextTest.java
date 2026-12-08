@@ -87,10 +87,13 @@ import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.reader.AbstractReader;
 import org.apache.hugegraph.loader.reader.hdfs.HDFSFileReader;
+import org.apache.hugegraph.loader.reader.jdbc.JDBCFetcher;
+import org.apache.hugegraph.loader.reader.jdbc.JDBCReader;
 import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.file.Compression;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.source.graph.GraphSource;
+import org.apache.hugegraph.loader.source.jdbc.JDBCSource;
 import org.apache.hugegraph.loader.source.kafka.KafkaSource;
 import org.apache.hugegraph.structure.LoadingModeOwner;
 import org.apache.hugegraph.structure.constant.GraphMode;
@@ -120,6 +123,127 @@ public class LoadContextTest {
 
     @Rule
     public TemporaryFolder folder = new TemporaryFolder();
+
+    @Test
+    public void testUnboundedCustomJdbcSqlFailsBeforeOpeningGraphOrSource() throws Exception {
+        Path file = this.folder.newFile("custom-jdbc.json").toPath();
+        Files.writeString(file, JsonUtil.toJson(Map.of("version", "2.0", "structs", List.of(unsupportedJdbc()))));
+        LoadMapping mapping = LoadMapping.of(file.toString());
+        LoadOptions options = new LoadOptions();
+        options.file = file.toString();
+        options.clearAllData = true;
+        HttpServer graph = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        AtomicInteger requests = new AtomicInteger();
+        graph.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            exchange.sendResponseHeaders(503, -1);
+            exchange.close();
+        });
+        graph.start();
+        try {
+            options.host = "127.0.0.1";
+            options.port = graph.getAddress().getPort();
+            options.timeout = 2;
+            Throwable loader = Assert.assertThrows(LoadException.class, () -> new HugeGraphLoader(options, mapping));
+            Assert.assertTrue(loader.getMessage().contains("JDBC custom_sql is not supported"));
+            Assert.assertEquals(0, requests.get());
+
+            JDBCSource source = (JDBCSource) mapping.structs().get(0).input();
+            Throwable reader = Assert.assertThrows(LoadException.class, () -> new JDBCReader(source));
+            Assert.assertEquals(loader.getMessage(), reader.getMessage());
+            Throwable fetcher = Assert.assertThrows(LoadException.class, () -> new JDBCFetcher(source));
+            Assert.assertEquals(loader.getMessage(), fetcher.getMessage());
+        } finally {
+            graph.stop(0);
+        }
+    }
+
+    @Test
+    public void testFileRangeSkipsLeadingAndTrailingUnsupportedJdbcSources() throws Exception {
+        Path source = this.folder.newFile("only.csv").toPath();
+        Files.writeString(source, "id\ninside\n");
+        for (boolean jdbcFirst : List.of(true, false)) {
+            try (ModeServer server = new ModeServer()) {
+                Path file = this.folder.newFile("excluded-jdbc-" + jdbcFirst + ".json").toPath();
+                List<Map<String, Object>> sources = jdbcFirst ? List.of(unsupportedJdbc(), localCsv(source)) :
+                                                    List.of(localCsv(source), unsupportedJdbc());
+                Files.writeString(file, JsonUtil.toJson(Map.of("version", "2.0", "structs", sources)));
+                LoadOptions options = finiteFileOptions(server, file);
+                if (jdbcFirst) {
+                    options.startFile = 1;
+                } else {
+                    options.endFile = 1;
+                }
+                this.loadFile(options);
+                Assert.assertEquals(List.of("inside"), List.copyOf(server.submittedVertexIds));
+            }
+        }
+    }
+
+    @Test
+    public void testFileRangeRejectsSelectedUnsupportedJdbcBeforeGraphWrites() throws Exception {
+        Path source = this.folder.newFile("preceding.csv").toPath();
+        Files.writeString(source, "id\ninside\n");
+        for (boolean checkVertex : List.of(false, true)) {
+            try (ModeServer server = new ModeServer()) {
+                Path file = this.folder.newFile("selected-jdbc-" + checkVertex + ".json").toPath();
+                Map<String, Object> jdbc = checkVertex ?
+                                           Map.of("id", "jdbc", "input", unsupportedJdbc().get("input"),
+                                                  "edges", List.of(Map.of(
+                                                          "label", "knows", "source", List.of("src"),
+                                                          "target", List.of("dst")))) : unsupportedJdbc();
+                Files.writeString(file, JsonUtil.toJson(Map.of("version", "2.0", "structs",
+                                                              List.of(localCsv(source), jdbc))));
+                LoadOptions options = finiteFileOptions(server, file);
+                options.checkVertex = checkVertex;
+                // Each phase counts files independently; the edge-only JDBC is slot zero.
+                options.startFile = checkVertex ? 0 : 1;
+                options.endFile = checkVertex ? 1 : 2;
+                options.clearAllData = true;
+                HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+                try {
+                    Throwable error = Assert.assertThrows(LoadException.class, loader::load);
+                    Assert.assertTrue(error.getMessage().contains("JDBC custom_sql is not supported"));
+                    Assert.assertEquals(0, server.modeWrites);
+                    Assert.assertEquals(0, server.ownerWrites);
+                    Assert.assertTrue(server.submittedVertexIds.isEmpty());
+                    Assert.assertTrue(server.submittedEdgeIds.isEmpty());
+                } finally {
+                    loader.shutdown();
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testFailureModeReplaysLocalRowsWithoutOpeningTheirJdbcSource() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path file = this.folder.newFile("jdbc-replay.json").toPath();
+            Files.writeString(file, JsonUtil.toJson(Map.of("version", "2.0", "structs", List.of(unsupportedJdbc()))));
+            Path replay = Files.createDirectories(file.resolveSibling("jdbc-replay").resolve("failure-data"));
+            Files.writeString(replay.resolve("jdbc.header"), "[\"id\"]");
+            Files.writeString(replay.resolve("jdbc.error"), "retry\n");
+
+            LoadOptions options = finiteFileOptions(server, file);
+            options.failureMode = true;
+            options.incrementalMode = false;
+            this.loadFile(options);
+            Assert.assertEquals(List.of("retry"), List.copyOf(server.submittedVertexIds));
+        }
+    }
+
+    private static Map<String, Object> unsupportedJdbc() {
+        return Map.of("id", "jdbc", "input",
+                      Map.of("type", "JDBC", "vendor", "ORACLE", "url", "jdbc:fixture:", "database", "unused",
+                             "driver", "fixture.MissingDriver", "username", "fixture", "password", "",
+                             "table", "people", "custom_sql", "SELECT id FROM people WHERE id = 'inside'"),
+                      "vertices", List.of(Map.of("label", "person", "id", "id")));
+    }
+
+    private static Map<String, Object> localCsv(Path source) {
+        return Map.of("id", "csv", "input", Map.of("type", "FILE", "path", source.toString()),
+                      "vertices", List.of(Map.of("label", "person", "id", "id")));
+    }
 
     @Test
     public void testOfflineContextDoesNotCreateClientsOrSaveProgress() throws IOException {

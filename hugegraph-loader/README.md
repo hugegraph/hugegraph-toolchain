@@ -180,6 +180,14 @@ Paths in the argument file resolve from the working directory. Protect files con
 the credentials can then stay out of the process arguments. The mapping directory must be writable for progress output,
 so copy a mapping mounted from a read-only Kubernetes ConfigMap to a writable volume before running Loader.
 
+#### JDBC inputs
+
+With `bin/hugegraph-loader.sh`, JDBC imports read the configured `table` and apply `where` when
+present. The importer rejects a nonblank `custom_sql` on selected JDBC inputs before opening the
+source or writing to the graph. Remove that field and express the filter in `where` when possible.
+
+On the Spark JDBC path, `table` alone controls the query.
+
 #### Graph mode during startup and cleanup
 
 For protocol-1 Servers, see [Concurrent imports and graph mode](#concurrent-imports-and-graph-mode).

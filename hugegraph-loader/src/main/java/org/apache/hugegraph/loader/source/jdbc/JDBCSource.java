@@ -17,6 +17,8 @@
 
 package org.apache.hugegraph.loader.source.jdbc;
 
+import org.apache.commons.lang3.StringUtils;
+import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.source.AbstractSource;
 import org.apache.hugegraph.loader.source.SourceType;
 import org.apache.hugegraph.loader.source.file.FileSource;
@@ -79,6 +81,13 @@ public class JDBCSource extends AbstractSource {
 
     public boolean existsCustomSQL() {
         return this.customSQL != null;
+    }
+
+    public JDBCSource requireTableImport() {
+        if (StringUtils.isNotBlank(this.customSQL)) {
+            throw new LoadException("JDBC custom_sql is not supported by the default importer. Use table and where.");
+        }
+        return this;
     }
 
     public JDBCVendor vendor() {
