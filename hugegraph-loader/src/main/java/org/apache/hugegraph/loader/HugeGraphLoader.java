@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -273,12 +274,20 @@ public final class HugeGraphLoader {
             if (!this.options.checkVertex) {
                 continue;
             }
-            List<String> key = List.of(source.getBootstrapServer(), source.getGroup(), source.getTopic());
-            if (struct.vertices().stream().anyMatch(mapping -> !mapping.skip())) {
-                vertexSources.add(key);
-            }
-            if (struct.edges().stream().anyMatch(mapping -> !mapping.skip())) {
-                edgeSources.add(key);
+            boolean readsVertices = struct.vertices().stream().anyMatch(mapping -> !mapping.skip());
+            boolean readsEdges = struct.edges().stream().anyMatch(mapping -> !mapping.skip());
+            for (String endpoint : source.getBootstrapServer().split(",")) {
+                String broker = endpoint.trim();
+                if (broker.isEmpty()) {
+                    continue;
+                }
+                List<String> key = List.of(broker.toLowerCase(Locale.ROOT), source.getGroup().trim(), source.getTopic());
+                if (readsVertices) {
+                    vertexSources.add(key);
+                }
+                if (readsEdges) {
+                    edgeSources.add(key);
+                }
             }
         }
         if (!Collections.disjoint(vertexSources, edgeSources)) {

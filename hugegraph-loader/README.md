@@ -133,6 +133,10 @@ For a partition with no committed offset, Loader saves its first position before
 Kafka retention removes an existing committed position, Loader stops and reports the failed read.
 Check for missing data before choosing a new consumer group or resetting its offsets.
 
+When `--check-vertex` runs vertex and edge imports in separate phases, give those phases distinct
+consumer groups if they read the same Kafka cluster and topic. Loader detects a shared broker
+address in the bootstrap lists, but different address aliases can point to the same cluster.
+
 #### Arguments from a file
 
 The launcher accepts JCommander's `@file` syntax. Put each option and its value on separate lines:

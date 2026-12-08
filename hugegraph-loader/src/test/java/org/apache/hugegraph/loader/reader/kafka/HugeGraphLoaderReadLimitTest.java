@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadOptions;
+import org.apache.hugegraph.loader.mapping.EdgeMapping;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.mapping.VertexMapping;
@@ -176,6 +177,42 @@ public class HugeGraphLoaderReadLimitTest {
             } finally {
                 server.stop(0);
             }
+        }
+    }
+
+    @Test
+    public void testPhaseConflictRecognizesSharedKafkaBrokers() throws Exception {
+        InputStruct vertex = kafkaStruct(List.of(new VertexMapping("id", false)));
+        KafkaSource source = (KafkaSource) vertex.input();
+        source.setBootstrapServer("first.invalid:9092,second.invalid:9092");
+        InputStruct edge = new InputStruct(null, List.of(new EdgeMapping(List.of("src"), false,
+                                                                        List.of("dst"), false)));
+        edge.id("edges");
+        KafkaSource edgeSource = new KafkaSource();
+        edgeSource.setGroup(source.getGroup());
+        edgeSource.setTopic(source.getTopic());
+        edge.input(edgeSource);
+        HttpServer server = versionsServer();
+        try {
+            LoadOptions options = new LoadOptions();
+            options.host = "127.0.0.1";
+            options.port = server.getAddress().getPort();
+            options.file = this.folder.newFile("phase.json").getAbsolutePath();
+            options.checkVertex = true;
+            HugeGraphLoader loader = new HugeGraphLoader(options, new LoadMapping(List.of(vertex, edge)), false);
+            try {
+                for (String brokers : List.of("second.invalid:9092, first.invalid:9092", "second.invalid:9092")) {
+                    edgeSource.setBootstrapServer(brokers);
+                    Throwable failure = Assert.assertThrows(LoadException.class, loader::load);
+                    Assert.assertTrue(failure.getMessage().contains("Vertex and edge phases cannot share"));
+                }
+                edgeSource.setBootstrapServer("different.invalid:9092");
+                checkKafkaInputs(loader);
+            } finally {
+                loader.shutdown();
+            }
+        } finally {
+            server.stop(0);
         }
     }
 
