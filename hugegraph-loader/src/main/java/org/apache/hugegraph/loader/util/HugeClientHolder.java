@@ -17,6 +17,7 @@
 
 package org.apache.hugegraph.loader.util;
 
+import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.List;
 
@@ -34,14 +35,48 @@ import org.apache.hugegraph.exception.ServerException;
 import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadOptions;
+
+import okhttp3.MediaType;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okio.BufferedSink;
 // import org.apache.hugegraph.loader.fake.FakeHugeClient;
 
 public final class HugeClientHolder {
 
     public static final Logger LOG = Log.logger(HugeClientHolder.class);
 
+    private static RequestBody oneShot(RequestBody body) {
+        // Connection retry settings alone do not prevent follow-ups such as HTTP 503.
+        return new RequestBody() {
+            @Override
+            public MediaType contentType() {
+                return body.contentType();
+            }
+
+            @Override
+            public long contentLength() throws IOException {
+                return body.contentLength();
+            }
+
+            @Override
+            public void writeTo(BufferedSink sink) throws IOException {
+                body.writeTo(sink);
+            }
+
+            @Override
+            public boolean isOneShot() {
+                return true;
+            }
+        };
+    }
+
     public static HugeClient create(LoadOptions options) {
         return create(options, true);
+    }
+
+    public static HugeClient createGuarded(LoadOptions options) {
+        return create(options, false, true);
     }
 
     /**
@@ -51,6 +86,11 @@ public final class HugeClientHolder {
      * @return a HugeClient instance
      */
     public static HugeClient create(LoadOptions options, boolean useDirect) {
+        return create(options, useDirect, false);
+    }
+
+    private static HugeClient create(LoadOptions options, boolean useDirect,
+                                     boolean guardedIncremental) {
 
         // if (useDirect && options.direct) {
         //     HugeClientBuilder builder = HugeClient.builder(options.pdPeers,
@@ -89,6 +129,20 @@ public final class HugeClientHolder {
                                 .configUser(username, options.password)
                                 .configPool(options.maxConnections,
                                             options.maxConnectionsPerRoute);
+
+            if (guardedIncremental) {
+                builder.configHttpBuilder(http -> http.retryOnConnectionFailure(false)
+                        .followRedirects(false)
+                        .addInterceptor(chain -> {
+                            Request request = chain.request();
+                            RequestBody body = request.body();
+                            if (body != null) {
+                                request = request.newBuilder()
+                                                 .method(request.method(), oneShot(body)).build();
+                            }
+                            return chain.proceed(request);
+                        }));
+            }
 
             if (useHttps) {
                 String trustFile;

@@ -289,7 +289,7 @@ public final class TaskManager {
                 if (e != null) {
                     if (e instanceof CancellationException) {
                         this.context.failLoading(e);
-                    } else if (this.options.batchFailureFallback) {
+                    } else if (this.options.batchFailureFallback && !this.context.guardedIncremental()) {
                         LOG.warn("Batch insert {} error, try single insert", mapping.type(), e);
                         singleSubmitted = true;
                         fallback = completion == null ? null : new CompletableFuture<>();

@@ -63,6 +63,8 @@ public final class LoadContext implements Cloneable {
     private volatile boolean noError;
     private volatile Throwable failure;
     private final LoadOptions options;
+    private final boolean guardedIncremental;
+    private volatile boolean progressSaved;
     private final LoadSummary summary;
     // The old progress just used to read
     private final LoadProgress oldProgress;
@@ -77,7 +79,11 @@ public final class LoadContext implements Cloneable {
     private final ElementParseGroup parseGroup;
 
     public LoadContext(LoadOptions options) {
-        this(options, null);
+        this(options, false);
+    }
+
+    public LoadContext(LoadOptions options, boolean guardedIncremental) {
+        this(options, null, guardedIncremental);
     }
 
     /**
@@ -87,21 +93,29 @@ public final class LoadContext implements Cloneable {
      */
     public static LoadContext forOffline(LoadOptions options, SchemaCache schemaCache) {
         return new LoadContext(Objects.requireNonNull(options, "options"),
-                               Objects.requireNonNull(schemaCache, "schemaCache"));
+                               Objects.requireNonNull(schemaCache, "schemaCache"), false);
     }
 
     @SneakyThrows
-    private LoadContext(LoadOptions options, SchemaCache schemaCache) {
+    private LoadContext(LoadOptions options, SchemaCache schemaCache,
+                        boolean guardedIncremental) {
         this.timestamp = DateUtil.now("yyyyMMdd-HHmmss");
         this.closed = false;
         this.stopReason = null;
         this.noError = true;
         this.options = options;
+        this.guardedIncremental = guardedIncremental;
         this.summary = new LoadSummary();
         this.oldProgress = LoadProgress.parse(options);
         this.newProgress = new LoadProgress();
         this.loggers = new ConcurrentHashMap<>();
-        this.client = schemaCache == null ? HugeClientHolder.create(options) : null;
+        if (schemaCache != null) {
+            this.client = null;
+        } else if (guardedIncremental) {
+            this.client = HugeClientHolder.createGuarded(options);
+        } else {
+            this.client = HugeClientHolder.create(options);
+        }
         if (this.client != null && this.options.direct) {
             // options implements ShallowClone
             LoadOptions indirectOptions = (LoadOptions) options.clone();
@@ -138,6 +152,14 @@ public final class LoadContext implements Cloneable {
 
     public boolean stoppedAtReadLimit() {
         return this.stopReason == StopReason.READ_LIMIT;
+    }
+
+    public boolean guardedIncremental() {
+        return this.guardedIncremental;
+    }
+
+    public boolean progressSaved() {
+        return this.progressSaved;
     }
 
     public boolean noError() {
@@ -327,9 +349,13 @@ public final class LoadContext implements Cloneable {
             this.throwIfFailed();
             this.newProgress.plusVertexLoaded(this.summary.vertexLoaded());
             this.newProgress.plusEdgeLoaded(this.summary.edgeLoaded());
-            if (this.client != null && saveProgress) {
+            boolean clean = this.noError() && this.summary.totalReadFailures() == 0 &&
+                            this.summary.totalParseFailures() == 0 &&
+                            this.summary.totalInsertFailures() == 0;
+            if (this.client != null && saveProgress && (!this.guardedIncremental || clean)) {
                 try {
                     this.newProgress.write(this);
+                    this.progressSaved = true;
                 } catch (IOException e) {
                     this.occurredError();
                     throw new LoadException("Failed to write load progress", e);

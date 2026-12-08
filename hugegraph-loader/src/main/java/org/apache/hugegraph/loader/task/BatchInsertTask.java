@@ -86,7 +86,7 @@ public class BatchInsertTask extends InsertTask {
 
     private int waitThenRetry(int retryCount, RuntimeException e) {
         LoadOptions options = this.options();
-        if (options.retryTimes <= 0) {
+        if (this.context.guardedIncremental() || options.retryTimes <= 0) {
             throw e;
         }
 
