@@ -17,8 +17,10 @@
 
 package org.apache.hugegraph.unit;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,6 +40,7 @@ import org.apache.hugegraph.handler.ExceptionAdvisor;
 import org.apache.hugegraph.handler.MessageSourceHandler;
 import org.apache.hugegraph.handler.ResponseAdvisor;
 import org.apache.hugegraph.options.HubbleOptions;
+import org.apache.hugegraph.rest.ClientException;
 import org.apache.hugegraph.service.auth.AuthContextService;
 import org.apache.hugegraph.service.auth.AuthModeService;
 import org.apache.hugegraph.service.graphs.GraphsService;
@@ -241,6 +244,20 @@ public class GraphsLifecycleStatusTest {
     }
 
     @Test
+    public void testDeletePreservesWrappedTransportUncertainty() throws Exception {
+        GraphsManager graphs = Mockito.mock(GraphsManager.class);
+        Mockito.when(this.client.graphs()).thenReturn(graphs);
+        Mockito.doThrow(new ClientException(PRIVATE_DETAIL, new IOException(PRIVATE_DETAIL)),
+                        new ClientException("invalid graph request"))
+               .when(graphs).dropGraph("graph_a", "I'm sure to drop the graph");
+
+        this.expectStatus(delete(HUBBLE_PATH), 502)
+            .andExpect(content().string(not(containsString(PRIVATE_DETAIL))));
+        this.expectStatus(delete(HUBBLE_PATH), 400);
+        Mockito.verifyNoInteractions(this.history, this.collection, this.jobs);
+    }
+
+    @Test
     public void testClientErrorsAndAuthorizationAreUnchanged() throws Exception {
         this.expectStatus(delete(HUBBLE_PATH).param("message", "invalid"), 400);
         Assert.assertNull(this.lastRequest.get());
@@ -298,6 +315,7 @@ public class GraphsLifecycleStatusTest {
 
             this.upstream.set(new Reply(200, "{\"name\":\"graph_a\"}"));
             this.expectStatus(post(HUBBLE_PATH), 409);
+            this.expectStatus(post(HUBBLE_PATH + "/clear"), 409);
             this.expectStatus(cloneAs("graph_a"), 409);
             Assert.assertEquals("GET " + SDK_PATH, this.lastRequest.get());
 
@@ -317,8 +335,45 @@ public class GraphsLifecycleStatusTest {
         }
     }
 
+    @Test
+    public void testCloneKeepsSourceGraphFromBeingDeletedUntilItFinishes() throws Exception {
+        CountDownLatch cloneStarted = new CountDownLatch(1);
+        CountDownLatch releaseClone = new CountDownLatch(1);
+        GraphsManager graphs = Mockito.spy(this.client.graphs());
+        Mockito.when(this.client.graphs()).thenReturn(graphs);
+        Mockito.doAnswer(invocation -> {
+            cloneStarted.countDown();
+            Assert.assertTrue(releaseClone.await(10, TimeUnit.SECONDS));
+            return Map.of("name", "graph_b");
+        }).when(graphs).cloneSchema(Mockito.eq("graph_b"), Mockito.eq("graph_a"), Mockito.isNull());
+        this.upstream.set(new Reply(204, ""));
+
+        ExecutorService requests = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> clone = requests.submit(() -> {
+                this.expectStatus(cloneAs("graph_a", "graph_b"), 200);
+                return null;
+            });
+            Assert.assertTrue(cloneStarted.await(5, TimeUnit.SECONDS));
+            this.expectStatus(delete(HUBBLE_PATH), 409);
+            Assert.assertNull(this.lastRequest.get());
+
+            releaseClone.countDown();
+            clone.get(5, TimeUnit.SECONDS);
+            this.expectStatus(delete(HUBBLE_PATH), 200);
+            Assert.assertEquals("DELETE " + SDK_PATH, this.lastRequest.get());
+        } finally {
+            releaseClone.countDown();
+            requests.shutdownNow();
+        }
+    }
+
     private static MockHttpServletRequestBuilder cloneAs(String target) {
-        return post("/api/v1.3/graphspaces/DEFAULT/graphs/source/clone")
+        return cloneAs("source", target);
+    }
+
+    private static MockHttpServletRequestBuilder cloneAs(String source, String target) {
+        return post("/api/v1.3/graphspaces/DEFAULT/graphs/" + source + "/clone")
                .contentType(MediaType.APPLICATION_JSON)
                .content("{\"name\":\"" + target + "\"}");
     }

@@ -67,6 +67,9 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
         setError('');
         try {
             const savedValue = await onSave(draft);
+            if (savedValue === false) {
+                return;
+            }
             const nextValue = typeof savedValue === 'string' ? savedValue : draft;
             setValue(getResourceAlias(name, nextValue));
             setDraft(getResourceAlias(name, nextValue));

@@ -96,6 +96,9 @@ const shouldHandleResponseEffects = config => config?.shouldHandleResponseEffect
 const isSilentConfigRequest = config => config?.url === '/config'
     && config?.suppressBusinessErrorToast === true;
 
+// A caller handling partial success can report the throttled step in context.
+const shouldWarnOnThrottle = config => !config?.suppressThrottleWarning && !isSilentConfigRequest(config);
+
 const showLoginAuthError = response => {
     const errorMessage = response?.data?.message;
     message.error(!_.isEmpty(errorMessage) ? errorMessage : i18n.t('request.failed'));
@@ -183,7 +186,7 @@ instance.interceptors.response.use(
             return Promise.reject(response);
         }
         else if (response.data?.status === 429) {
-            if (handleEffects && !isSilentConfigRequest(response.config)) {
+            if (handleEffects && shouldWarnOnThrottle(response.config)) {
                 showThrottleWarning(response.data.message);
             }
         }
@@ -217,7 +220,7 @@ instance.interceptors.response.use(
         }
         if (error.response?.status === 429
             || error.response?.data?.status === 429) {
-            if (handleEffects && !isSilentConfigRequest(error.config)) {
+            if (handleEffects && shouldWarnOnThrottle(error.config)) {
                 showThrottleWarning(error.response?.data?.message);
             }
             return error.response;

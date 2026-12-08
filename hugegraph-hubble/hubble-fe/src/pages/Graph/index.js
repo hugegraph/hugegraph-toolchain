@@ -321,7 +321,7 @@ const Graph = () => {
 
     const reportCreationPartial = useCallback(noticeKey => {
         const access = currentGraphAccess.current;
-        if (access?.listScope !== listScope) return;
+        if (getUserChangeVersion() !== userChangeVersion || access?.listScope !== listScope) return;
         const fallback = t(noticeKey);
         if (access.graphAccessPending) {
             pendingGraphErrors.current.push({scope: listScope, fallback});
@@ -329,7 +329,7 @@ const Graph = () => {
         else if (access.canRefreshGraphs) {
             message.error(fallback);
         }
-    }, [listScope, t]);
+    }, [listScope, t, userChangeVersion]);
 
     const handlePagination = useCallback(current => {
         setPagination({...pagination, current});
@@ -591,17 +591,27 @@ const Graph = () => {
                 if (updated) refreshEditedGraphs();
                 return;
             }
+            if (update?.status === 429) {
+                return false;
+            }
             if (!updated) {
                 throw new Error(sanitizePublicError(update?.message, fallbackError));
             }
 
-            const detail = await api.manage.getGraph(rowGraphspace, row.name, scopedRequestConfig(operation));
+            const detail = await api.manage.getGraph(rowGraphspace, row.name, {
+                ...scopedRequestConfig(operation),
+                preserveThrottleStatus: true,
+            });
             if (!isGraphOperationCurrent(operation)) {
                 refreshEditedGraphs();
                 return;
             }
-            if (detail.status !== 200) {
-                throw new Error(sanitizePublicError(detail.message, fallbackError));
+            if (detail?.status === 429) {
+                refreshEditedGraphs();
+                return false;
+            }
+            if (detail?.status !== 200) {
+                throw new Error(sanitizePublicError(detail?.message, fallbackError));
             }
 
             const serverNickname = detail.data?.nickname ?? '';

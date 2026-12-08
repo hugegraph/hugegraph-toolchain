@@ -541,6 +541,27 @@ describe.each(['./request'])('%s error semantics', modulePath => {
         }
     );
 
+    it('forwards graph creation scope options and leaves the conflict message to the form', async () => {
+        const {instance, reject, messageError} = loadResponseHandlers(modulePath);
+        const {addGraph} = require('./manage');
+        const options = {
+            suppressBusinessErrorToast: true,
+            preserveThrottleStatus: true,
+            shouldHandleResponseEffects: () => true,
+        };
+        const conflict = {status: 409, message: 'Graph is busy'};
+        instance.post.mockImplementation((url, _body, config) =>
+            reject({config: {...config, url}, response: {status: 409, data: conflict}}));
+
+        await expect(addGraph('DEFAULT', {graph: 'source', nickname: 'Source'}, options))
+            .resolves.toEqual(conflict);
+        expect(instance.post).toHaveBeenCalledWith('/graphspaces/DEFAULT/graphs/source', {
+            nickname: 'Source',
+            schema: undefined,
+        }, options);
+        expect(messageError).not.toHaveBeenCalled();
+    });
+
     it('keeps DELETE error payloads and transport rejection semantics intact', async () => {
         const {instance, reject, request, messageError} = loadResponseHandlers(modulePath);
         const url = '/graphspaces/DEFAULT/graphs/source';
@@ -570,6 +591,35 @@ describe.each(['./request'])('%s error semantics', modulePath => {
             expect(modalWarning).toHaveBeenCalledTimes(1);
         }
     );
+
+    it.each(['business', 'http'])('preserves a post-create %s throttle for one contextual notice', async mode => {
+        const {instance, resolve, reject, modalWarning, messageError} = loadResponseHandlers(modulePath);
+        const {addGraphSchema} = require('./manage');
+        const options = {preserveThrottleStatus: true, suppressThrottleWarning: true};
+        instance.post.mockImplementation((url, _body, config) => {
+            const merged = {...config, url};
+            return mode === 'http'
+                ? reject({config: merged, response: {status: 429, data: ''}})
+                : resolve({config: merged, status: 200, data: {status: 429}});
+        });
+
+        await expect(addGraphSchema('DEFAULT', 'source', {}, options)).resolves.toMatchObject({status: 429});
+        expect(modalWarning).not.toHaveBeenCalled();
+        expect(messageError).not.toHaveBeenCalled();
+    });
+
+    it('still revalidates permissions with post-create throttle feedback disabled', async () => {
+        const {reject} = loadResponseHandlers(modulePath);
+        const revalidate = jest.fn();
+        window.addEventListener('hubble:auth-revalidate', revalidate);
+        try {
+            const error = {config: {suppressThrottleWarning: true}, response: {status: 403}};
+            await expect(reject(error)).rejects.toBe(error);
+            expect(revalidate).toHaveBeenCalledTimes(1);
+        } finally {
+            window.removeEventListener('hubble:auth-revalidate', revalidate);
+        }
+    });
 
     it.each(['business', 'http'])('keeps silent configuration %s throttling feedback inline', mode => {
         const {resolve, reject, modalWarning, messageError} = loadResponseHandlers(modulePath);

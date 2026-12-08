@@ -27,7 +27,11 @@ import {getResourceAlias} from '../../utils/displayName';
 import {isPdEnabled} from '../../utils/config';
 import {getDeferredOlapTaskCleanup} from '../../modules/algorithm/olapTaskRegistry';
 
-const PAGE_ERROR_CONFIG = {suppressBusinessErrorToast: true};
+const graphDialogRequest = shouldHandleResponseEffects => ({
+    suppressBusinessErrorToast: true,
+    preserveThrottleStatus: true,
+    shouldHandleResponseEffects,
+});
 
 const checkGraphNameReuse = async (graphspace, graph, stillAllowed) => {
     const cleanup = getDeferredOlapTaskCleanup(graphspace, graph);
@@ -36,9 +40,7 @@ const checkGraphNameReuse = async (graphspace, graph, stillAllowed) => {
 
     // Resolve the old generation before sending a same-name creation, not after its reply.
     try {
-        const response = await api.manage.getGraph(graphspace, graph, {
-            ...PAGE_ERROR_CONFIG, preserveThrottleStatus: true, shouldHandleResponseEffects: stillAllowed,
-        });
+        const response = await api.manage.getGraph(graphspace, graph, graphDialogRequest(stillAllowed));
         if (response?.status === 429) return 'throttled';
         if (response?.status !== 404 || response.data?.graph_absent !== true || !stillAllowed()) return 'waiting';
         cleanup.confirm();
@@ -134,27 +136,29 @@ const EditLayer = ({
         return [...builtins, ...saved];
     }, [pdMode, schemaList, t]);
 
-    const confirmBuiltinTemplate = useCallback(async (name, expectedSchema) => {
-        const res = await api.manage.getSchema(graphspace, name, PAGE_ERROR_CONFIG);
-        if (res.status !== 200) {
-            throw new Error(res.message || t('graph.form.schema_verify_failed'));
+    const confirmBuiltinTemplate = useCallback(async (name, expectedSchema, canContinue) => {
+        if (!canContinue()) return false;
+        const res = await api.manage.getSchema(graphspace, name, graphDialogRequest(canContinue));
+        if (res?.status === 429) return false;
+        if (res?.status !== 200) {
+            throw new Error(res?.message || t('graph.form.schema_verify_failed'));
         }
         if (!isEquivalentBuiltinSchema(res.data?.schema, expectedSchema)) {
             throw new Error(t('graph.form.schema_conflict', {name}));
         }
+        return true;
     }, [graphspace, t]);
 
-    const ensureBuiltinTemplate = useCallback(async (name, expectedSchema) => {
+    const ensureBuiltinTemplate = useCallback(async (name, expectedSchema, canContinue) => {
         const listedTemplate = schemaList.find(item => item.name === name);
         if (listedTemplate) {
             if (listedTemplate.schema !== undefined) {
                 if (!isEquivalentBuiltinSchema(listedTemplate.schema, expectedSchema)) {
                     throw new Error(t('graph.form.schema_conflict', {name}));
                 }
-                return;
+                return true;
             }
-            await confirmBuiltinTemplate(name, expectedSchema);
-            return;
+            return confirmBuiltinTemplate(name, expectedSchema, canContinue);
         }
 
         let result;
@@ -162,24 +166,21 @@ const EditLayer = ({
             result = await api.manage.addSchema(graphspace, {
                 name,
                 schema: expectedSchema,
-            }, PAGE_ERROR_CONFIG);
+            }, graphDialogRequest(canContinue));
         }
         catch (error) {
             if (isDuplicateSchemaError(error)) {
-                await confirmBuiltinTemplate(name, expectedSchema);
-                return;
+                return confirmBuiltinTemplate(name, expectedSchema, canContinue);
             }
             throw new Error(errorMessage(error) || t('graph.form.schema_create_failed'), {cause: error});
         }
 
-        if (result.status === 200) {
-            return;
-        }
+        if (result?.status === 429) return false;
+        if (result?.status === 200) return true;
         if (isDuplicateSchemaError(result)) {
-            await confirmBuiltinTemplate(name, expectedSchema);
-            return;
+            return confirmBuiltinTemplate(name, expectedSchema, canContinue);
         }
-        throw new Error(result.message || t('graph.form.schema_create_failed'));
+        throw new Error(result?.message || t('graph.form.schema_create_failed'));
     }, [confirmBuiltinTemplate, graphspace, schemaList, t]);
 
     const loadSchemaTemplates = useCallback(() => {
@@ -190,15 +191,21 @@ const EditLayer = ({
             return;
         }
         setSchemaLoading(true);
-        api.manage.getSchemaList(graphspace, {page_size: -1}).then(res => {
-            if (res.status === 200) {
+        const isCurrent = () => currentEditor.current === editorScope;
+        api.manage.getSchemaList(graphspace, {page_size: -1},
+            graphDialogRequest(() => isCurrent() && isSubmissionAllowed())).then(res => {
+            if (!isCurrent()) return;
+            if (res?.status === 200) {
                 setSchemaList(res.data.records);
                 return;
             }
             setSchemaError(true);
-        }).catch(() => setSchemaError(true))
-            .finally(() => setSchemaLoading(false));
-    }, [graphspace, pdMode]);
+        }).catch(() => {
+            if (isCurrent()) setSchemaError(true);
+        }).finally(() => {
+            if (isCurrent()) setSchemaLoading(false);
+        });
+    }, [editorScope, graphspace, isSubmissionAllowed, pdMode]);
     const chooseSchema = useCallback(() => {
         form.setFieldValue('sample', undefined);
     }, [form]);
@@ -209,10 +216,12 @@ const EditLayer = ({
     const loadGraphDetail = useCallback(async () => {
         const request = Symbol('graph-detail');
         detailRequest.current = request;
+        const isCurrent = () => currentEditor.current === editorScope && detailRequest.current === request;
         setDetail({scope: editorScope, status: 'loading'});
         try {
-            const result = await api.manage.getGraph(graphspace, graph, PAGE_ERROR_CONFIG);
-            if (detailRequest.current !== request) {
+            const result = await api.manage.getGraph(graphspace, graph,
+                graphDialogRequest(() => isCurrent() && isSubmissionAllowed()));
+            if (!isCurrent()) {
                 return;
             }
             if (result?.status !== 200 || result.data?.name !== graph ||
@@ -226,11 +235,11 @@ const EditLayer = ({
             setDetail({scope: editorScope, status: 'ready', initialAlias});
         }
         catch {
-            if (detailRequest.current === request) {
+            if (isCurrent()) {
                 setDetail({scope: editorScope, status: 'failed'});
             }
         }
-    }, [editorScope, form, graph, graphspace, nickname]);
+    }, [editorScope, form, graph, graphspace, isSubmissionAllowed, nickname]);
 
     const onFinish = useCallback(async () => {
         const request = detailRequest.current;
@@ -241,16 +250,18 @@ const EditLayer = ({
             onCancel();
             return;
         }
+        const isCurrent = () => currentEditor.current === editorScope &&
+            (!graph || detailRequest.current === request);
+        const canContinue = () => isCurrent() && isSubmissionAllowed();
         let values;
         try {
             values = await validateForm(form);
         }
         catch {
-            message.error(t('common.msg.operation_failed'));
+            if (canContinue()) message.error(t('common.msg.operation_failed'));
             return;
         }
-        const canContinue = () => currentEditor.current === editorScope && isSubmissionAllowed();
-        if (!values || !canContinue() || (graph && detailRequest.current !== request)) {
+        if (!values || !canContinue()) {
             return;
         }
         setLoading(true);
@@ -260,27 +271,24 @@ const EditLayer = ({
                 graphspace,
                 graph,
                 {nickname: values.nickname},
-                PAGE_ERROR_CONFIG
+                graphDialogRequest(canContinue)
             ).then(res => {
-                if (res.status === 200) {
+                if (res?.status === 200) {
                     refresh();
                 }
-                if (detailRequest.current !== request) {
-                    return;
-                }
+                if (!isCurrent()) return;
                 setLoading(false);
-                if (res.status === 200) {
+                if (!canContinue() || res?.status === 429) return;
+                if (res?.status === 200) {
                     message.success(t('graph.form.update_success'));
                     onCancel();
                     return;
                 }
-                message.error(res.message);
+                message.error(res?.message || t('common.msg.operation_failed'));
             }).catch(() => {
-                if (detailRequest.current !== request) {
-                    return;
-                }
+                if (!isCurrent()) return;
                 setLoading(false);
-                message.error(t('common.msg.operation_failed'));
+                if (canContinue()) message.error(t('common.msg.operation_failed'));
             });
             return;
         }
@@ -289,11 +297,11 @@ const EditLayer = ({
         const savedTemplate = pdMode && schemaList.some(item => item.name === values.schema);
         const builtinSchema = savedTemplate ? undefined : BUILTIN_SCHEMA_TEMPLATES[values.schema];
         const ensureTemplate = pdMode && builtinSchema
-            ? ensureBuiltinTemplate(values.schema, builtinSchema)
-            : Promise.resolve();
+            ? ensureBuiltinTemplate(values.schema, builtinSchema, canContinue)
+            : Promise.resolve(true);
 
-        ensureTemplate.then(async () => {
-            if (!canContinue()) return null;
+        ensureTemplate.then(async verified => {
+            if (!verified || !canContinue()) return null;
             const graphRequest = {...values, auth: false, graphspace};
             delete graphRequest.sample;
             if (!pdMode) {
@@ -305,7 +313,10 @@ const EditLayer = ({
                 message.error(t('graph.form.wait_for_previous_deletion'));
                 return null;
             }
-            const result = await api.manage.addGraph(graphspace, graphRequest);
+            const result = await api.manage.addGraph(graphspace, graphRequest, graphDialogRequest(canContinue));
+            if (result?.status === 429) return null;
+            if (!result) throw new Error(t('common.msg.operation_failed'));
+            const initializationRequest = {...graphDialogRequest(canContinue), suppressThrottleWarning: true};
             if (result.status === 200 && sample) {
                 try {
                     if (!canContinue()) throw new Error(t('graph.form.sample_apply_failed'));
@@ -313,11 +324,11 @@ const EditLayer = ({
                         graphspace,
                         values.graph,
                         sample,
-                        PAGE_ERROR_CONFIG
+                        initializationRequest
                     );
-                    if (sampleResult.status !== 200) {
-                        throw new Error(sampleResult.message
-                            || t('graph.form.sample_apply_failed'));
+                    if (sampleResult?.status !== 200) {
+                        const detail = sampleResult?.status === 429 ? null : sampleResult?.message;
+                        throw new Error(detail || t('graph.form.sample_apply_failed'));
                     }
                     result.sampleResult = sampleResult;
                 }
@@ -339,11 +350,11 @@ const EditLayer = ({
                     graphspace,
                     values.graph,
                     {'schema-groovy': toGraphSchemaGroovy(builtinSchema)},
-                    PAGE_ERROR_CONFIG
+                    initializationRequest
                 );
-                if (schemaResult.status !== 200) {
-                    throw new Error(schemaResult.message
-                                    || t('graph.form.schema_apply_failed'));
+                if (schemaResult?.status !== 200) {
+                    const detail = schemaResult?.status === 429 ? null : schemaResult?.message;
+                    throw new Error(detail || t('graph.form.schema_apply_failed'));
                 }
             }
             catch (error) {
@@ -362,9 +373,9 @@ const EditLayer = ({
             return result;
         }).then(res => {
             if (res?.status === 200) refresh();
-            if (currentEditor.current !== editorScope) return;
+            if (!isCurrent()) return;
             setLoading(false);
-            if (!res) return;
+            if (!canContinue() || !res) return;
             if (res.status === 200) {
                 if (res.sampleResult?.data) {
                     message.success(t('graph.sample.success', {
@@ -384,12 +395,12 @@ const EditLayer = ({
                 refresh();
                 onCreationPartial?.(error.noticeKey);
             }
-            if (currentEditor.current !== editorScope) return;
+            if (!isCurrent()) return;
             setLoading(false);
             if (error.graphCreated) {
                 onCancel();
             }
-            if (!error.graphCreated || !onCreationPartial) {
+            if (canContinue() && (!error.graphCreated || !onCreationPartial)) {
                 message.error(error.message || t('common.msg.operation_failed'));
             }
         });
@@ -661,7 +672,7 @@ const CloneLayer = ({
     const generation = useRef(0);
     const {t} = useTranslation();
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         generation.current += 1;
         setLoading(false);
         setSourceLoading(open);
@@ -670,8 +681,9 @@ const CloneLayer = ({
         const suffix = t('graph.clone.nickname_suffix');
         prefillAlias(form, cloneAlias(graph, suffix, nickname));
         let active = true;
-        api.manage.getGraph(graphspace, graph, PAGE_ERROR_CONFIG).then(res => {
-            if (active && res.status === 200) {
+        const canHandleResponse = () => active && isSubmissionAllowed();
+        api.manage.getGraph(graphspace, graph, graphDialogRequest(canHandleResponse)).then(res => {
+            if (canHandleResponse() && res?.status === 200) {
                 const detailAlias = getResourceAlias(graph, res.data?.nickname);
                 prefillAlias(form, cloneAlias(graph, suffix, detailAlias, nickname));
             }
@@ -679,7 +691,7 @@ const CloneLayer = ({
             if (active) setSourceLoading(false);
         });
         return () => { active = false; generation.current += 1; };
-    }, [open, graphspace, graph, nickname, form, t]);
+    }, [open, graphspace, graph, nickname, form, t, isSubmissionAllowed]);
 
     const handleClone = async () => {
         if (submitDisabled || !isSubmissionAllowed()) return;
@@ -703,9 +715,9 @@ const CloneLayer = ({
             }
             const res = await api.manage.cloneGraph(graphspace, graph, {
                 graphspace, name: values.name, nickname: values.nickname, load_data: 0,
-            }, {suppressBusinessErrorToast: true});
+            }, graphDialogRequest(isCurrent));
             if (res?.status === 200) refresh();
-            if (requestGeneration !== generation.current) return;
+            if (!isCurrent() || res?.status === 429) return;
             if (res?.status !== 200) {
                 message.error(res?.message || t('graph.clone.failed'));
                 return;
@@ -714,7 +726,7 @@ const CloneLayer = ({
             onCancel();
         }
         catch (error) {
-            if (requestGeneration === generation.current) {
+            if (requestGeneration === generation.current && isSubmissionAllowed()) {
                 message.error(error?.response?.data?.message || t('graph.clone.failed'));
             }
         }

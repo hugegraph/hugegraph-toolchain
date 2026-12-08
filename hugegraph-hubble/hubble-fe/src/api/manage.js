@@ -91,12 +91,12 @@ const getGraphList = (graphspace, params, config = {}) => {
     return request.get(`/graphspaces/${graphspace}/graphs`, {...config, params});
 };
 
-const addGraph = (graphspace, data) => {
+const addGraph = (graphspace, data, config) => {
     const {graph, nickname, schema} = data;
     return request.post(`/graphspaces/${graphspace}/graphs/${graph}`, {
         nickname,
         schema,
-    });
+    }, config);
 };
 
 const updateGraph = (graphspace, graph, params, config) => {

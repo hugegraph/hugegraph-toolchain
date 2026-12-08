@@ -89,6 +89,12 @@ const expectCreateComplete = async (dialog, onCancel, refresh) => {
     });
 };
 
+const scopedRequest = expect.objectContaining({
+    suppressBusinessErrorToast: true,
+    preserveThrottleStatus: true,
+    shouldHandleResponseEffects: expect.any(Function),
+});
+
 const deferred = () => {
     let resolve;
     const promise = new Promise(onResolve => { resolve = onResolve; });
@@ -285,9 +291,45 @@ test('submits a valid create after field validation passes', async () => {
             graph: 'valid_graph',
             auth: false,
             graphspace: 'DEFAULT',
-        })
+        }),
+        scopedRequest
     ));
     await expectCreateComplete(dialog, onCancel, refresh);
+});
+
+test('keeps the create draft on an empty rate limit response without a second error', async () => {
+    api.manage.getSchemaList.mockResolvedValue({status: 200, data: {records: []}});
+    const allowed = jest.fn(() => true);
+    const response = deferred();
+    api.manage.addGraph.mockImplementation(async (_, _data, config) => {
+        await response.promise;
+        return config?.preserveThrottleStatus ? {status: 429} : undefined;
+    });
+    const refresh = jest.fn();
+    const onCancel = jest.fn();
+    render(<EditLayer visible graphspace='DEFAULT' refresh={refresh} onCancel={onCancel}
+        isSubmissionAllowed={allowed} />);
+    const dialog = within(await screen.findByRole('dialog'));
+    const graph = dialog.getByPlaceholderText('graph.form.name_placeholder');
+    const submit = dialog.getByRole('button', {name: 'OK'});
+    fireEvent.change(graph, {target: {value: 'rate_limited_graph'}});
+    fireEvent.click(submit);
+    await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledTimes(1));
+    const config = api.manage.addGraph.mock.calls[0][2];
+    await act(async () => response.resolve());
+    expect(config).toEqual(expect.objectContaining({
+        suppressBusinessErrorToast: true,
+        preserveThrottleStatus: true,
+        shouldHandleResponseEffects: expect.any(Function),
+    }));
+    expect(config.shouldHandleResponseEffects()).toBe(true);
+    expect(message.error).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(submit).not.toHaveClass('ant-btn-loading');
+    expect(graph).toHaveValue('rate_limited_graph');
+    allowed.mockReturnValue(false);
+    expect(config.shouldHandleResponseEffects()).toBe(false);
 });
 
 test('verifies the old graph is absent before reusing its name and retains new tasks during create', async () => {
@@ -403,7 +445,7 @@ test('submits a valid alias update after field validation passes', async () => {
         'DEFAULT',
         'movie_graph',
         {nickname: 'Movie_Catalog'},
-        {suppressBusinessErrorToast: true}
+        scopedRequest
     ));
     await waitFor(() => expect(onCancel).toHaveBeenCalled());
     expect(refresh).toHaveBeenCalled();
@@ -478,7 +520,7 @@ test('preserves typed aliases while loading and ignores a previous graph respons
     expect(screen.getByPlaceholderText('graph.form.name_placeholder')).toHaveValue('graph_b');
     await userEvent.click(screen.getByRole('button', {name: 'OK'}));
     await waitFor(() => expect(api.manage.updateGraph).toHaveBeenCalledWith(
-        'DEFAULT', 'graph_b', {nickname: 'Draft_alias'}, {suppressBusinessErrorToast: true}
+        'DEFAULT', 'graph_b', {nickname: 'Draft_alias'}, scopedRequest
     ));
 });
 
@@ -494,6 +536,26 @@ test('makes the graph detail failure retryable before an alias can be written', 
     await waitFor(() => expect(screen.getByPlaceholderText('graph.form.nickname_placeholder'))
         .toHaveValue('Saved_alias'));
     expect(screen.getByRole('button', {name: 'OK'})).toBeEnabled();
+});
+
+test('permits request effects for the open graph editor and drops them after switching scope', async () => {
+    const first = deferred();
+    api.manage.getGraph.mockReturnValueOnce(first.promise)
+        .mockResolvedValue({status: 200, data: {name: 'graph_b', nickname: 'New_alias'}});
+    const onCancel = jest.fn();
+    const refresh = jest.fn();
+    const renderEditor = (graphspace, graph) =>
+        <EditLayer visible graphspace={graphspace} graph={graph} onCancel={onCancel} refresh={refresh} />;
+    const view = render(renderEditor('first_space', 'graph_a'));
+    const config = api.manage.getGraph.mock.calls[0][2];
+    expect(config).toEqual(scopedRequest);
+    expect(config.shouldHandleResponseEffects()).toBe(true);
+
+    view.rerender(renderEditor('other_space', 'graph_b'));
+    expect(config.shouldHandleResponseEffects()).toBe(false);
+    await act(async () => first.resolve({status: 403}));
+    expect(screen.getByPlaceholderText('graph.form.nickname_placeholder')).toHaveValue('New_alias');
+    expect(message.error).not.toHaveBeenCalled();
 });
 
 test('refreshes a late confirmed save without changing the reopened graph editor', async () => {
@@ -610,6 +672,64 @@ test('keeps an accepted graph visible without starting its sample import after p
     expect(onCancel).not.toHaveBeenCalled();
     expect(message.error).not.toHaveBeenCalled();
     expect(report).toHaveBeenCalledWith('graph.form.sample_apply_failed');
+});
+
+test.each([
+    ['loadSampleGraph', {sample: 'hlm'}, 'graph.form.sample_apply_failed'],
+    ['addGraphSchema', {schema: 'people_network'}, 'graph.form.schema_apply_failed'],
+])('reports the partial creation after a rate-limited %s and closes the draft', async (method, fields, notice) => {
+    sessionStorage.setItem('hubble_config_', JSON.stringify({pd_enabled: false}));
+    api.manage.addGraph.mockResolvedValue({status: 200});
+    api.manage[method].mockResolvedValue({status: 429, message: 'Rate limited'});
+    const report = jest.fn();
+    const refresh = jest.fn();
+    const onCancel = jest.fn();
+    const validateForm = jest.fn().mockResolvedValue({graph: 'people', ...fields});
+    render(<EditLayer visible graphspace='DEFAULT' onCancel={onCancel} refresh={refresh}
+        onCreationPartial={report} validateForm={validateForm} />);
+    fireEvent.click(screen.getByRole('button', {name: 'OK'}));
+
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    expect(api.manage[method]).toHaveBeenCalledTimes(1);
+    expect(api.manage[method].mock.calls[0].at(-1)).toEqual(expect.objectContaining({
+        preserveThrottleStatus: true,
+        suppressThrottleWarning: true,
+    }));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(notice);
+    expect(message.error).not.toHaveBeenCalled();
+});
+
+test('routes a late rate-limited example import to the original partial-creation reporter', async () => {
+    api.manage.getSchemaList.mockResolvedValue({status: 200, data: {records: []}});
+    api.manage.addGraph.mockResolvedValue({status: 200});
+    const example = deferred();
+    api.manage.loadSampleGraph.mockReturnValue(example.promise);
+    const original = jest.fn();
+    const next = jest.fn();
+    const refresh = jest.fn();
+    const onCancel = jest.fn();
+    const validateForm = jest.fn().mockResolvedValue({graph: 'people', sample: 'hlm'});
+    const editor = (graphspace, onCreationPartial) =>
+        <EditLayer visible graphspace={graphspace} onCancel={onCancel} refresh={refresh}
+            onCreationPartial={onCreationPartial} validateForm={validateForm} />;
+    const view = render(editor('DEFAULT', original));
+    fireEvent.click(screen.getByRole('button', {name: 'OK'}));
+    await waitFor(() => expect(api.manage.loadSampleGraph).toHaveBeenCalledTimes(1));
+    const responseConfig = api.manage.loadSampleGraph.mock.calls[0].at(-1);
+    expect(responseConfig.shouldHandleResponseEffects()).toBe(true);
+
+    view.rerender(editor('OTHER', next));
+    expect(responseConfig.shouldHandleResponseEffects()).toBe(false);
+    await act(async () => example.resolve({status: 429}));
+
+    expect(original).toHaveBeenCalledTimes(1);
+    expect(original).toHaveBeenCalledWith('graph.form.sample_apply_failed');
+    expect(next).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(message.error).not.toHaveBeenCalled();
 });
 
 test('reports that the graph exists when the example API returns a detailed error', async () => {
@@ -730,7 +850,8 @@ test('persists a selected built-in template before creating the graph', async ()
     ));
     await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledWith(
         'DEFAULT',
-        expect.objectContaining({graph: 'people', schema: 'people_network'})
+        expect.objectContaining({graph: 'people', schema: 'people_network'}),
+        scopedRequest
     ));
     await expectCreateComplete(dialog, onCancel, refresh);
 });
@@ -767,7 +888,8 @@ test('creates a standalone graph before applying its built-in schema', async () 
 
     await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledWith(
         'DEFAULT',
-        expect.not.objectContaining({schema: 'people_network'})
+        expect.not.objectContaining({schema: 'people_network'}),
+        scopedRequest
     ));
     expect(api.manage.addSchema).not.toHaveBeenCalled();
     await waitFor(() => expect(api.manage.addGraphSchema).toHaveBeenCalledWith(
@@ -826,7 +948,7 @@ test('creates without an alias and never copies the graph name into nickname', a
     await waitFor(() => {
         expect(api.manage.addGraph).toHaveBeenCalledTimes(1);
         expect(api.manage.addGraph).toHaveBeenCalledWith(
-            'DEFAULT', expect.objectContaining({graph: 'movies'})
+            'DEFAULT', expect.objectContaining({graph: 'movies'}), scopedRequest
         );
     });
     expect(api.manage.addGraph.mock.calls[0][1].nickname).not.toBe('movies');
@@ -917,7 +1039,7 @@ test('retries graph creation after the built-in template was already persisted',
     await clickCurrentOption(schema, 'schema_template.builtin.people_network');
     fireEvent.click(confirm);
     await waitFor(() => expect(api.manage.addGraph).toHaveBeenNthCalledWith(
-        1, 'DEFAULT', expect.objectContaining({graph: 'people', schema: 'people_network'})
+        1, 'DEFAULT', expect.objectContaining({graph: 'people', schema: 'people_network'}), scopedRequest
     ));
     await waitFor(() => {
         expect(message.error).toHaveBeenCalledWith('graph id unavailable');
@@ -964,7 +1086,7 @@ test.each(['hlm', 'covid19'])('reuses the Server historical %s template without 
     await clickCurrentOption(schema, `schema_template.builtin.${name}`);
     await userEvent.click(current.getByRole('button', {name: 'OK'}));
     await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledWith('DEFAULT',
-        expect.objectContaining({schema: name})));
+        expect.objectContaining({schema: name}), scopedRequest));
     expect(api.manage.getSchema).toHaveBeenCalledWith('DEFAULT', name, expect.anything());
     expect(screen.queryByText('graph.form.schema_conflict')).not.toBeInTheDocument();
 });
@@ -1021,7 +1143,7 @@ test.each(['hlm', 'covid19', 'people_network'])(
         await clickCurrentOption(schema, name);
         await userEvent.click(current.getByRole('button', {name: 'OK'}));
         await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledWith('DEFAULT',
-            expect.objectContaining({schema: name})));
+            expect.objectContaining({schema: name}), scopedRequest));
         expect(api.manage.addSchema).not.toHaveBeenCalled();
         expect(api.manage.getSchema).not.toHaveBeenCalled();
     }
@@ -1092,7 +1214,7 @@ test('creates the graph before importing a selected example dataset', async () =
             expect(api.manage.addGraph).toHaveBeenCalledTimes(1);
             expect(api.manage.addGraph).toHaveBeenCalledWith('DEFAULT', expect.objectContaining({
                 graph: 'demo_hlm', auth: false, graphspace: 'DEFAULT',
-            }));
+            }), scopedRequest);
         });
         expect(api.manage.addGraph.mock.calls[0][1]).not.toEqual(
             expect.objectContaining({schema: 'people_network'})
@@ -1106,7 +1228,7 @@ test('creates the graph before importing a selected example dataset', async () =
         await waitFor(() => {
             expect(api.manage.loadSampleGraph).toHaveBeenCalledTimes(1);
             expect(api.manage.loadSampleGraph).toHaveBeenCalledWith(
-                'DEFAULT', 'demo_hlm', 'hlm', {suppressBusinessErrorToast: true}
+                'DEFAULT', 'demo_hlm', 'hlm', scopedRequest
             );
         });
         expect(onCancel).not.toHaveBeenCalled();
@@ -1152,7 +1274,7 @@ test('lets users clear the optional example dataset choice', async () => {
     fireEvent.click(current.getByRole('button', {name: 'OK'}));
 
     await waitFor(() => expect(api.manage.addGraph).toHaveBeenCalledWith(
-        'DEFAULT', expect.objectContaining({graph: 'empty_graph'})
+        'DEFAULT', expect.objectContaining({graph: 'empty_graph'}), scopedRequest
     ));
     await expectCreateComplete(dialog, onCancel, refresh);
     expect(api.manage.loadSampleGraph).not.toHaveBeenCalled();

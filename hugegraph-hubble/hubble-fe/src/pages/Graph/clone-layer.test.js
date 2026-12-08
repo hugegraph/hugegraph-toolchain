@@ -53,6 +53,12 @@ afterEach(() => {
     jest.restoreAllMocks();
 });
 
+const scopedRequest = expect.objectContaining({
+    suppressBusinessErrorToast: true,
+    preserveThrottleStatus: true,
+    shouldHandleResponseEffects: expect.any(Function),
+});
+
 test('submits only schema cloning and leaves unsupported data cloning unavailable', async () => {
     api.manage.cloneGraph.mockResolvedValue({status: 200, data: {name: 'copy'}});
     const refresh = jest.fn();
@@ -66,7 +72,7 @@ test('submits only schema cloning and leaves unsupported data cloning unavailabl
     await userEvent.click(screen.getByRole('button', {name: /ok/i}));
     await waitFor(() => expect(api.manage.cloneGraph).toHaveBeenCalledWith('DEFAULT', 'source', {
         graphspace: 'DEFAULT', name: 'copy', nickname: 'Copy', load_data: 0,
-    }, {suppressBusinessErrorToast: true}));
+    }, scopedRequest));
     await waitFor(() => expect(refresh).toHaveBeenCalled());
 });
 
@@ -170,7 +176,37 @@ test('clones using the stored profile alias when graph detail omits it', async (
     await userEvent.click(screen.getByRole('button', {name: /ok/i}));
     expect(api.manage.cloneGraph).toHaveBeenCalledWith('DEFAULT', 'source', {
         graphspace: 'DEFAULT', name: 'copy', nickname: 'Profile_alias_Copy', load_data: 0,
-    }, {suppressBusinessErrorToast: true});
+    }, scopedRequest);
+});
+
+test('keeps the clone draft on an empty rate limit response and invalidates old request effects', async () => {
+    const mockError = jest.spyOn(message, 'error');
+    const reply = Promise.withResolvers();
+    api.manage.cloneGraph.mockImplementation(async (_space, _graph, _data, config) => {
+        await reply.promise;
+        return config?.preserveThrottleStatus ? {status: 429} : undefined;
+    });
+    const refresh = jest.fn();
+    const onCancel = jest.fn();
+    const editor = (space, graph) =>
+        <CloneLayer open graphspace={space} graph={graph} onCancel={onCancel} refresh={refresh} />;
+    const view = render(editor('DEFAULT', 'source'));
+    await userEvent.type(screen.getByLabelText('graph.clone.name'), 'copy');
+    const submit = screen.getByRole('button', {name: /ok/i});
+    await userEvent.click(submit);
+    await waitFor(() => expect(api.manage.cloneGraph).toHaveBeenCalledTimes(1));
+    const config = api.manage.cloneGraph.mock.calls[0][3];
+    expect(config).toEqual(scopedRequest);
+    expect(config.shouldHandleResponseEffects()).toBe(true);
+
+    await act(async () => reply.resolve());
+    expect(screen.getByLabelText('graph.clone.name')).toHaveValue('copy');
+    expect(submit).not.toHaveClass('ant-btn-loading');
+    expect(mockError).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    view.rerender(editor('other_space', 'other'));
+    expect(config.shouldHandleResponseEffects()).toBe(false);
 });
 
 test('a successful clone after closure refreshes without changing a reopened dialog', async () => {
@@ -223,5 +259,5 @@ test.each([
     await userEvent.click(screen.getByRole('button', {name: /ok/i}));
     await waitFor(() => expect(api.manage.cloneGraph).toHaveBeenCalledWith('DEFAULT', 'source', {
         graphspace: 'DEFAULT', name: 'target', nickname: expectedAlias, load_data: 0,
-    }, {suppressBusinessErrorToast: true}));
+    }, scopedRequest));
 });

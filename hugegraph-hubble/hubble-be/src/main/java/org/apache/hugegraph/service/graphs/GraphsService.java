@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import lombok.extern.log4j.Log4j2;
 import org.apache.commons.lang.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.time.StopWatch;
 import org.apache.hugegraph.client.RestClient;
 import org.apache.hugegraph.api.graph.GraphMetricsAPI;
@@ -460,8 +461,8 @@ public class GraphsService {
             }
             throw e;
         } catch (Exception e) {
-            // The SDK can propagate an I/O failure after sending the DELETE.
-            if (e instanceof IOException) {
+            // Transport failures can leave the DELETE outcome unknown, even when wrapped.
+            if (ExceptionUtils.indexOfType(e, IOException.class) >= 0) {
                 throw new ExternalException(HttpStatus.BAD_GATEWAY.value(),
                                             "Graph deletion could not be confirmed", e);
             }

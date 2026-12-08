@@ -340,7 +340,13 @@ public class GraphsController extends BaseController {
     @PostMapping("{graph}/clear")
     public void clearGraph(@PathVariable("graphspace") String graphspace,
                            @PathVariable("graph") String graph) {
-        this.graphsService.clearGraph(this.authClient(graphspace, graph), graph);
+        HugeClient client = this.authClient(graphspace, graph);
+        GraphLifecycleKey key = this.reserveGraphLifecycle(graphspace, graph);
+        try {
+            this.graphsService.clearGraph(client, graph);
+        } finally {
+            this.activeGraphLifecycles.remove(key);
+        }
     }
 
     @PostMapping("{graph}/default")
@@ -406,12 +412,17 @@ public class GraphsController extends BaseController {
         HugeClient client = this.authClient(graphspace, graph);
         this.requireGraphSpaceWrite(client, graphspace);
         String target = graphCloneEntity.getName();
-        GraphLifecycleKey key = this.reserveGraphLifecycle(targetGraphSpace, target);
+        GraphLifecycleKey sourceKey = this.reserveGraphLifecycle(graphspace, graph);
         try {
-            return this.graphsService.cloneSchema(client, target, graph,
-                                                  graphCloneEntity.getNickname());
+            GraphLifecycleKey targetKey = this.reserveGraphLifecycle(targetGraphSpace, target);
+            try {
+                return this.graphsService.cloneSchema(client, target, graph,
+                                                      graphCloneEntity.getNickname());
+            } finally {
+                this.activeGraphLifecycles.remove(targetKey);
+            }
         } finally {
-            this.activeGraphLifecycles.remove(key);
+            this.activeGraphLifecycles.remove(sourceKey);
         }
     }
 

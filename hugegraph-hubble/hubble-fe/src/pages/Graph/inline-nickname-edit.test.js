@@ -151,7 +151,7 @@ test('updates only nickname through the existing PUT contract and uses its serve
     await waitFor(() => expect(api.manage.getGraph).toHaveBeenCalledWith(
         'space',
         'movie_graph',
-        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal),
+        {suppressBusinessErrorToast: true, signal: expect.any(AbortSignal), preserveThrottleStatus: true,
             shouldHandleResponseEffects: expect.any(Function)}
     ));
     expect(await screen.findByText('Movies from server')).toBeInTheDocument();
@@ -197,8 +197,8 @@ test('does not grant graph administration to a read-write GraphSpace scope', asy
 
 test.each([
     ['conflicted', {response: {status: 409, data: {message: 'Nickname already exists'}}}, 'Nickname already exists'],
-    ['throttled', null, 'common.msg.operation_failed'],
-])('keeps a %s PUT draft visible with an inline error', async (_failure, rejection, notice) => {
+    ['throttled', null, null],
+])('keeps a %s PUT draft visible', async (_failure, rejection, notice) => {
     if (rejection) {
         api.manage.updateGraph.mockRejectedValue(rejection);
     }
@@ -215,11 +215,16 @@ test.each([
     fireEvent.change(input, {target: {value: 'Keep draft'}});
     fireEvent.click(screen.getByRole('button', {name: 'common.action.save'}));
 
-    expect(await screen.findByText(notice))
-        .toHaveAttribute('role', 'alert');
+    await waitFor(() => expect(screen.getByRole('button', {name: 'common.action.save'})).toBeEnabled());
+    if (notice) {
+        expect(screen.getByText(notice)).toHaveAttribute('role', 'alert');
+        expect(screen.getAllByText(notice)).toHaveLength(1);
+    }
+    else {
+        expect(screen.queryByText('common.msg.operation_failed')).not.toBeInTheDocument();
+    }
     expect(screen.getByRole('textbox', {name: 'graph.form.nickname'}))
         .toHaveValue('Keep draft');
-    expect(screen.getAllByText(notice)).toHaveLength(1);
     expect(screen.getByRole('button', {name: 'common.action.save'})).toBeEnabled();
     expect(api.manage.getGraph).not.toHaveBeenCalled();
     expect(api.manage.updateGraph).toHaveBeenCalledWith(
@@ -233,9 +238,9 @@ test.each([
     expect(screen.getByText('Movie graph')).toBeInTheDocument();
 }, 10000);
 
-test('cancels to the refreshed nickname after an accepted PUT and failed detail read', async () => {
+test.each([503, 429])('cancels to the refreshed nickname after an accepted PUT and detail status %s', async status => {
     api.manage.updateGraph.mockResolvedValue({status: 200});
-    api.manage.getGraph.mockResolvedValue({status: 503});
+    api.manage.getGraph.mockResolvedValue({status});
     await renderGraph();
     await openListMode();
     const refreshed = Promise.withResolvers();
@@ -247,7 +252,13 @@ test('cancels to the refreshed nickname after an accepted PUT and failed detail 
     fireEvent.change(input, {target: {value: 'Movies'}});
     fireEvent.click(screen.getByRole('button', {name: 'common.action.save'}));
 
-    expect(await screen.findByText('common.msg.operation_failed')).toHaveAttribute('role', 'alert');
+    await waitFor(() => expect(screen.getByRole('button', {name: 'common.action.save'})).toBeEnabled());
+    if (status === 429) {
+        expect(screen.queryByText('common.msg.operation_failed')).not.toBeInTheDocument();
+    }
+    else {
+        expect(screen.getByText('common.msg.operation_failed')).toHaveAttribute('role', 'alert');
+    }
     expect(api.manage.getGraphList.mock.results.at(-1).value).toBe(refreshed.promise);
     await act(async () => refreshed.resolve({
         status: 200,
