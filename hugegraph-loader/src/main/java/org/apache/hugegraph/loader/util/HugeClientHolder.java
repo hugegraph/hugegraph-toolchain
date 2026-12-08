@@ -89,6 +89,15 @@ public final class HugeClientHolder {
         return create(options, useDirect, false);
     }
 
+    public static String configuredAddress(LoadOptions options) {
+        String address = options.host + ":" + options.port;
+        if (options.host.startsWith(Constants.HTTP_PREFIX) || options.host.startsWith(Constants.HTTPS_PREFIX)) {
+            return address;
+        }
+        return (LoadOptions.HTTPS_SCHEMA.equals(options.protocol) ? Constants.HTTPS_PREFIX
+                                                                : Constants.HTTP_PREFIX) + address;
+    }
+
     private static HugeClient create(LoadOptions options, boolean useDirect,
                                      boolean guardedIncremental) {
 
@@ -108,15 +117,7 @@ public final class HugeClientHolder {
         }
         boolean useHttps = options.protocol != null &&
                            options.protocol.equals(LoadOptions.HTTPS_SCHEMA);
-        String address = options.host + ":" + options.port;
-        if (!options.host.startsWith(Constants.HTTP_PREFIX) &&
-            !options.host.startsWith(Constants.HTTPS_PREFIX)) {
-            if (useHttps) {
-                address = Constants.HTTPS_PREFIX + address;
-            } else {
-                address = Constants.HTTP_PREFIX + address;
-            }
-        }
+        String address = configuredAddress(options);
         String username = options.username != null ?
                           options.username :
                           (StringUtils.isNotEmpty(options.token) ? "" : options.graph);

@@ -21,6 +21,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
@@ -32,7 +34,9 @@ import java.util.stream.Stream;
 
 import org.apache.commons.io.FileUtils;
 
+import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.loader.exception.LoadException;
+import org.apache.hugegraph.loader.util.HugeClientHolder;
 import org.apache.hugegraph.loader.util.JsonUtil;
 import org.apache.hugegraph.loader.util.LoadUtil;
 import org.apache.hugegraph.loader.constant.Constants;
@@ -44,11 +48,15 @@ import org.apache.hugegraph.loader.reader.file.FileReader;
 import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.util.E;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.JsonToken;
+
+import okhttp3.HttpUrl;
 
 /**
  * LoadProgress was used to record progress of loading, in order to
@@ -59,8 +67,8 @@ public final class LoadProgress {
 
     private static final Pattern GENERATED_CHECKPOINT =
             Pattern.compile(Constants.LOAD_PROGRESS + "_[0-9]{8}-[0-9]{6}");
-
-    private static final JsonFactory CHECKPOINT_HEADER = new JsonFactory();
+    private static final String TARGET_FIELD = "checkpoint_target";
+    private static final JsonFactory CHECKPOINT_FIELDS = new JsonFactory();
 
     @JsonProperty("vertex_progress")
     private long vertexLoaded;
@@ -68,11 +76,23 @@ public final class LoadProgress {
     private long edgeLoaded;
     @JsonProperty("input_progress")
     private final Map<String, InputProgress> inputProgress;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(TARGET_FIELD)
+    private CheckpointTarget checkpointTarget;
 
     public LoadProgress() {
+        this(null);
+    }
+
+    private LoadProgress(CheckpointTarget checkpointTarget) {
+        this.checkpointTarget = checkpointTarget;
         this.vertexLoaded = 0L;
         this.edgeLoaded = 0L;
         this.inputProgress = new LinkedHashMap<>();
+    }
+
+    public LoadProgress nextGuardedCheckpoint() {
+        return new LoadProgress(this.checkpointTarget);
     }
 
     public long vertexLoaded() {
@@ -138,7 +158,7 @@ public final class LoadProgress {
         if (!GENERATED_CHECKPOINT.matcher(file.getName()).matches() || !file.isFile()) {
             return false;
         }
-        try (JsonParser checkpoint = CHECKPOINT_HEADER.createParser(file)) {
+        try (JsonParser checkpoint = CHECKPOINT_FIELDS.createParser(file)) {
             // Identify the serialized header without reading each file's saved offsets.
             return checkpoint.nextToken() == JsonToken.START_OBJECT &&
                    "vertex_progress".equals(checkpoint.nextFieldName()) &&
@@ -159,13 +179,17 @@ public final class LoadProgress {
         String fileName = format(context.options(), context.timestamp());
         File file = FileUtils.getFile(fileName);
         String json = JsonUtil.toJson(this);
+        File latest = latestProgressFile(context.options(), context.guardedIncremental());
         if (context.guardedIncremental()) {
-            File latest = latestProgressFile(context.options(), true);
-            if (latest != null && latest.getName().compareTo(file.getName()) > 0) {
-                throw new IOException("The new checkpoint is older than the existing checkpoint " + latest);
+            if (latest != null) {
+                LoadProgress.read(latest).verifyTarget(this.checkpointTarget);
+                if (latest.getName().compareTo(file.getName()) > 0) {
+                    throw new IOException("The new checkpoint is older than the existing checkpoint " + latest);
+                }
             }
             IncrementalRunGuard.publish(Path.of(fileName), json.getBytes(Constants.CHARSET));
         } else {
+            requireUnguardedCheckpoint(latest);
             FileUtils.write(file, json, Constants.CHARSET, false);
         }
     }
@@ -176,33 +200,145 @@ public final class LoadProgress {
     }
 
     public static LoadProgress parse(LoadOptions options) {
-        return parse(options, false);
-    }
-
-    public static LoadProgress parse(LoadOptions options, boolean guardedIncremental) {
         if (!options.incrementalMode) {
             return new LoadProgress();
         }
-
         try {
-            File latest = latestProgressFile(options, guardedIncremental);
+            File latest = latestProgressFile(options, false);
             return latest == null ? new LoadProgress() : LoadProgress.read(latest);
         } catch (IOException | UncheckedIOException e) {
             throw new LoadException("Failed to read progress file", e);
         }
     }
 
+    public static LoadProgress parse(LoadOptions options, boolean guardedIncremental) {
+        return guardedIncremental && options.incrementalMode ? readGuardedCheckpoint(options, false) : parse(options);
+    }
+
+    public static void validateGuardedCheckpoint(LoadOptions options) {
+        readGuardedCheckpoint(options, true);
+    }
+
+    public static LoadProgress parseForLoad(LoadOptions options, boolean guardedIncremental) {
+        if (guardedIncremental) {
+            return readGuardedCheckpoint(options, false);
+        }
+        LoadProgress progress = parse(options);
+        if (progress.checkpointTarget != null) {
+            throw unguardedCheckpointError();
+        }
+        if (!options.incrementalMode && options.file != null && options.file.endsWith(Constants.JSON_SUFFIX)) {
+            try {
+                requireUnguardedCheckpoint(latestProgressFile(options, false));
+            } catch (IOException e) {
+                throw new LoadException("Failed to read progress file", e);
+            }
+        }
+        return progress;
+    }
+
+    private static LoadProgress readGuardedCheckpoint(LoadOptions options, boolean allowMissingDirectory) {
+        if (!options.incrementalMode || options.direct || (options.pdPeers != null && !options.pdPeers.isEmpty())) {
+            throw new LoadException("Protected incremental import requires incremental mode " +
+                                    "and a configured HTTP endpoint");
+        }
+        try {
+            File dir = FileUtils.getFile(LoadUtil.getStructDirPrefix(options));
+            File latest;
+            try {
+                latest = latestProgressFile(dir);
+            } catch (NoSuchFileException e) {
+                if (!allowMissingDirectory || !Files.notExists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    throw e;
+                }
+                latest = null;
+            }
+
+            CheckpointTarget expected = CheckpointTarget.configured(options);
+            if (latest == null) {
+                return new LoadProgress(expected);
+            }
+            LoadProgress progress = LoadProgress.read(latest);
+            progress.verifyTarget(expected);
+            return progress;
+        } catch (IOException | UncheckedIOException e) {
+            throw new LoadException("Failed to read progress file", e);
+        }
+    }
+
+    private void verifyTarget(CheckpointTarget expected) {
+        if (this.checkpointTarget == null) {
+            throw new LoadException("Checkpoint has no guarded target binding. " +
+                                    "Reconcile the target before starting protected incremental import.");
+        }
+        if (!this.checkpointTarget.equals(expected)) {
+            throw new LoadException("Checkpoint target does not match the configured endpoint, graph space, " +
+                                    "or graph. Reconcile the target before starting protected incremental import.");
+        }
+    }
+
+    private static void requireUnguardedCheckpoint(File latest) throws IOException {
+        if (latest == null) {
+            return;
+        }
+        // Non-incremental runs have never loaded legacy progress into memory.
+        try (JsonParser parser = CHECKPOINT_FIELDS.createParser(latest)) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) {
+                return;
+            }
+            while (parser.nextToken() == JsonToken.FIELD_NAME) {
+                if (TARGET_FIELD.equals(parser.currentName())) {
+                    throw unguardedCheckpointError();
+                }
+                parser.nextToken();
+                parser.skipChildren();
+            }
+        } catch (JsonParseException ignored) {
+            // Legacy, non-incremental runs can discard syntactically invalid unbound progress.
+        }
+    }
+
+    private static LoadException unguardedCheckpointError() {
+        return new LoadException("Checkpoint has a guarded target binding. Use protected incremental import.");
+    }
+
     private static File latestProgressFile(LoadOptions options, boolean guardedIncremental) throws IOException {
         File dir = FileUtils.getFile(LoadUtil.getStructDirPrefix(options));
         if (guardedIncremental) {
-            try (Stream<Path> paths = Files.list(dir.toPath())) {
-                return paths.map(Path::toFile)
-                            .filter(file -> file.getName().startsWith(Constants.LOAD_PROGRESS))
-                            .max(Comparator.comparing(File::getName)).orElse(null);
-            }
+            return latestProgressFile(dir);
         }
         File[] files = dir.listFiles((d, name) -> name.startsWith(Constants.LOAD_PROGRESS));
         return files == null ? null : Arrays.stream(files).max(Comparator.comparing(File::getName)).orElse(null);
+    }
+
+    private static File latestProgressFile(File dir) throws IOException {
+        try (Stream<Path> paths = Files.list(dir.toPath())) {
+            return paths.map(Path::toFile)
+                        .filter(file -> file.getName().startsWith(Constants.LOAD_PROGRESS))
+                        .max(Comparator.comparing(File::getName)).orElse(null);
+        }
+    }
+
+    private record CheckpointTarget(@JsonProperty("format") String format,
+                                    @JsonProperty("endpoint") String endpoint,
+                                    @JsonProperty("graph_space") String graphSpace,
+                                    @JsonProperty("graph") String graph) {
+
+        private static CheckpointTarget configured(LoadOptions options) {
+            if (options.host == null || options.host.isBlank() || options.graph == null || options.graph.isEmpty()) {
+                throw new LoadException("Protected incremental import requires a direct endpoint and a graph name");
+            }
+            String address = HugeClientHolder.configuredAddress(options);
+            HttpUrl endpoint = HttpUrl.parse(address);
+            if (endpoint == null || !endpoint.username().isEmpty() || !endpoint.password().isEmpty() ||
+                !endpoint.encodedPath().equals("/") || endpoint.encodedQuery() != null ||
+                endpoint.encodedFragment() != null) {
+                throw new LoadException("Protected incremental import requires an endpoint " +
+                                        "with only scheme, host and port");
+            }
+            String graphSpace = HugeClient.builder(address, options.graphSpace, options.graph).graphSpace();
+            return new CheckpointTarget("guarded-endpoint-v1", endpoint.toString(), graphSpace, options.graph);
+        }
     }
 
     public static String format(LoadOptions options, String timestamp) {

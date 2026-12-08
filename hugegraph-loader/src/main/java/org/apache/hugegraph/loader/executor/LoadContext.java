@@ -106,8 +106,8 @@ public final class LoadContext implements Cloneable {
         this.options = options;
         this.guardedIncremental = guardedIncremental;
         this.summary = new LoadSummary();
-        this.oldProgress = LoadProgress.parse(options, guardedIncremental);
-        this.newProgress = new LoadProgress();
+        this.oldProgress = LoadProgress.parseForLoad(options, guardedIncremental);
+        this.newProgress = guardedIncremental ? this.oldProgress.nextGuardedCheckpoint() : new LoadProgress();
         this.loggers = new ConcurrentHashMap<>();
         if (schemaCache != null) {
             this.client = null;
