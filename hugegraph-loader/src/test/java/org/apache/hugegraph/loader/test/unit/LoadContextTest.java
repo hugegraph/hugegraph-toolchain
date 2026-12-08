@@ -454,12 +454,12 @@ public class LoadContextTest {
         set(skipped, "skip", true);
         InputStruct enabled = graphSchemaInput("enabled", schemaSources);
         HugeGraphLoader loader = loader(this.context(null, null), skipped, enabled);
-        Method createSchema = HugeGraphLoader.class.getDeclaredMethod("createSchema");
-        createSchema.setAccessible(true);
+        Method prepareSchema = HugeGraphLoader.class.getDeclaredMethod("prepareSchema");
+        prepareSchema.setAccessible(true);
 
         // The enabled fixture stops at the source client boundary.
         try {
-            createSchema.invoke(loader);
+            prepareSchema.invoke(loader);
             Assert.fail("Expected the enabled source to reach schema preparation");
         } catch (InvocationTargetException e) {
             Assert.assertTrue(e.getCause() instanceof LoadException);
