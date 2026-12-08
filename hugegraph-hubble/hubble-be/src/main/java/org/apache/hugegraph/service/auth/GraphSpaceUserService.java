@@ -425,16 +425,10 @@ public class GraphSpaceUserService extends AuthService {
         if (previous.member) {
             this.rollbackNewMember(client, graphSpace, username, true, failure);
         }
-        // Restore the account's previous space access before recreating custom roles.
-        this.tryRestore(() -> {
-            boolean current = client.auth().listSpaceAdmin(graphSpace)
-                                    .contains(username);
-            if (previous.admin && !current) {
-                client.auth().addSpaceAdmin(username, graphSpace);
-            } else if (!previous.admin && current) {
-                client.auth().delSpaceAdmin(username, graphSpace);
-            }
-        }, graphSpace, userId, "administrator", failure);
+        // Restore an original administrator before recreating custom roles.
+        if (previous.admin) {
+            this.restoreSpaceAdmin(client, graphSpace, userId, username, true, failure);
+        }
         previous.customRoles.forEach(belong -> this.tryRestore(() ->
                 this.belongService.restorePresetAssignment(client, graphSpace, userId, belong.getRoleId()),
                 graphSpace, userId, "custom role " + belong.getRoleId(), failure));
@@ -444,9 +438,25 @@ public class GraphSpaceUserService extends AuthService {
         this.tryRestore(() -> this.restoreDefaultRole(
                 client, graphSpace, username, "observer", previous.observer),
                         graphSpace, userId, "observer role", failure);
+        if (!previous.admin) {
+            this.restoreSpaceAdmin(client, graphSpace, userId, username, false, failure);
+        }
         if (!previous.member) {
             this.rollbackNewMember(client, graphSpace, username, false, failure);
         }
+    }
+
+    private void restoreSpaceAdmin(HugeClient client, String graphSpace, String userId,
+                                   String username, boolean expected, RuntimeException failure) {
+        this.tryRestore(() -> {
+            boolean current = client.auth().listSpaceAdmin(graphSpace)
+                                    .contains(username);
+            if (expected && !current) {
+                client.auth().addSpaceAdmin(username, graphSpace);
+            } else if (!expected && current) {
+                client.auth().delSpaceAdmin(username, graphSpace);
+            }
+        }, graphSpace, userId, "administrator", failure);
     }
 
     private void restoreDefaultRole(HugeClient client, String graphSpace,

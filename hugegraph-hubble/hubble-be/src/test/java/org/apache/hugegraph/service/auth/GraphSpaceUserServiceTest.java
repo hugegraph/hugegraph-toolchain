@@ -442,6 +442,36 @@ public class GraphSpaceUserServiceTest {
     }
 
     @Test
+    public void testApplyPresetRestoresCustomRoleBeforeRemovingTemporaryAdmin() {
+        User user = user("alice", "alice");
+        BelongEntity custom = BelongEntity.builder()
+                                          .id("belong-1")
+                                          .userId("alice")
+                                          .roleId("role-1")
+                                          .build();
+        Mockito.when(this.auth.listSpaceMember("team"))
+               .thenReturn(Collections.emptyList());
+        Mockito.when(this.auth.getUser("alice")).thenReturn(user);
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
+               .thenReturn(List.of(custom));
+        Mockito.when(this.auth.listSpaceAdmin("team"))
+               .thenReturn(Collections.emptyList(), List.of("alice"));
+        RuntimeException failure = new RuntimeException("role failed");
+        Mockito.when(this.graphSpace.setDefaultRole("team", "alice", "analyst"))
+               .thenThrow(failure);
+
+        Throwable error = Assert.assertThrows(
+                RuntimeException.class,
+                () -> this.service.applySpacePreset(this.client, "team", "alice", "alice", "GS_ADMIN"));
+
+        Assert.assertSame(failure, error);
+        InOrder rollback = Mockito.inOrder(this.auth, this.belongService);
+        rollback.verify(this.auth).addSpaceAdmin("alice", "team");
+        rollback.verify(this.belongService).restorePresetAssignment(this.client, "team", "alice", "role-1");
+        rollback.verify(this.auth).delSpaceAdmin("alice", "team");
+    }
+
+    @Test
     public void testNewMemberResolvesIdAfterUsernameMembership() {
         User user = user("u-1", "alice");
         Mockito.when(this.auth.listSpaceMember("team"))
