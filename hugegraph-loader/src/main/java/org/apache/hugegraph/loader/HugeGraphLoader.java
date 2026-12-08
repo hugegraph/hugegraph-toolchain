@@ -168,7 +168,8 @@ public final class HugeGraphLoader {
     }
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
-        this.saveProgress = saveProgress;
+        // Failure replay reads local error files instead of the original inputs.
+        this.saveProgress = saveProgress && !options.failureMode;
         this.context = new LoadContext(options);
         this.options = options;
         this.mapping = mapping;

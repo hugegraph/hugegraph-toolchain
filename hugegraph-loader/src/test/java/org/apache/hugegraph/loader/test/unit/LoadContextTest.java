@@ -65,6 +65,7 @@ import org.apache.hugegraph.exception.ServerException;
 import org.apache.hugegraph.exception.InvalidResponseException;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.builder.SchemaCache;
+import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.constant.ElemType;
 import org.apache.hugegraph.loader.exception.InsertException;
 import org.apache.hugegraph.loader.exception.LoadException;
@@ -78,6 +79,7 @@ import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.progress.AcknowledgedFileProgress;
 import org.apache.hugegraph.loader.progress.FileItemProgress;
+import org.apache.hugegraph.loader.progress.InputItemProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.loader.reader.file.LocalFileReader;
@@ -1219,6 +1221,49 @@ public class LoadContextTest {
             LoadProgress saved = LoadProgress.read(checkpoint);
             Assert.assertNotNull(saved.get("hdfs-edges").loadedItem("first.csv"));
             Assert.assertEquals(2L, saved.get("hdfs-edges").loadedItem("private-fixture-key.csv").offset());
+        }
+    }
+
+    @Test
+    public void testFailureReplayPreservesHdfsCheckpointForIncrementalLoad() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = this.qualifiedHdfsDirectoryOptions(server, false);
+            Path mapping = Path.of(options.file);
+            Path input = mapping.resolveSibling("empty-hdfs");
+            Path original = Path.of(LoadProgress.format(options, "20000101-000000"));
+            Files.writeString(mapping, """
+                    {"version":"2.0","structs":[{
+                      "id":"hdfs-edges","input":{"type":"HDFS","path":%s,"core_site_path":%s,"header":["id"]},
+                      "vertices":[{"label":"person","id":"id"}]}]}
+                    """.formatted(JsonUtil.toJson(input.toString()),
+                                  JsonUtil.toJson(mapping.resolveSibling("core-site.xml").toString())));
+            Path failureDir = Files.createDirectory(original.getParent().resolve(Constants.FAILURE_DATA));
+            Files.writeString(failureDir.resolve("hdfs-edges" + Constants.FAILURE_SUFFIX), "id\nreplayed\n");
+
+            options.incrementalMode = false;
+            options.failureMode = true;
+            HugeGraphLoader replay = new HugeGraphLoader(options, LoadMapping.of(options.file), true);
+            try {
+                Assert.assertTrue(replay.load());
+            } finally {
+                replay.shutdown();
+            }
+            Assert.assertEquals(List.of("replayed"), server.insertedVertexIds);
+
+            options.failureMode = false;
+            options.incrementalMode = true;
+            InputItemProgress retained = LoadProgress.parse(options).get("hdfs-edges")
+                                                     .loadedItem("private-fixture-key.csv");
+            Files.writeString(input.resolve("next.csv"), "id\nresumed\n");
+            HugeGraphLoader resume = new HugeGraphLoader(options, LoadMapping.of(options.file), true);
+            try {
+                Assert.assertTrue(resume.load());
+            } finally {
+                resume.shutdown();
+            }
+            Assert.assertNotNull(retained);
+            Assert.assertEquals(2L, retained.offset());
+            Assert.assertEquals(List.of("replayed", "resumed"), server.insertedVertexIds);
         }
     }
 

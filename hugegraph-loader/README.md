@@ -149,6 +149,7 @@ If the original mapping named one file explicitly and you have verified the file
 Legacy checkpoints also need verified progress if the explicit path resolves to a different filename.
 For an old directory checkpoint, keep the original and restore verified progress or rebuild in a fresh graph.
 Skipping an HDFS input or selecting only part of its file range keeps the other files' checkpoints for a future run.
+Replaying failed rows with `--failure-mode true` keeps the existing import checkpoint for the original inputs.
 If shutdown interrupts an incremental import with saved HDFS progress, Loader keeps the previous HDFS entries.
 For local files, it can save the contiguous prefix whose writes were acknowledged before shutdown. A later run
 may reread the rest of the file, including rows acknowledged after an earlier row failed. The previous checkpoint
