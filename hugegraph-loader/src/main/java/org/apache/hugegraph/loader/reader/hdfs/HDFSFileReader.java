@@ -27,9 +27,11 @@ import java.security.PrivilegedExceptionAction;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
@@ -75,7 +77,8 @@ public class HDFSFileReader extends FileReader {
     /**
      * Only supports single cluster
      */
-    private static boolean hasLogin = false;
+    private static KerberosIdentity loginIdentity;
+    private static UserGroupInformation loginUser;
 
     public static final ScheduledExecutorService RELOGIN_EXECUTOR =
             Executors.newSingleThreadScheduledExecutor(task -> {
@@ -191,20 +194,37 @@ public class HDFSFileReader extends FileReader {
         if (this.planned != null) {
             this.openFileSystem();
             FileLineFetcher fetcher = this.createLineFetcher();
-            if (fetcher.needReadHeader()) {
-                List<Readable> files = new ArrayList<>(this.planned.paths().size());
-                for (Path path : this.planned.paths()) {
-                    files.add(new HDFSFile(this.hdfs, path, this.planned.root()));
-                }
-                fetcher.readHeaderIfNeeded(files);
-            }
-            Path path = this.planned.paths().get(this.plannedIndex);
-            this.prepareSingleReadable(new HDFSFile(this.hdfs, path, this.planned.root()), fetcher);
+            this.planned.readHeader(this.hdfs, fetcher);
+            Path path = this.planned.paths.get(this.plannedIndex);
+            this.prepareSingleReadable(new HDFSFile(this.hdfs, path, this.planned.root), fetcher);
         }
         super.init(context, struct);
     }
 
-    private record PlannedFiles(String root, List<Path> paths) {
+    private static final class PlannedFiles {
+
+        private final String root;
+        private final List<Path> paths;
+        private boolean headerResolved;
+
+        private PlannedFiles(String root, List<Path> paths) {
+            this.root = root;
+            this.paths = paths;
+        }
+
+        private synchronized void readHeader(FileSystem fs, FileLineFetcher fetcher) {
+            if (this.headerResolved) {
+                return;
+            }
+            if (fetcher.needReadHeader()) {
+                List<Readable> files = new ArrayList<>(this.paths.size());
+                for (Path path : this.paths) {
+                    files.add(new HDFSFile(fs, path, this.root));
+                }
+                fetcher.readHeaderIfNeeded(files);
+            }
+            this.headerResolved = true;
+        }
     }
 
     private record Scan(boolean directory, List<String> paths) {
@@ -233,8 +253,9 @@ public class HDFSFileReader extends FileReader {
                         List<Readable> files = reader.scanReadables();
                         files.sort(Comparator.comparing(Readable::name));
                         boolean directory = !files.isEmpty() && ((HDFSFile) files.get(0)).inputPath != null;
-                        return new Scan(directory, files.stream().map(file -> file.path().toUri().toString())
-                                                        .toList());
+                        List<String> paths = files.stream().map(file -> fs.makeQualified(file.path()))
+                                                  .map(path -> path.toUri().toString()).toList();
+                        return new Scan(directory, paths);
                     }
                 });
                 Files.writeString(manifest, JsonUtil.toJson(scan),
@@ -249,35 +270,92 @@ public class HDFSFileReader extends FileReader {
         return FileSystem.get(conf);
     }
 
-    private void enableKerberos(HDFSSource source) throws IOException {
-        KerberosConfig kerberosConfig = source.kerberosConfig();
-        if (kerberosConfig != null && kerberosConfig.enable()) {
-            System.setProperty("java.security.krb5.conf",
-                               kerberosConfig.krb5Conf());
-            UserGroupInformation.setConfiguration(this.conf);
-            synchronized (HDFSFileReader.class) {
-                if (!hasLogin) {
-                    UserGroupInformation.loginUserFromKeytab(
-                            kerberosConfig.principal(),
-                            kerberosConfig.keyTab());
-                    hasLogin = true;
-                }
-            }
+    public static boolean secured(InputSource source) {
+        return source instanceof HDFSSource hdfs && hdfs.kerberosConfig() != null && hdfs.kerberosConfig().enable();
+    }
 
-            cronCheckKerberos();
+    public static void activateKerberosInputs(Stream<InputSource> inputs) {
+        List<KerberosIdentity> identities = inputs.filter(HDFSSource.class::isInstance)
+                                                 .map(HDFSSource.class::cast)
+                                                 .map(KerberosIdentity::from)
+                                                 .filter(Objects::nonNull).distinct().limit(2).toList();
+        if (identities.size() > 1) {
+            throw new LoadException("Selected HDFS inputs must use the same Kerberos and Hadoop configuration");
+        }
+        if (!identities.isEmpty()) {
+            KerberosIdentity identity = identities.get(0);
+            try {
+                enableKerberos(identity, loadConfiguration(identity.coreSite(), identity.hdfsSite()));
+            } catch (IOException e) {
+                throw new LoadException("Failed to activate the selected HDFS Kerberos login", e);
+            }
         }
     }
 
-    private static void cronCheckKerberos() {
+    private static synchronized void checkKerberosLogin(KerberosIdentity identity) throws IOException {
+        UserGroupInformation current = UserGroupInformation.getLoginUser();
+        boolean matches = loginIdentity == null ? !current.hasKerberosCredentials() :
+                          loginIdentity.equals(identity) && current.equals(loginUser) &&
+                          identity.krb5Conf().equals(absolutePath(System.getProperty("java.security.krb5.conf")));
+        if (!matches || !current.equals(UserGroupInformation.getCurrentUser())) {
+            throw new LoadException("The active JVM login does not match the selected HDFS Kerberos configuration");
+        }
+    }
+
+    private void enableKerberos(HDFSSource source) throws IOException {
+        KerberosIdentity identity = KerberosIdentity.from(source);
+        if (identity != null) {
+            enableKerberos(identity, this.conf);
+        }
+    }
+
+    private static synchronized void enableKerberos(KerberosIdentity identity, Configuration conf) throws IOException {
+        checkKerberosLogin(identity);
+        if (loginIdentity == null) {
+            String previous = System.setProperty("java.security.krb5.conf", identity.krb5Conf());
+            try {
+                UserGroupInformation.setConfiguration(conf);
+                UserGroupInformation.loginUserFromKeytab(identity.principal(), identity.keyTab());
+            } catch (IOException | RuntimeException e) {
+                if (previous == null) {
+                    System.clearProperty("java.security.krb5.conf");
+                } else {
+                    System.setProperty("java.security.krb5.conf", previous);
+                }
+                throw e;
+            }
+            loginUser = UserGroupInformation.getLoginUser();
+            loginIdentity = identity;
+            cronCheckKerberos(loginUser);
+        }
+    }
+
+    private static String absolutePath(String path) {
+        return path == null ? null : Paths.get(path).toAbsolutePath().normalize().toString();
+    }
+
+    private record KerberosIdentity(String principal, String keyTab, String krb5Conf, String coreSite,
+                                    String hdfsSite) {
+
+        private static KerberosIdentity from(HDFSSource source) {
+            KerberosConfig kerberos = source.kerberosConfig();
+            if (kerberos == null || !kerberos.enable()) {
+                return null;
+            }
+            return new KerberosIdentity(kerberos.principal(), absolutePath(kerberos.keyTab()),
+                                        absolutePath(kerberos.krb5Conf()), absolutePath(source.coreSitePath()),
+                                        absolutePath(source.hdfsSitePath()));
+        }
+    }
+
+    private static void cronCheckKerberos(UserGroupInformation user) {
         if (!isCheckKerberos) {
             RELOGIN_EXECUTOR.scheduleAtFixedRate(
                     new Runnable() {
                         @Override
                         public void run() {
                             try {
-                                UserGroupInformation
-                                        .getCurrentUser()
-                                        .checkTGTAndReloginFromKeytab();
+                                user.checkTGTAndReloginFromKeytab();
                                 LOG.info("Check Kerberos Tgt And " +
                                          "Relogin From Keytab Finish.");
                             } catch (IOException e) {
@@ -339,7 +417,7 @@ public class HDFSFileReader extends FileReader {
                           "Please check path name and extensions, ensure " +
                           "that at least one path is available for reading");
             }
-            paths.add(new HDFSFile(this.hdfs, path));
+            paths.add(new HDFSFile(this.hdfs, status.getPath()));
         } else {
             assert status.isDirectory();
             FileStatus[] statuses = this.hdfs.listStatus(path);
@@ -414,10 +492,14 @@ public class HDFSFileReader extends FileReader {
     }
 
     private static Configuration loadConfiguration(HDFSSource source) {
+        return loadConfiguration(source.coreSitePath(), source.hdfsSitePath());
+    }
+
+    private static Configuration loadConfiguration(String coreSite, String hdfsSite) {
         Configuration conf = new Configuration();
-        conf.addResource(new Path(source.coreSitePath()));
-        if (source.hdfsSitePath() != null) {
-            conf.addResource(new Path(source.hdfsSitePath()));
+        conf.addResource(new Path(coreSite));
+        if (hdfsSite != null) {
+            conf.addResource(new Path(hdfsSite));
         }
         return conf;
     }

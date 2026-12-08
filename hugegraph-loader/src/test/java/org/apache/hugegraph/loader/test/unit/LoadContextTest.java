@@ -1193,8 +1193,8 @@ public class LoadContextTest {
         Class<?> phases = Class.forName(HugeGraphLoader.class.getName() + "$PreparedPhases");
         Constructor<?> constructor = phases.getDeclaredConstructor();
         constructor.setAccessible(true);
-        Method takeVertices = phases.getDeclaredMethod("takeVertices");
-        takeVertices.setAccessible(true);
+        Method takePrimary = phases.getDeclaredMethod("takePrimary");
+        takePrimary.setAccessible(true);
         Method close = phases.getDeclaredMethod("close", Throwable.class);
         close.setAccessible(true);
         Method run = HugeGraphLoader.class.getDeclaredMethod("runReaderTasks", List.class, int.class);
@@ -1211,10 +1211,10 @@ public class LoadContextTest {
             };
             LoadException failure = new LoadException("could not finish Kafka phase setup");
             try (AutoCloseable prepared = (AutoCloseable) constructor.newInstance()) {
-                set(prepared, "vertices", readerTaskItems(struct, vertex));
+                set(prepared, "primary", readerTaskItems(struct, vertex));
                 set(prepared, "edges", readerTaskItems(struct, edge));
                 if (executeVertices) {
-                    run.invoke(loader(context, struct), takeVertices.invoke(prepared), 1);
+                    run.invoke(loader(context, struct), takePrimary.invoke(prepared), 1);
                 }
                 close.invoke(prepared, failure);
                 prepared.close();
@@ -1288,16 +1288,22 @@ public class LoadContextTest {
                     "label", "person", "id", "id", "ignored", List.of("src", "dst")));
             List<Map<String, Object>> edges = List.of(Map.of(
                     "label", "knows", "source", List.of("src"), "target", List.of("dst"), "ignored", List.of("id")));
-            Files.writeString(mapping, JsonUtil.toJson(Map.of("version", "2.0", "structs", List.of(
+            List<Map<String, Object>> structs = List.of(
                     Map.of("id", "hdfs", "input", Map.of(
                             "type", "HDFS", "path", files.toString(), "core_site_path", coreSite.toString(),
                             "kerberos_config", Map.of("enable", true, "krb5_conf", krb5.toString(),
                                                       "principal", "unused", "keytab", keytab.toString())),
                            "vertices", vertices, "edges", edges),
+                    Map.of("id", "other", "input", Map.of(
+                            "type", "HDFS", "path", files.toString(), "core_site_path", coreSite.toString(),
+                            "kerberos_config", Map.of("enable", true, "krb5_conf", krb5.toString(),
+                                                      "principal", "other", "keytab", keytab.toString())),
+                           "edges", edges),
                     Map.of("id", "kafka", "input", Map.of("type", "KAFKA", "format", "JSON",
                                                          "bootstrap_server", "invalid-bootstrap-address",
                                                          "group", "fixture", "topic", "input"),
-                           "vertices", vertices, "edges", edges)))));
+                           "vertices", vertices, "edges", edges));
+            Files.writeString(mapping, JsonUtil.toJson(Map.of("version", "2.0", "structs", structs)));
 
             LoadOptions options = finiteFileOptions(server, mapping);
             options.checkVertex = true;
@@ -1312,10 +1318,10 @@ public class LoadContextTest {
                 Assert.assertEquals(originalKerberosConfig, System.getProperty("java.security.krb5.conf"));
 
                 Files.writeString(files.resolve("10.csv"), "id,src,dst\na,a,a\n");
-                Method checkKafkaInputs = HugeGraphLoader.class.getDeclaredMethod("checkKafkaInputs");
-                checkKafkaInputs.setAccessible(true);
-                try (AutoCloseable prepared = (AutoCloseable) checkKafkaInputs.invoke(loader)) {
-                    for (String field : List.of("vertices", "edges")) {
+                Method prepareSelectedInputs = HugeGraphLoader.class.getDeclaredMethod("prepareSelectedInputs");
+                prepareSelectedInputs.setAccessible(true);
+                try (AutoCloseable prepared = (AutoCloseable) prepareSelectedInputs.invoke(loader)) {
+                    for (String field : List.of("primary", "edges")) {
                         Field tasks = prepared.getClass().getDeclaredField(field);
                         tasks.setAccessible(true);
                         List<?> selected = (List<?>) tasks.get(prepared);
@@ -1323,10 +1329,26 @@ public class LoadContextTest {
                         Assert.assertTrue(((InputTaskItem) selected.get(0)).reader instanceof HDFSFileReader);
                     }
                 }
+                options.endFile = 2;
+                LoadException identities = (LoadException) Assert.assertThrows(LoadException.class, loader::load);
+                Assert.assertTrue(identities.getMessage().contains("same Kerberos and Hadoop configuration"));
                 Assert.assertEquals(originalKerberosConfig, System.getProperty("java.security.krb5.conf"));
                 Assert.assertEquals(0, server.modeWrites);
             } finally {
                 loader.shutdown();
+            }
+
+            Files.writeString(mapping, JsonUtil.toJson(Map.of("version", "2.0", "structs", structs.subList(0, 2))));
+            options.checkVertex = false;
+            options.clearAllData = true;
+            HugeGraphLoader ordinary = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            try {
+                LoadException identities = (LoadException) Assert.assertThrows(LoadException.class, ordinary::load);
+                Assert.assertTrue(identities.getMessage().contains("same Kerberos and Hadoop configuration"));
+                Assert.assertEquals(originalKerberosConfig, System.getProperty("java.security.krb5.conf"));
+                Assert.assertEquals(0, server.modeWrites);
+            } finally {
+                ordinary.shutdown();
             }
         }
     }

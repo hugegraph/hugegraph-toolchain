@@ -19,14 +19,24 @@ package org.apache.hugegraph.loader.test.unit;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.security.SaslRpcServer;
+import org.apache.hadoop.security.UserGroupInformation;
+import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.reader.Readable;
+import org.apache.hugegraph.loader.reader.file.FileLineFetcher;
 import org.apache.hugegraph.loader.reader.hdfs.HDFSFileReader;
 import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.hdfs.HDFSSource;
@@ -63,6 +73,64 @@ public class HDFSFileReaderTest {
         Files.writeString(excluded.resolve("person.csv"), "name\nfiltered\n");
 
         this.assertScannedFiles(dir, Set.of("person.csv", "nested/person.csv"));
+    }
+
+    @Test
+    public void testPlannedSplitsReadSharedHeaderOnce() throws Exception {
+        Path directory = this.folder.newFolder().toPath();
+        Path first = Files.writeString(directory.resolve("10.csv"), "name\nmarko\n");
+        Path second = Files.writeString(directory.resolve("20.csv"), "ignored\nvadas\n");
+        List<org.apache.hadoop.fs.Path> paths = List.of(
+                new org.apache.hadoop.fs.Path(first.toUri()), new org.apache.hadoop.fs.Path(second.toUri()));
+        HDFSSource source = new HDFSSource();
+        AtomicInteger headerReads = new AtomicInteger();
+        Class<?> planType = Class.forName(HDFSFileReader.class.getName() + "$PlannedFiles");
+        Constructor<?> constructor = planType.getDeclaredConstructor(String.class, List.class);
+        constructor.setAccessible(true);
+        Object plan = constructor.newInstance(directory.toString(), paths);
+        Method readHeader = planType.getDeclaredMethod("readHeader", FileSystem.class, FileLineFetcher.class);
+        readHeader.setAccessible(true);
+        try (FileSystem fs = FileSystem.newInstanceLocal(new Configuration())) {
+            for (int index = 0; index < paths.size(); index++) {
+                FileLineFetcher fetcher = new FileLineFetcher(source) {
+                    @Override
+                    public boolean needReadHeader() {
+                        // ORC and Parquet fetchers keep requesting a header even when one exists.
+                        return true;
+                    }
+
+                    @Override
+                    public String[] readHeader(List<Readable> files) {
+                        headerReads.incrementAndGet();
+                        return super.readHeader(files);
+                    }
+                };
+                readHeader.invoke(plan, fs, fetcher);
+            }
+        }
+        Assert.assertEquals(1, headerReads.get());
+        Assert.assertEquals(List.of("name"), List.of(source.header()));
+    }
+
+    @Test
+    public void testSecuredInputRejectsExistingExternalKerberosLogin() throws Exception {
+        UserGroupInformation original = UserGroupInformation.getLoginUser();
+        UserGroupInformation external = UserGroupInformation.createRemoteUser("outside",
+                                                                               SaslRpcServer.AuthMethod.KERBEROS);
+        InputSource source = JsonUtil.fromJson("""
+                {"type":"HDFS","path":"/unused","core_site_path":"core-site.xml",
+                 "kerberos_config":{"enable":true,"principal":"selected","keytab":"user.keytab",
+                                    "krb5_conf":"krb5.conf"}}
+                """, InputSource.class);
+        UserGroupInformation.setLoginUser(external);
+        try {
+            LoadException error = (LoadException) Assert.assertThrows(LoadException.class,
+                    () -> HDFSFileReader.activateKerberosInputs(Stream.of(source)));
+            Assert.assertTrue(error.getMessage().contains("active JVM login"));
+            Assert.assertSame(external, UserGroupInformation.getLoginUser());
+        } finally {
+            UserGroupInformation.setLoginUser(original);
+        }
     }
 
     private void assertScannedFiles(File dir, Set<String> expected) throws Exception {

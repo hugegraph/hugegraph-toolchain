@@ -162,12 +162,12 @@ public class HugeGraphLoaderReadLimitTest {
             options.file = this.folder.newFile("mapping.json").getAbsolutePath();
             options.dryRun = true;
             loader = new HugeGraphLoader(options, new LoadMapping(List.of(kafka)), false);
-            checkKafkaInputs(loader);
+            prepareSelectedInputs(loader);
 
             vertex.skip(false);
             HugeGraphLoader active = loader;
             LoadException failure = (LoadException) Assert.assertThrows(LoadException.class,
-                                                                       () -> checkKafkaInputs(active));
+                                                                       () -> prepareSelectedInputs(active));
             Assert.assertTrue(failure.getMessage().contains("Dry run does not support live Kafka input"));
         } finally {
             try {
@@ -207,7 +207,7 @@ public class HugeGraphLoaderReadLimitTest {
                     Assert.assertTrue(failure.getMessage().contains("Vertex and edge phases cannot share"));
                 }
                 edgeSource.setBootstrapServer("different.invalid:9092");
-                checkKafkaInputs(loader);
+                prepareSelectedInputs(loader);
             } finally {
                 loader.shutdown();
             }
@@ -249,13 +249,13 @@ public class HugeGraphLoaderReadLimitTest {
                     options, new LoadMapping(List.of(files, vertexKafka, edgeKafka)), false);
             try {
                 options.endFile = 2;
-                try (AutoCloseable prepared = (AutoCloseable) checkKafkaInputs(loader)) {
+                try (AutoCloseable prepared = (AutoCloseable) prepareSelectedInputs(loader)) {
                     Assert.assertNotNull(prepared);
                 }
 
                 options.startFile = 2;
                 options.endFile = -1;
-                try (AutoCloseable prepared = (AutoCloseable) checkKafkaInputs(loader)) {
+                try (AutoCloseable prepared = (AutoCloseable) prepareSelectedInputs(loader)) {
                     Assert.assertNotNull(prepared);
                 }
 
@@ -283,8 +283,8 @@ public class HugeGraphLoaderReadLimitTest {
         return input;
     }
 
-    private static Object checkKafkaInputs(HugeGraphLoader loader) throws Exception {
-        Method method = HugeGraphLoader.class.getDeclaredMethod("checkKafkaInputs");
+    private static Object prepareSelectedInputs(HugeGraphLoader loader) throws Exception {
+        Method method = HugeGraphLoader.class.getDeclaredMethod("prepareSelectedInputs");
         method.setAccessible(true);
         try {
             return method.invoke(loader);

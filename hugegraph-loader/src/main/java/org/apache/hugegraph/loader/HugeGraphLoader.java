@@ -225,7 +225,15 @@ public final class HugeGraphLoader {
     }
 
     public boolean load() {
-        PreparedPhases prepared = this.checkKafkaInputs();
+        PreparedPhases prepared = this.prepareSelectedInputs();
+        if (prepared != null) {
+            try {
+                HDFSFileReader.activateKerberosInputs(prepared.inputs());
+            } catch (RuntimeException | Error failure) {
+                prepared.close(failure);
+                throw failure;
+            }
+        }
         Throwable failure = null;
         try {
             this.loadStarted = true;
@@ -265,36 +273,37 @@ public final class HugeGraphLoader {
         return this.context.noError();
     }
 
-    private PreparedPhases checkKafkaInputs() {
+    private PreparedPhases prepareSelectedInputs() {
         if (this.options.failureMode) {
             return null;
         }
         List<InputStruct> inputs = this.mapping.structs();
-        if (inputs.stream().noneMatch(HugeGraphLoader::activeKafkaInput)) {
-            return null;
-        }
-        if (this.options.dryRun) {
+        boolean hasKafka = inputs.stream().anyMatch(HugeGraphLoader::activeKafkaInput);
+        if (hasKafka && this.options.dryRun) {
             throw new LoadException("Dry run does not support live Kafka input");
         }
-        if (!this.options.checkVertex) {
+        SplitInputStructs split = this.options.checkVertex ? this.splitStructs(inputs) : null;
+        boolean overlappingKafka = hasKafka && split != null &&
+                                   shareKafkaSources(split.vertexInputStructs.stream(),
+                                                     split.edgeInputStructs.stream());
+        boolean securedHdfs = inputs.stream().filter(struct -> !skipInput(struct))
+                                   .map(InputStruct::input).anyMatch(HDFSFileReader::secured);
+        if (!overlappingKafka && !securedHdfs) {
             return null;
         }
-
-        SplitInputStructs split = this.splitStructs(inputs);
-        if (!shareKafkaSources(split.vertexInputStructs.stream(), split.edgeInputStructs.stream())) {
-            return null;
-        }
-        if (this.options.startFile <= 0 && this.options.endFile == -1) {
+        if (overlappingKafka && this.options.startFile <= 0 && this.options.endFile == -1) {
             throw kafkaPhaseConflict();
         }
 
         // Reuse the scanned splits for loading so a directory change cannot shift phase indices.
         PreparedPhases prepared = new PreparedPhases();
         try {
-            prepared.vertices = this.prepareTaskItems(split.vertexInputStructs, true);
-            prepared.edges = this.prepareTaskItems(split.edgeInputStructs, true);
-            if (shareKafkaSources(prepared.vertices.stream().map(item -> item.struct),
-                                  prepared.edges.stream().map(item -> item.struct))) {
+            prepared.primary = this.prepareTaskItems(split == null ? inputs : split.vertexInputStructs, true);
+            if (split != null) {
+                prepared.edges = this.prepareTaskItems(split.edgeInputStructs, true);
+            }
+            if (overlappingKafka && shareKafkaSources(prepared.primary.stream().map(item -> item.struct),
+                                                      prepared.edges.stream().map(item -> item.struct))) {
                 throw kafkaPhaseConflict();
             }
             return prepared;
@@ -692,14 +701,14 @@ public final class HugeGraphLoader {
                      "option check-vertex=true");
             SplitInputStructs split = this.splitStructs(structs);
             // Load all vertex structs
-            this.loadStructs(split.vertexInputStructs, prepared == null ? null : prepared.takeVertices());
+            this.loadStructs(split.vertexInputStructs, prepared == null ? null : prepared.takePrimary());
             // Point and edge passes reuse the same input checkpoint key.
             this.cleanupEmptyProgress(false);
             this.manager.waitFinished("vertex insert tasks");
             this.loadStructs(split.edgeInputStructs, prepared == null ? null : prepared.takeEdges());
             return false;
         }
-        return this.loadStructs(structs, null);
+        return this.loadStructs(structs, prepared == null ? null : prepared.takePrimary());
     }
 
     private List<InputTaskItem> prepareTaskItems(List<InputStruct> structs, boolean preflight) {
@@ -763,9 +772,8 @@ public final class HugeGraphLoader {
                     // A non-file input occupies one slot. Open it only if selected for loading.
                     return Collections.singletonList(null);
                 case HDFS:
-                    HDFSSource hdfs = (HDFSSource) source;
-                    if (hdfs.kerberosConfig() != null && hdfs.kerberosConfig().enable()) {
-                        return HDFSFileReader.planSplits(hdfs);
+                    if (HDFSFileReader.secured(source)) {
+                        return HDFSFileReader.planSplits((HDFSSource) source);
                     }
                     break;
                 case FILE:
@@ -1252,12 +1260,17 @@ public final class HugeGraphLoader {
     }
 
     private static final class PreparedPhases implements AutoCloseable {
-        private List<InputTaskItem> vertices = List.of();
+        private List<InputTaskItem> primary = List.of();
         private List<InputTaskItem> edges = List.of();
 
-        private List<InputTaskItem> takeVertices() {
-            List<InputTaskItem> tasks = this.vertices;
-            this.vertices = List.of();
+        private Stream<InputSource> inputs() {
+            return Stream.concat(this.primary.stream(), this.edges.stream()).map(item -> item.struct.input())
+                         .distinct();
+        }
+
+        private List<InputTaskItem> takePrimary() {
+            List<InputTaskItem> tasks = this.primary;
+            this.primary = List.of();
             return tasks;
         }
 
@@ -1273,7 +1286,7 @@ public final class HugeGraphLoader {
         }
 
         private void close(Throwable failure) {
-            closeReaders(this.takeVertices(), failure);
+            closeReaders(this.takePrimary(), failure);
             closeReaders(this.takeEdges(), failure);
         }
     }
