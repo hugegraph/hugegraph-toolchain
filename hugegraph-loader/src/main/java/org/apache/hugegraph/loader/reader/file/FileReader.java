@@ -19,9 +19,12 @@ package org.apache.hugegraph.loader.reader.file;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.NoSuchElementException;
 
 import org.apache.hugegraph.util.Log;
@@ -86,6 +89,10 @@ public abstract class FileReader extends AbstractReader {
 
     @Override
     public List<InputReader> split() {
+        return this.split(false);
+    }
+
+    protected List<InputReader> split(boolean preserveExcludedSlots) {
         List<Readable> readableList;
         try {
             readableList = this.scanReadables();
@@ -103,19 +110,32 @@ public abstract class FileReader extends AbstractReader {
             return  new ArrayList<>();
         }
 
-        this.fetcher = this.createLineFetcher();
-        this.fetcher.readHeaderIfNeeded(readableList);
+        List<Readable> inputFiles = readableList.stream().filter(this::isDataFile).toList();
+        if (!inputFiles.isEmpty()) {
+            this.fetcher = this.createLineFetcher();
+            this.fetcher.readHeaderIfNeeded(inputFiles);
+        }
 
-        this.readables = readableList.iterator();
+        Set<Readable> dataSlots = preserveExcludedSlots ? new HashSet<>(inputFiles) : Collections.emptySet();
+        this.readables = (preserveExcludedSlots ? readableList : inputFiles).iterator();
         List<InputReader> readers = new ArrayList<>();
         while (this.readables.hasNext()) {
             Readable readable = this.readables.next();
+            if (preserveExcludedSlots && !dataSlots.contains(readable)) {
+                // Keep historical file range indices, but never open the artifact.
+                readers.add(null);
+                continue;
+            }
             LOG.debug("try to create reader for {}", readable.name());
             FileReader fileReader = this.newFileReader(this.source, readable);
             fileReader.fetcher = fileReader.createLineFetcher();
             readers.add(fileReader);
         }
         return readers;
+    }
+
+    protected boolean isDataFile(Readable readable) {
+        return true;
     }
 
     protected abstract FileReader newFileReader(InputSource source,

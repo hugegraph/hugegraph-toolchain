@@ -19,6 +19,8 @@ package org.apache.hugegraph.loader;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -109,6 +111,7 @@ public final class HugeGraphLoader {
     private final Thread shutdownHook;
     private volatile boolean loadStarted;
     private final boolean saveProgress;
+    private final Path progressDirectory;
 
     public static class InputTaskItem {
 
@@ -177,6 +180,8 @@ public final class HugeGraphLoader {
                                            .map(InputStruct::input));
         }
         this.saveProgress = saveProgress;
+        this.progressDirectory = options.file != null && options.file.endsWith(Constants.JSON_SUFFIX) ?
+                                 Path.of(LoadUtil.getStructDirPrefix(options)) : null;
         this.context = new LoadContext(options);
         this.options = options;
         this.mapping = mapping;
@@ -303,7 +308,10 @@ public final class HugeGraphLoader {
         boolean checkJdbcRange = inputs.stream().filter(struct -> !skipInput(struct)).map(InputStruct::input)
                                        .anyMatch(source -> source instanceof JDBCSource jdbc &&
                                                            StringUtils.isNotBlank(jdbc.customSQL()));
-        if (!overlappingKafka && !securedHdfs && !checkJdbcRange) {
+        boolean checkProgressRange = this.hasFileRange() &&
+                                     inputs.stream().filter(struct -> !skipInput(struct)).map(InputStruct::input)
+                                           .anyMatch(this::sharesProgressDirectory);
+        if (!overlappingKafka && !securedHdfs && !checkJdbcRange && !checkProgressRange) {
             return null;
         }
         if (overlappingKafka && this.options.startFile <= 0 && this.options.endFile == -1) {
@@ -764,6 +772,10 @@ public final class HugeGraphLoader {
                     if (curFile >= this.context.options().startFile &&
                         (this.context.options().endFile == -1 ||
                          curFile < this.context.options().endFile)) {
+                        if (r == null && struct.input().type() == SourceType.FILE) {
+                            throw new LoadException("File range includes Loader progress at position %s. " +
+                                                    "Check the range or use a file filter.", curFile);
+                        }
                         // Load data from current input mapping
                         tasks.add(new InputTaskItem(struct, r, seq, curIndex));
                     } else {
@@ -794,7 +806,27 @@ public final class HugeGraphLoader {
         return tasks;
     }
 
-    private static List<InputReader> prepareReaders(InputSource source, boolean preflight) {
+    private boolean hasFileRange() {
+        return this.options.startFile > 0 || this.options.endFile != -1;
+    }
+
+    private boolean sharesProgressDirectory(InputSource source) {
+        if (source.type() != SourceType.FILE || this.progressDirectory == null ||
+            !Files.isDirectory(this.progressDirectory)) {
+            return false;
+        }
+        Path input = Path.of(((FileSource) source).path());
+        if (!Files.isDirectory(input)) {
+            return false;
+        }
+        try {
+            return Files.isSameFile(input, this.progressDirectory);
+        } catch (IOException e) {
+            throw new LoadException("Failed to compare input and progress directories for '%s'", e, input);
+        }
+    }
+
+    private List<InputReader> prepareReaders(InputSource source, boolean preflight) {
         if (preflight) {
             switch (source.type()) {
                 case KAFKA, JDBC, GRAPH:
@@ -811,7 +843,10 @@ public final class HugeGraphLoader {
                     throw new AssertionError("Unsupported input source " + source.type());
             }
         }
-        return splitReader(InputReader.create(source));
+        InputReader reader = this.sharesProgressDirectory(source) ?
+                             new LocalFileReader((FileSource) source, true, this.hasFileRange()) :
+                             InputReader.create(source);
+        return splitReader(reader);
     }
 
     private static List<InputReader> splitReader(InputReader reader) {

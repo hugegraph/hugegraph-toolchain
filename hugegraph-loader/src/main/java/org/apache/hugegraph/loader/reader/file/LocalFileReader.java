@@ -27,9 +27,12 @@ import java.util.List;
 import org.apache.commons.io.FileUtils;
 import org.apache.hadoop.fs.Path;
 
+import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.InputItemProgress;
+import org.apache.hugegraph.loader.progress.LoadProgress;
+import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.loader.reader.Readable;
 import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.file.Compression;
@@ -39,8 +42,32 @@ import com.google.common.collect.ImmutableSet;
 
 public class LocalFileReader extends FileReader {
 
+    private final boolean sharesProgressDirectory;
+    private final boolean preserveProgressSlots;
+
     public LocalFileReader(FileSource source) {
+        this(source, false, false);
+    }
+
+    public LocalFileReader(FileSource source, boolean sharesProgressDirectory, boolean preserveProgressSlots) {
         super(source);
+        this.sharesProgressDirectory = sharesProgressDirectory;
+        this.preserveProgressSlots = preserveProgressSlots;
+    }
+
+    @Override
+    public List<InputReader> split() {
+        return super.split(this.preserveProgressSlots);
+    }
+
+    @Override
+    protected boolean isDataFile(Readable readable) {
+        if (!this.sharesProgressDirectory) {
+            return true;
+        }
+        File file = ((LocalFile) readable).file();
+        return !LoadProgress.isGeneratedCheckpoint(file) &&
+               !(Constants.FAILURE_DATA.equals(file.getName()) && file.isDirectory());
     }
 
     @Override

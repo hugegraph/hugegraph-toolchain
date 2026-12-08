@@ -70,6 +70,7 @@ import org.apache.hugegraph.exception.InvalidResponseException;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.HugeGraphLoader.InputTaskItem;
 import org.apache.hugegraph.loader.builder.SchemaCache;
+import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.constant.ElemType;
 import org.apache.hugegraph.loader.exception.InitException;
 import org.apache.hugegraph.loader.exception.InsertException;
@@ -1492,6 +1493,82 @@ public class LoadContextTest {
             this.loadFile(options);
             Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
             Assert.assertEquals(Set.of("first.csv"), LoadProgress.parse(options).get("people").loadedItems().keySet());
+        }
+    }
+
+    @Test
+    public void testCsvDirectoryDoesNotReadItsOwnCheckpoints() throws Exception {
+        Path source = this.folder.newFolder("csv-with-checkpoint").toPath();
+        Files.write(source.resolve(".checkpoint-user.tmp"), List.of("id", "a", "b"));
+        Files.write(source.resolve("second.csv"), List.of("id", "c", "d"));
+        Path mapping = this.folder.newFile("csv-with-checkpoint.json").toPath();
+        writePersonFileMapping(mapping, source, Compression.NONE);
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = finiteFileOptions(server, mapping);
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+
+            Path journal = Files.createDirectory(source.resolve("failure-data")).resolve("people.error");
+            Files.writeString(journal, "previous failure");
+            this.loadFile(options);
+            this.loadFile(options);
+            InputProgress progress = LoadProgress.parse(options).get("people");
+            Assert.assertEquals(Set.of(".checkpoint-user.tmp", "second.csv"), progress.loadedItems().keySet());
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+        }
+    }
+
+    @Test
+    public void testCsvDirectoryKeepsCheckpointLikeDataOutsideProgressDirectory() throws Exception {
+        Path source = this.folder.newFolder("csv-data").toPath();
+        Files.write(source.resolve("load-progress_20261208-010000"), List.of("id", "a", "b"));
+        Path mapping = this.folder.newFile("csv-import.json").toPath();
+        writePersonFileMapping(mapping, source, Compression.NONE);
+        try (ModeServer server = new ModeServer()) {
+            this.loadFile(finiteFileOptions(server, mapping));
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+        }
+    }
+
+    @Test
+    public void testCsvDirectoryKeepsCheckpointLikeDataAlongsideProgress() throws Exception {
+        Path source = this.folder.newFolder("csv-import").toPath();
+        Files.write(source.resolve("load-progress_20010101-010000"), List.of("id", "a", "b"));
+        Path mapping = this.folder.newFile("csv-import.json").toPath();
+        writePersonFileMapping(mapping, source, Compression.NONE);
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.incrementalMode = false;
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+        }
+    }
+
+    @Test
+    public void testCsvRangeRejectsNewCheckpointSlotBeforeChangingGraph() throws Exception {
+        Path source = this.folder.newFolder("csv-range-shift").toPath();
+        Files.write(source.resolve("z.csv"), List.of("id", "z"));
+        Path mapping = this.folder.newFile("csv-range-shift.json").toPath();
+        writePersonFileMapping(mapping, source, Compression.NONE);
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.endFile = 1;
+            this.loadFile(options);
+            Assert.assertEquals(List.of("z"), List.copyOf(server.submittedVertexIds));
+            Path checkpoint;
+            try (var files = Files.list(source)) {
+                checkpoint = files.filter(file -> file.getFileName().toString().startsWith(Constants.LOAD_PROGRESS))
+                                  .findFirst().orElseThrow();
+            }
+            byte[] original = Files.readAllBytes(checkpoint);
+            int writes = server.modeWrites;
+
+            Throwable rejected = Assert.assertThrows(LoadException.class, () -> this.loadFile(options));
+            Assert.assertTrue(rejected.getMessage().contains("File range includes Loader progress"));
+            Assert.assertEquals(writes, server.modeWrites);
+            Assert.assertArrayEquals(original, Files.readAllBytes(checkpoint));
+            Assert.assertEquals(Set.of("z.csv"), LoadProgress.parse(options).get("people").loadedItems().keySet());
+            Assert.assertEquals(List.of("z"), List.copyOf(server.submittedVertexIds));
         }
     }
 

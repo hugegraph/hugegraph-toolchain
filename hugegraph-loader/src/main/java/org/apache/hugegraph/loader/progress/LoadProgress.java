@@ -25,6 +25,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import org.apache.commons.io.FileUtils;
 
@@ -41,6 +42,10 @@ import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.util.E;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.JsonToken;
 
 /**
  * LoadProgress was used to record progress of loading, in order to
@@ -48,6 +53,11 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  * The LoadProgress will only be operated by a single thread.
  */
 public final class LoadProgress {
+
+    private static final Pattern GENERATED_CHECKPOINT =
+            Pattern.compile(Constants.LOAD_PROGRESS + "_[0-9]{8}-[0-9]{6}");
+
+    private static final JsonFactory CHECKPOINT_HEADER = new JsonFactory();
 
     @JsonProperty("vertex_progress")
     private long vertexLoaded;
@@ -119,6 +129,27 @@ public final class LoadProgress {
         }
         E.checkArgumentNotNull(progress, "Invalid mapping '%s'", struct);
         progress.markLoaded(readable, finish);
+    }
+
+    public static boolean isGeneratedCheckpoint(File file) {
+        if (!GENERATED_CHECKPOINT.matcher(file.getName()).matches() || !file.isFile()) {
+            return false;
+        }
+        try (JsonParser checkpoint = CHECKPOINT_HEADER.createParser(file)) {
+            // Identify the serialized header without reading each file's saved offsets.
+            return checkpoint.nextToken() == JsonToken.START_OBJECT &&
+                   "vertex_progress".equals(checkpoint.nextFieldName()) &&
+                   checkpoint.nextToken() == JsonToken.VALUE_NUMBER_INT &&
+                   "edge_progress".equals(checkpoint.nextFieldName()) &&
+                   checkpoint.nextToken() == JsonToken.VALUE_NUMBER_INT &&
+                   "input_progress".equals(checkpoint.nextFieldName()) &&
+                   checkpoint.nextToken() == JsonToken.START_OBJECT;
+        } catch (JsonProcessingException e) {
+            // A timestamp-shaped filename can still contain ordinary input.
+            return false;
+        } catch (IOException e) {
+            throw new LoadException("Failed to identify Loader checkpoint '%s'", e, file);
+        }
     }
 
     public void write(LoadContext context) throws IOException {

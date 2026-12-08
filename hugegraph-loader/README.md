@@ -122,6 +122,11 @@ read previously written rows again when the file has no saved partial checkpoint
 to a single compressed text file. For non-idempotent writes such as `SUM`, verify the graph totals
 before rerunning the load.
 
+When a local input directory also holds Loader progress, Loader excludes its generated
+checkpoints and failure journal directory from input. Explicit file ranges keep their
+existing positions. If a range includes progress output, adjust it or set an input file
+filter before resuming.
+
 #### Kafka offsets
 
 Loader commits Kafka offsets after all graph writes for the fetched records succeed, including any
