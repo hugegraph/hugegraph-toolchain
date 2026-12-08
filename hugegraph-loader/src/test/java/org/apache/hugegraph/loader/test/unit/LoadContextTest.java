@@ -1833,6 +1833,95 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testIncrementalCliResumesAfterCleanCap() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+            InputProgress first = LoadProgress.parse(options).get("people");
+            Assert.assertEquals(3L, first.loadingItem("cli-people.csv").offset());
+
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            InputProgress finished = LoadProgress.parse(options).get("people");
+            Assert.assertEquals(Set.of("cli-people.csv"), finished.loadedItems().keySet());
+            Assert.assertTrue(finished.loadingItems().isEmpty());
+        }
+    }
+
+    @Test
+    public void testIncrementalCliBlocksRetryAfterLostWriteResponse() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+            Path progressDir = Path.of(LoadProgress.format(options, "unused")).getParent();
+            Path checkpoint;
+            try (var files = Files.list(progressDir)) {
+                checkpoint = files.filter(path -> path.getFileName().toString().startsWith(Constants.LOAD_PROGRESS))
+                                  .findFirst().orElseThrow();
+            }
+            String priorCheckpoint = Files.readString(checkpoint);
+
+            server.dropVertexWriteResponse = true;
+            String failed = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true");
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(priorCheckpoint, Files.readString(checkpoint));
+            InputProgress remaining = LoadProgress.parse(options).get("people");
+            Assert.assertEquals(3L, remaining.loadingItem("cli-people.csv").offset());
+            Assert.assertTrue(failed, failed.contains("Reconcile the target"));
+
+            int requestsAfterFailure = server.requests;
+            server.dropVertexWriteResponse = false;
+            String retry = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true");
+            String replay = this.runIncrementalCli(server, mapping, 1, "--failure-mode", "true");
+            Assert.assertEquals(requestsAfterFailure, server.requests);
+            Assert.assertTrue(retry, retry.contains("before removing"));
+            Assert.assertTrue(replay, replay.contains("before removing"));
+        }
+    }
+
+    private Path writeIncrementalCliInput(ModeServer server) throws IOException {
+        server.sumAmounts = true;
+        Path source = this.folder.newFile("cli-people.csv").toPath();
+        Files.write(source, List.of("id,amount", "a,5", "b,5", "c,5", "d,5"));
+        Path mapping = this.folder.newFile("cli-people.json").toPath();
+        Files.writeString(mapping, JsonUtil.toJson(Map.of("version", "2.0", "structs", List.of(Map.of(
+                "id", "people", "input", Map.of("type", "FILE", "format", "CSV", "path", source.toString()),
+                "vertices", List.of(Map.of("label", "person", "id", "id",
+                                           "update_strategies", Map.of("amount", "SUM"))))))));
+        return mapping;
+    }
+
+    private String runIncrementalCli(ModeServer server, Path mapping, int exit, String... args) throws Exception {
+        Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+        String classPath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        List<String> command = new ArrayList<>(List.of(java.toString(), "-Xmx128m", "-XX:ActiveProcessorCount=2",
+                "-cp", classPath, HugeGraphLoader.class.getName(), "--host", "127.0.0.1",
+                "--port", Integer.toString(server.server.getAddress().getPort()), "--graph", "hugegraph",
+                "--file", mapping.toString(), "--batch-size", "2", "--batch-insert-threads", "1",
+                "--single-insert-threads", "1", "--parser-threads", "1", "--retry-interval", "1",
+                "--timeout", "2", "--print-progress", "false"));
+        command.addAll(Arrays.asList(args));
+        Path log = this.folder.newFile().toPath();
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        try {
+            Assert.assertTrue("Loader subprocess did not exit", process.waitFor(20, TimeUnit.SECONDS));
+            String output = Files.readString(log);
+            Assert.assertEquals(output, exit, process.exitValue());
+            return output;
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
     public void testIncrementalSplitCsvDoesNotSkipEdgePrefix() throws Exception {
         try (ModeServer server = new ModeServer()) {
             Path source = this.folder.newFile("mixed.csv").toPath();
@@ -2383,6 +2472,8 @@ public class LoadContextTest {
         private final List<String> submittedEdgeIds = Collections.synchronizedList(new ArrayList<>());
         private final Map<String, Integer> vertexAmounts = Collections.synchronizedMap(new HashMap<>());
         private volatile boolean rejectVertices;
+        private volatile boolean dropVertexWriteResponse;
+        private volatile int requests;
         private volatile boolean sumAmounts;
         private volatile String failure;
         private volatile String readFailure;
@@ -2408,6 +2499,7 @@ public class LoadContextTest {
         private ModeServer() throws IOException {
             this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             this.server.createContext("/", exchange -> {
+                this.requests++;
                 String response;
                 int status = 200;
                 String path = exchange.getRequestURI().getPath();
@@ -2512,6 +2604,10 @@ public class LoadContextTest {
                                     Number amount = (Number) ((Map<?, ?>) row.get("properties")).get("amount");
                                     this.vertexAmounts.merge((String) row.get("id"), amount.intValue(), Integer::sum);
                                 }
+                            }
+                            if (this.dropVertexWriteResponse) {
+                                exchange.close();
+                                return;
                             }
                             status = this.sumAmounts ? 200 : 201;
                             response = JsonUtil.toJson(this.sumAmounts ? Map.of("vertices", vertices) : ids);
