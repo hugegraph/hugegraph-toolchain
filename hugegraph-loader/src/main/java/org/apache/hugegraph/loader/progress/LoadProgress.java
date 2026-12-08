@@ -25,9 +25,11 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -45,6 +47,7 @@ import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.mapping.InputStruct;
+import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.reader.Readable;
 import org.apache.hugegraph.loader.reader.file.FileReader;
 import org.apache.hugegraph.loader.reader.InputReader;
@@ -53,10 +56,20 @@ import org.apache.hugegraph.util.E;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.MapperFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.SerializerProvider;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.ser.std.StdSerializer;
+import com.google.common.hash.Hashing;
 
 import okhttp3.HttpUrl;
 
@@ -69,6 +82,11 @@ public final class LoadProgress {
 
     private static final Pattern GENERATED_CHECKPOINT =
             Pattern.compile(Constants.LOAD_PROGRESS + "_[0-9]{8}-[0-9]{6}");
+    private static final ObjectMapper BINDING_MAPPER = JsonMapper.builder()
+            .enable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
+            .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+            .addModule(new SimpleModule().addSerializer(new SortedSetSerializer()))
+            .build();
     private static final String TARGET_FIELD = "checkpoint_target";
     private static final JsonFactory CHECKPOINT_FIELDS = new JsonFactory();
 
@@ -117,16 +135,20 @@ public final class LoadProgress {
         return this.inputProgress;
     }
 
+    public static String csvBinding(LoadMapping mapping, Path source) throws IOException {
+        // Use the same resolved source, but keep the name used to key file progress.
+        ObjectNode snapshot = BINDING_MAPPER.valueToTree(mapping);
+        ObjectNode input = (ObjectNode) snapshot.path("structs").path(0).path("input");
+        input.put("path", source.toRealPath().toString());
+        return binding(List.of(source.getFileName().toString(), snapshot));
+    }
+
     public static String binding(List<?> configuration) {
         try {
             return Hashing.sha256().hashBytes(BINDING_MAPPER.writeValueAsBytes(configuration)).toString();
         } catch (IOException e) {
             throw new LoadException("Failed to identify checkpoint import configuration", e);
         }
-    }
-
-    public boolean restored() {
-        return this.restored;
     }
 
     public long totalInputRead() {
@@ -367,4 +389,26 @@ public final class LoadProgress {
                       timestamp;
         return Paths.get(dir, name).toString();
     }
+    private static final class SortedSetSerializer extends StdSerializer<Set<?>> {
+
+        SortedSetSerializer() {
+            super(Set.class, false);
+        }
+
+        @Override
+        public void serialize(Set<?> value, JsonGenerator output, SerializerProvider provider) throws IOException {
+            ObjectMapper mapper = (ObjectMapper) output.getCodec();
+            List<String> elements = new ArrayList<>(value.size());
+            for (Object element : value) {
+                elements.add(mapper.writeValueAsString(element));
+            }
+            elements.sort(Comparator.naturalOrder());
+            output.writeStartArray();
+            for (String element : elements) {
+                output.writeRawValue(element);
+            }
+            output.writeEndArray();
+        }
+    }
+
 }

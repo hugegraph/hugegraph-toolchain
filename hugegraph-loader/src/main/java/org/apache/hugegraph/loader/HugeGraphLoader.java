@@ -220,7 +220,7 @@ public final class HugeGraphLoader {
                                     "--vertex-edge-limit or --short-id because their state cannot be resumed");
         }
         FileSource source = (FileSource) mapping.structs().get(0).input();
-        return LoadProgress.binding(List.of(Path.of(source.path()).toRealPath().toString(), mapping));
+        return LoadProgress.csvBinding(mapping, Path.of(source.path()));
     }
 
     public HugeGraphLoader(String[] args) {

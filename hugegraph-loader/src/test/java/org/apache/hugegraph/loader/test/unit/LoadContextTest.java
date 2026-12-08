@@ -1900,6 +1900,23 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testIncrementalCliResumesEquivalentCsvPath() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            Path source = mapping.resolveSibling("cli-people.csv").toAbsolutePath();
+            Path cwd = Path.of("").toAbsolutePath();
+            Assume.assumeTrue(cwd.getRoot().equals(source.getRoot()));
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+
+            writeIncrementalCliMapping(mapping, cwd.relativize(source), Map.of());
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+        }
+    }
+
+    @Test
     public void testIncrementalCliRejectsStatefulFilters() throws Exception {
         try (ModeServer server = new ModeServer()) {
             Path mapping = this.writeIncrementalCliInput(server);
