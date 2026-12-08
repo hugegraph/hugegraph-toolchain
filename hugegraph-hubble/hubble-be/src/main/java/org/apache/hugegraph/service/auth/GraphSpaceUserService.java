@@ -34,6 +34,7 @@ import org.apache.hugegraph.entity.auth.BelongEntity;
 import org.apache.hugegraph.entity.auth.RoleEntity;
 import org.apache.hugegraph.entity.auth.UserView;
 import org.apache.hugegraph.exception.ParameterizedException;
+import org.apache.hugegraph.structure.auth.Belong;
 import org.apache.hugegraph.structure.auth.User;
 import org.apache.hugegraph.util.E;
 import org.apache.hugegraph.util.PageUtil;
@@ -249,26 +250,28 @@ public class GraphSpaceUserService extends AuthService {
         for (String graphSpace : graphSpaces) {
             boolean member = client.auth().listSpaceMember(graphSpace)
                                    .contains(accountName);
-            previous.put(graphSpace, this.capturePresetState(
-                    client, graphSpace, userId, accountName, member));
+            List<BelongEntity> assignments = this.belongService.capturePresetAssignments(client, graphSpace, userId);
+            SpacePresetState snapshot = this.capturePresetState(client, graphSpace, accountName, member,
+                                                               assignments);
+            previous.put(graphSpace, snapshot);
         }
+        List<String> started = new ArrayList<>();
         try {
             for (String graphSpace : graphSpaces) {
                 String desiredPreset = desired.get(graphSpace);
+                SpacePresetState snapshot = previous.get(graphSpace);
+                this.belongService.requireUnchangedPresetAssignments(client, graphSpace, userId, snapshot.customRoles);
+                started.add(graphSpace);
                 if (desiredPreset == null) {
-                    this.unauthUser(client, graphSpace, userId);
+                    this.unauthUserForPreset(client, graphSpace, userId, snapshot);
                 } else {
-                    this.applySpacePreset(client, graphSpace, userId,
-                                          accountName,
-                                          desiredPreset);
+                    this.applySpacePreset(client, graphSpace, userId, accountName, desiredPreset, snapshot.customRoles);
                 }
             }
         } catch (RuntimeException error) {
-            for (int i = graphSpaces.size() - 1; i >= 0; i--) {
-                String graphSpace = graphSpaces.get(i);
-                this.restorePresetState(client, graphSpace, userId,
-                                        accountName, previous.get(graphSpace),
-                                        error);
+            for (int i = started.size() - 1; i >= 0; i--) {
+                String graphSpace = started.get(i);
+                this.restorePresetState(client, graphSpace, userId, accountName, previous.get(graphSpace), error);
             }
             throw error;
         }
@@ -311,6 +314,11 @@ public class GraphSpaceUserService extends AuthService {
     }
 
     public void applySpacePreset(HugeClient client, String graphSpace, String userId, String username, String preset) {
+        this.applySpacePreset(client, graphSpace, userId, username, preset, null);
+    }
+
+    private void applySpacePreset(HugeClient client, String graphSpace, String userId, String username, String preset,
+                                  List<BelongEntity> checkedAssignments) {
         requirePermissionPreset(preset);
         requirePermissionPresets(client);
         E.checkArgument(username != null && !username.isEmpty(), "The account name can't be empty");
@@ -319,6 +327,9 @@ public class GraphSpaceUserService extends AuthService {
                         "administrator '%s'", username);
         boolean wasMember =
                 client.auth().listSpaceMember(graphSpace).contains(username);
+        // Adding membership can replace an existing administrator assignment.
+        boolean wasAdmin = !wasMember &&
+                           client.auth().listSpaceAdmin(graphSpace).contains(username);
         String resolvedUserId = userId;
         SpacePresetState previous = null;
         try {
@@ -344,10 +355,18 @@ public class GraphSpaceUserService extends AuthService {
                             "Account id '%s' belongs to '%s', not '%s'",
                             userId, account.name(), username);
             resolvedUserId = account.id().toString();
-            previous = this.capturePresetState(client, graphSpace, resolvedUserId, username, wasMember);
-            previous.customRoles.forEach(
-                    belong -> this.belongService.deleteById(
-                            client, graphSpace, belong.getId()));
+            List<BelongEntity> assignments = checkedAssignments;
+            if (assignments == null) {
+                assignments = this.belongService.capturePresetAssignments(client, graphSpace, resolvedUserId);
+            }
+            SpacePresetState snapshot = this.capturePresetState(client, graphSpace, username, wasMember, assignments);
+            if (checkedAssignments == null) {
+                this.belongService.requireUnchangedPresetAssignments(client, graphSpace, resolvedUserId, assignments);
+            }
+            previous = wasAdmin ? new SpacePresetState(snapshot.customRoles,
+                                                       snapshot.member, true,
+                                                       snapshot.analyst, snapshot.observer) : snapshot;
+            this.belongService.deletePresetAssignments(client, graphSpace, assignments);
             if (previous.analyst) {
                 client.graphSpace().deleteDefaultRole(
                         graphSpace, username, "analyst");
@@ -357,13 +376,13 @@ public class GraphSpaceUserService extends AuthService {
                         graphSpace, username, "observer");
             }
             if ("GS_ADMIN".equals(preset)) {
-                if (!previous.admin) {
+                if (!snapshot.admin) {
                     client.auth().addSpaceAdmin(username, graphSpace);
                 }
                 this.setDefaultRole(client, graphSpace, username, "analyst");
                 return;
             }
-            if (previous.admin) {
+            if (snapshot.admin) {
                 client.auth().delSpaceAdmin(username, graphSpace);
             }
             String role = "GS_READ_ONLY".equals(preset) ?
@@ -371,6 +390,9 @@ public class GraphSpaceUserService extends AuthService {
             this.setDefaultRole(client, graphSpace, username, role);
         } catch (RuntimeException e) {
             if (previous == null) {
+                if (wasAdmin) {
+                    this.restoreSpaceAdmin(client, graphSpace, username, username, true, e);
+                }
                 this.rollbackNewMember(client, graphSpace, username,
                                        wasMember, e);
             } else {
@@ -392,20 +414,15 @@ public class GraphSpaceUserService extends AuthService {
         }
     }
 
-    private SpacePresetState capturePresetState(HugeClient client,
-                                                String graphSpace,
-                                                String userId,
-                                                String username,
-                                                boolean member) {
-        List<BelongEntity> customRoles = this.belongService.list(
-                client, graphSpace, null, userId);
+    private SpacePresetState capturePresetState(HugeClient client, String graphSpace, String username,
+                                                boolean member, List<BelongEntity> assignments) {
         boolean analyst = client.graphSpace().checkDefaultRole(
                 graphSpace, username, "analyst");
         boolean observer = client.graphSpace().checkDefaultRole(
                 graphSpace, username, "observer");
         boolean admin = client.auth().listSpaceAdmin(graphSpace)
                               .contains(username);
-        return new SpacePresetState(customRoles, member, admin,
+        return new SpacePresetState(assignments, member, admin,
                                     analyst, observer);
     }
 
@@ -416,37 +433,38 @@ public class GraphSpaceUserService extends AuthService {
         if (previous.member) {
             this.rollbackNewMember(client, graphSpace, username, true, failure);
         }
-        previous.customRoles.forEach(belong -> {
-            this.tryRestore(() -> {
-                Set<String> currentRoles = this.belongService.list(
-                        client, graphSpace, null, userId).stream()
-                        .map(BelongEntity::getRoleId)
-                        .collect(Collectors.toSet());
-                if (!currentRoles.contains(belong.getRoleId())) {
-                    this.belongService.add(client, graphSpace,
-                                           belong.getRoleId(), userId);
-                }
-            }, graphSpace, userId,
-                            "custom role " + belong.getRoleId(), failure);
-        });
+        // Restore an original administrator before recreating custom roles.
+        if (previous.admin) {
+            this.restoreSpaceAdmin(client, graphSpace, userId, username, true, failure);
+        }
+        previous.customRoles.forEach(belong -> this.tryRestore(() ->
+                this.belongService.restorePresetAssignment(client, graphSpace, userId, belong.getRoleId()),
+                graphSpace, userId, "custom role " + belong.getRoleId(), failure));
         this.tryRestore(() -> this.restoreDefaultRole(
                 client, graphSpace, username, "analyst", previous.analyst),
                         graphSpace, userId, "analyst role", failure);
         this.tryRestore(() -> this.restoreDefaultRole(
                 client, graphSpace, username, "observer", previous.observer),
                         graphSpace, userId, "observer role", failure);
-        this.tryRestore(() -> {
-            boolean current = client.auth().listSpaceAdmin(graphSpace)
-                                    .contains(username);
-            if (previous.admin && !current) {
-                client.auth().addSpaceAdmin(username, graphSpace);
-            } else if (!previous.admin && current) {
-                client.auth().delSpaceAdmin(username, graphSpace);
-            }
-        }, graphSpace, userId, "administrator", failure);
+        if (!previous.admin) {
+            this.restoreSpaceAdmin(client, graphSpace, userId, username, false, failure);
+        }
         if (!previous.member) {
             this.rollbackNewMember(client, graphSpace, username, false, failure);
         }
+    }
+
+    private void restoreSpaceAdmin(HugeClient client, String graphSpace, String userId,
+                                   String username, boolean expected, RuntimeException failure) {
+        this.tryRestore(() -> {
+            boolean current = client.auth().listSpaceAdmin(graphSpace)
+                                    .contains(username);
+            if (expected && !current) {
+                client.auth().addSpaceAdmin(username, graphSpace);
+            } else if (!expected && current) {
+                client.auth().delSpaceAdmin(username, graphSpace);
+            }
+        }, graphSpace, userId, "administrator", failure);
     }
 
     private void restoreDefaultRole(HugeClient client, String graphSpace,
@@ -566,19 +584,28 @@ public class GraphSpaceUserService extends AuthService {
                            String userId) {
         User account = client.auth().getUser(userId);
         E.checkNotNull(account, "User");
-        List<BelongEntity> belongs = this.belongService.list(
-                client, graphSpace, null, userId);
-        belongs.forEach(belong -> {
-            this.belongService.deleteById(client, graphSpace, belong.getId());
-        });
+        List<Belong> assignments = this.belongService.listCustomAssignments(client, graphSpace, userId);
+        this.belongService.deleteAssignments(client, graphSpace, assignments);
+        this.clearSpaceMembership(client, graphSpace, account.name());
+    }
+
+    private void unauthUserForPreset(HugeClient client, String graphSpace, String userId,
+                                     SpacePresetState snapshot) {
+        User account = client.auth().getUser(userId);
+        E.checkNotNull(account, "User");
+        this.belongService.deletePresetAssignments(client, graphSpace, snapshot.customRoles);
+        this.clearSpaceMembership(client, graphSpace, account.name());
+    }
+
+    private void clearSpaceMembership(HugeClient client, String graphSpace, String username) {
         if (client.supportsDefaultRole()) {
-            this.clearDefaultRoles(client, graphSpace, account.name());
+            this.clearDefaultRoles(client, graphSpace, username);
         }
-        if (client.auth().listSpaceAdmin(graphSpace).contains(account.name())) {
-            client.auth().delSpaceAdmin(account.name(), graphSpace);
+        if (client.auth().listSpaceAdmin(graphSpace).contains(username)) {
+            client.auth().delSpaceAdmin(username, graphSpace);
         }
-        if (client.auth().listSpaceMember(graphSpace).contains(account.name())) {
-            client.auth().delSpaceMember(account.name(), graphSpace);
+        if (client.auth().listSpaceMember(graphSpace).contains(username)) {
+            client.auth().delSpaceMember(username, graphSpace);
         }
     }
 
