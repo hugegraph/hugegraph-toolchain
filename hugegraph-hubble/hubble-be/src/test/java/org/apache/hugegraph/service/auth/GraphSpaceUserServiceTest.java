@@ -455,7 +455,7 @@ public class GraphSpaceUserServiceTest {
         Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
                .thenReturn(List.of(custom));
         Mockito.when(this.auth.listSpaceAdmin("team"))
-               .thenReturn(Collections.emptyList(), List.of("alice"));
+               .thenReturn(Collections.emptyList(), Collections.emptyList(), List.of("alice"));
         RuntimeException failure = new RuntimeException("role failed");
         Mockito.when(this.graphSpace.setDefaultRole("team", "alice", "analyst"))
                .thenThrow(failure);
@@ -469,6 +469,29 @@ public class GraphSpaceUserServiceTest {
         rollback.verify(this.auth).addSpaceAdmin("alice", "team");
         rollback.verify(this.belongService).restorePresetAssignment(this.client, "team", "alice", "role-1");
         rollback.verify(this.auth).delSpaceAdmin("alice", "team");
+    }
+
+    @Test
+    public void testApplyPresetRestoresOriginalAdminAfterAssignmentCheckFails() {
+        User user = user("alice", "alice");
+        Mockito.when(this.auth.getUser("alice")).thenReturn(user);
+        Mockito.when(this.auth.listSpaceMember("team"))
+               .thenReturn(Collections.emptyList());
+        Mockito.when(this.auth.listSpaceAdmin("team"))
+               .thenReturn(List.of("alice"), Collections.emptyList(), Collections.emptyList());
+        RuntimeException failure = new RuntimeException("assignment check failed");
+        Mockito.doThrow(failure).when(this.belongService)
+               .requireUnchangedPresetAssignments(this.client, "team", "alice", List.of());
+
+        Throwable error = Assert.assertThrows(RuntimeException.class,
+                () -> this.service.applySpacePreset(this.client, "team", "alice", "alice", "GS_READ_ONLY"));
+
+        Assert.assertSame(failure, error);
+        InOrder rollback = Mockito.inOrder(this.auth, this.belongService);
+        rollback.verify(this.auth).addSpaceMember("alice", "team");
+        rollback.verify(this.belongService)
+                .requireUnchangedPresetAssignments(this.client, "team", "alice", List.of());
+        rollback.verify(this.auth).addSpaceAdmin("alice", "team");
     }
 
     @Test
@@ -657,8 +680,7 @@ public class GraphSpaceUserServiceTest {
         Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
                .thenReturn(Collections.emptyList());
         Mockito.when(this.auth.listSpaceAdmin("team"))
-               .thenReturn(Collections.emptyList())
-               .thenReturn(Collections.singletonList("alice"));
+               .thenReturn(Collections.emptyList(), Collections.emptyList(), List.of("alice"));
         Mockito.when(this.graphSpace.setDefaultRole(
                              "team", "alice", "analyst"))
                .thenThrow(new RuntimeException("role failed"));
@@ -680,6 +702,27 @@ public class GraphSpaceUserServiceTest {
     }
 
     @Test
+    public void testApplyAdminPresetRestoresAdminDisplacedByMembership() {
+        Mockito.when(this.auth.listSpaceMember("team"))
+               .thenReturn(Collections.emptyList());
+        Mockito.when(this.auth.listSpaceAdmin("team"))
+               .thenReturn(List.of("alice"), Collections.emptyList());
+        Mockito.when(this.auth.getUser("alice")).thenReturn(user("alice", "alice"));
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
+               .thenReturn(Collections.emptyList());
+        Mockito.when(this.graphSpace.setDefaultRole("team", "alice", "analyst"))
+               .thenReturn(Collections.emptyMap());
+
+        this.service.applySpacePreset(this.client, "team", "alice", "alice", "GS_ADMIN");
+
+        InOrder order = Mockito.inOrder(this.auth, this.graphSpace);
+        order.verify(this.auth).listSpaceAdmin("team");
+        order.verify(this.auth).addSpaceMember("alice", "team");
+        order.verify(this.auth).addSpaceAdmin("alice", "team");
+        order.verify(this.graphSpace).setDefaultRole("team", "alice", "analyst");
+    }
+
+    @Test
     public void testApplyPresetRestoresExistingAdminStateOnFailure() {
         User user = user("alice", "alice");
         BelongEntity custom = BelongEntity.builder()
@@ -688,7 +731,7 @@ public class GraphSpaceUserServiceTest {
                                           .roleId("role-1")
                                           .build();
         Mockito.when(this.auth.listSpaceMember("team"))
-               .thenReturn(Collections.singletonList("alice"));
+               .thenReturn(Collections.emptyList());
         Mockito.when(this.auth.getUser("alice")).thenReturn(user);
         Mockito.when(this.belongService.capturePresetAssignments(this.client, "team", "alice"))
                .thenReturn(List.of(custom));
@@ -700,7 +743,7 @@ public class GraphSpaceUserServiceTest {
                .thenReturn(false);
         Mockito.when(this.auth.listSpaceAdmin("team"))
                .thenReturn(Collections.singletonList("alice"))
-               .thenReturn(Collections.emptyList());
+               .thenReturn(Collections.emptyList(), Collections.emptyList());
         Mockito.when(this.graphSpace.setDefaultRole(
                              "team", "alice", "analyst"))
                .thenThrow(new RuntimeException("role failed"))
@@ -717,6 +760,7 @@ public class GraphSpaceUserServiceTest {
         Mockito.verify(this.graphSpace, Mockito.times(2))
                .setDefaultRole("team", "alice", "analyst");
         Mockito.verify(this.auth).addSpaceAdmin("alice", "team");
+        Mockito.verify(this.auth, Mockito.never()).delSpaceAdmin("alice", "team");
         Mockito.verify(this.auth, Mockito.never())
                .delSpaceMember(Mockito.anyString(), Mockito.anyString());
     }

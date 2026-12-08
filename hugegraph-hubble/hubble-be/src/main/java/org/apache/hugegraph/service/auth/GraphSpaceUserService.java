@@ -327,6 +327,9 @@ public class GraphSpaceUserService extends AuthService {
                         "administrator '%s'", username);
         boolean wasMember =
                 client.auth().listSpaceMember(graphSpace).contains(username);
+        // Adding membership can replace an existing administrator assignment.
+        boolean wasAdmin = !wasMember &&
+                           client.auth().listSpaceAdmin(graphSpace).contains(username);
         String resolvedUserId = userId;
         SpacePresetState previous = null;
         try {
@@ -360,7 +363,9 @@ public class GraphSpaceUserService extends AuthService {
             if (checkedAssignments == null) {
                 this.belongService.requireUnchangedPresetAssignments(client, graphSpace, resolvedUserId, assignments);
             }
-            previous = snapshot;
+            previous = wasAdmin ? new SpacePresetState(snapshot.customRoles,
+                                                       snapshot.member, true,
+                                                       snapshot.analyst, snapshot.observer) : snapshot;
             this.belongService.deletePresetAssignments(client, graphSpace, assignments);
             if (previous.analyst) {
                 client.graphSpace().deleteDefaultRole(
@@ -371,13 +376,13 @@ public class GraphSpaceUserService extends AuthService {
                         graphSpace, username, "observer");
             }
             if ("GS_ADMIN".equals(preset)) {
-                if (!previous.admin) {
+                if (!snapshot.admin) {
                     client.auth().addSpaceAdmin(username, graphSpace);
                 }
                 this.setDefaultRole(client, graphSpace, username, "analyst");
                 return;
             }
-            if (previous.admin) {
+            if (snapshot.admin) {
                 client.auth().delSpaceAdmin(username, graphSpace);
             }
             String role = "GS_READ_ONLY".equals(preset) ?
@@ -385,6 +390,9 @@ public class GraphSpaceUserService extends AuthService {
             this.setDefaultRole(client, graphSpace, username, role);
         } catch (RuntimeException e) {
             if (previous == null) {
+                if (wasAdmin) {
+                    this.restoreSpaceAdmin(client, graphSpace, username, username, true, e);
+                }
                 this.rollbackNewMember(client, graphSpace, username,
                                        wasMember, e);
             } else {
