@@ -1880,6 +1880,55 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testIncrementalCliRejectsChangedValueMapping() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            byte[] originalMapping = Files.readAllBytes(mapping);
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+
+            Path source = mapping.resolveSibling("cli-people.csv");
+            writeIncrementalCliMapping(mapping, source, Map.of("amount", Map.of("5", 9)));
+            this.assertIncrementalCliConfigRejected(server, mapping,
+                                                    "Checkpoint import mapping or Loader options do not match");
+
+            Files.write(mapping, originalMapping);
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+        }
+    }
+
+    @Test
+    public void testIncrementalCliRejectsStatefulFilters() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+
+            String diagnostic = "Protected incremental CSV import does not support";
+            this.assertIncrementalCliConfigRejected(server, mapping, diagnostic, "--vertex-edge-limit", "1");
+            this.assertIncrementalCliConfigRejected(server, mapping, diagnostic, "--use-prefilter", "true");
+            this.assertIncrementalCliConfigRejected(server, mapping, diagnostic, "--short-id", "person:id:text");
+        }
+    }
+
+    private void assertIncrementalCliConfigRejected(ModeServer server, Path mapping, String diagnostic,
+                                                    String... changedArgs) throws Exception {
+        Path checkpoint = incrementalCliCheckpoint(finiteFileOptions(server, mapping));
+        byte[] checkpointBytes = Files.readAllBytes(checkpoint);
+        int requests = server.requests;
+        List<String> args = new ArrayList<>(List.of("--incremental-mode", "true"));
+        args.addAll(Arrays.asList(changedArgs));
+
+        String rejected = this.runIncrementalCli(server, mapping, 1, args.toArray(String[]::new));
+
+        Assert.assertTrue(rejected, rejected.contains(diagnostic));
+        Assert.assertEquals(requests, server.requests);
+        Assert.assertArrayEquals(checkpointBytes, Files.readAllBytes(checkpoint));
+        IncrementalRunGuard.requireClear(checkpoint.getParent());
+    }
+
+    @Test
     public void testGuardedCliExcludesAliasedProgressDirectoryUntilItExits() throws Exception {
         try (ModeServer owner = new ModeServer(); ModeServer contender = new ModeServer()) {
             Path sourceMapping = this.writeIncrementalCliInput(owner);
@@ -2035,11 +2084,16 @@ public class LoadContextTest {
         Path source = this.folder.newFile("cli-people.csv").toPath();
         Files.write(source, List.of("id,amount", "a,5", "b,5", "c,5", "d,5"));
         Path mapping = this.folder.newFile("cli-people.json").toPath();
+        writeIncrementalCliMapping(mapping, source, Map.of());
+        return mapping;
+    }
+
+    private static void writeIncrementalCliMapping(Path mapping, Path source,
+                                                   Map<String, Map<String, Object>> valueMapping) throws IOException {
         Files.writeString(mapping, JsonUtil.toJson(Map.of("version", "2.0", "structs", List.of(Map.of(
                 "id", "people", "input", Map.of("type", "FILE", "format", "CSV", "path", source.toString()),
-                "vertices", List.of(Map.of("label", "person", "id", "id",
+                "vertices", List.of(Map.of("label", "person", "id", "id", "value_mapping", valueMapping,
                                            "update_strategies", Map.of("amount", "SUM"))))))));
-        return mapping;
     }
 
     private String runIncrementalCli(ModeServer server, Path mapping, int exit, String... args) throws Exception {
