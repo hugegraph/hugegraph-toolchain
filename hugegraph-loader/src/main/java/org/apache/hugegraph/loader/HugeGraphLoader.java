@@ -19,6 +19,7 @@ package org.apache.hugegraph.loader;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -133,54 +134,64 @@ public final class HugeGraphLoader {
     }
 
     public static void main(String[] args) {
-        HugeGraphLoader loader;
-        IncrementalRunGuard run = null;
+        boolean success = false;
         try {
             LoadOptions options = LoadOptions.parseOptions(args);
             Path progressDirectory = Path.of(LoadUtil.getStructDirPrefix(options));
-            // Do not let a different CLI mode bypass an existing marker.
-            IncrementalRunGuard.requireClear(progressDirectory);
-            LoadMapping mapping = LoadMapping.of(options.file);
-            if (guardIncrementalRun(options, mapping)) {
-                LoadProgress.validateGuardedCheckpoint(options);
-                run = IncrementalRunGuard.begin(progressDirectory);
+            FileLock ownership = IncrementalRunGuard.acquireOwnership(progressDirectory);
+            try (var channel = ownership.channel()) {
+                success = loadFromCli(options, progressDirectory);
             }
-            loader = new HugeGraphLoader(options, mapping, true, run != null);
-            configureExecutorThreads(options);
         } catch (Throwable e) {
-            Printer.printError("Failed to start loading", e);
-            System.exit(1);
-            return;
-        }
-
-        boolean success = false;
-        try {
-            success = loader.load(true);
-        } finally {
-            try {
-                loader.shutdown();
-            } finally {
-                GlobalExecutorManager.shutdown(loader.options.shutdownTimeout);
-            }
-        }
-        if (run != null) {
-            if (success && loader.context.progressSaved() && !loader.shutdownHookStarted &&
-                !Thread.currentThread().isInterrupted()) {
-                try {
-                    run.complete();
-                } catch (IOException e) {
-                    Printer.printError("Failed to clear the incremental import marker", e);
-                    success = false;
-                }
-            } else {
-                Printer.printError("Incremental import did not finish with a confirmed checkpoint. " +
-                                   "Reconcile the target before restarting.");
-                success = false;
-            }
+            success = false;
+            Printer.printError("Failed to load data", e);
         }
         if (!success) {
             System.exit(1);
         }
+    }
+
+    private static boolean loadFromCli(LoadOptions options, Path progressDirectory) throws IOException {
+        IncrementalRunGuard.requireClear(progressDirectory);
+        LoadMapping mapping = LoadMapping.of(options.file);
+        IncrementalRunGuard run = null;
+        if (guardIncrementalRun(options, mapping)) {
+            LoadProgress.validateGuardedCheckpoint(options);
+            run = IncrementalRunGuard.begin(progressDirectory);
+        }
+        HugeGraphLoader loader = new HugeGraphLoader(options, mapping, true, run != null);
+        configureExecutorThreads(options);
+
+        boolean success;
+        try {
+            try {
+                success = loader.load(true);
+            } finally {
+                try {
+                    loader.shutdown();
+                } finally {
+                    GlobalExecutorManager.shutdown(loader.options.shutdownTimeout);
+                }
+            }
+        } catch (Throwable e) {
+            if (!loader.context.closed()) {
+                // Keep ownership until the process exits if write tasks did not stop.
+                Printer.printError("Failed to drain Loader write tasks", e);
+                System.exit(1);
+            }
+            throw e;
+        }
+
+        if (run != null) {
+            if (!success || !loader.context.progressSaved() || loader.shutdownHookStarted ||
+                Thread.currentThread().isInterrupted()) {
+                Printer.printError("Incremental import did not finish with a confirmed checkpoint. " +
+                                   "Reconcile the target before restarting.");
+                return false;
+            }
+            run.complete();
+        }
+        return success;
     }
 
     private static boolean guardIncrementalRun(LoadOptions options, LoadMapping mapping) {

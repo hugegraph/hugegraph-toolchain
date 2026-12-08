@@ -21,6 +21,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -38,6 +40,7 @@ import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.task.BatchInsertTask;
 import org.apache.hugegraph.loader.task.TaskManager;
+import org.apache.hugegraph.loader.util.LoadUtil;
 import org.apache.hugegraph.structure.graph.Edge;
 import org.apache.hugegraph.testutil.Assert;
 import org.junit.After;
@@ -219,6 +222,10 @@ public class BatchInsertRetryTest {
         options.port = this.server.getAddress().getPort();
         options.timeout = 1;
         options.batchFailureFallback = true;
+        options.incrementalMode = guardedIncremental;
+        if (guardedIncremental) {
+            Files.createDirectories(Path.of(LoadUtil.getStructDirPrefix(options)));
+        }
         this.context = new LoadContext(options, guardedIncremental);
         return this.context;
     }

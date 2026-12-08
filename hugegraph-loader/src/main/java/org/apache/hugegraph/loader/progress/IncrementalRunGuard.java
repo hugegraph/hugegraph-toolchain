@@ -20,6 +20,8 @@ package org.apache.hugegraph.loader.progress;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -39,6 +41,35 @@ public final class IncrementalRunGuard {
         this.marker = marker;
     }
 
+    public static FileLock acquireOwnership(Path directory) throws IOException {
+        directory = ensureDirectory(directory);
+        Path lockPath = directory.resolve(".loader-progress.lock");
+        FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        try {
+            // The persistent lock file must keep its inode across runs.
+            FileLock lock = channel.tryLock();
+            if (lock != null) {
+                return lock;
+            }
+            throw new IOException("Another Loader run is using progress directory " + directory);
+        } catch (OverlappingFileLockException e) {
+            IOException failure = new IOException("Another Loader run is using progress directory " + directory, e);
+            closeFailedOwnership(channel, failure);
+            throw failure;
+        } catch (IOException | RuntimeException e) {
+            closeFailedOwnership(channel, e);
+            throw e;
+        }
+    }
+
+    private static void closeFailedOwnership(FileChannel channel, Exception failure) {
+        try {
+            channel.close();
+        } catch (IOException e) {
+            failure.addSuppressed(e);
+        }
+    }
+
     public static void requireClear(Path directory) throws IOException {
         Path marker = directory.resolve(MARKER_NAME);
         try {
@@ -50,7 +81,7 @@ public final class IncrementalRunGuard {
     }
 
     public static IncrementalRunGuard begin(Path directory) throws IOException {
-        directory = Files.createDirectories(directory.toAbsolutePath());
+        directory = ensureDirectory(directory);
         // Persist a newly created progress directory and verify directory sync before admission.
         forceDirectory(directory.getParent());
         forceDirectory(directory);
@@ -85,6 +116,11 @@ public final class IncrementalRunGuard {
         } finally {
             Files.deleteIfExists(temporary);
         }
+    }
+
+    private static Path ensureDirectory(Path directory) throws IOException {
+        Path absolute = directory.toAbsolutePath();
+        return Files.isDirectory(absolute) ? absolute : Files.createDirectories(absolute);
     }
 
     private static void forceDirectory(Path directory) throws IOException {
