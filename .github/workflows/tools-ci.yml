@@ -58,7 +58,7 @@ jobs:
 
       - name: Compile
         run: |
-          mvn install -pl hugegraph-client,hugegraph-tools -am -Dmaven.javadoc.skip=true -DskipTests -ntp
+          mvn install -pl hugegraph-client,hugegraph-loader,hugegraph-tools -am -Dmaven.javadoc.skip=true -DskipTests -ntp
 
       - name: Setup HugeGraph server
         if: matrix.SERVER_BASELINE == 'release-1.7'
@@ -78,6 +78,16 @@ jobs:
         env:
           CANDIDATE_ARCHIVE: ${{ steps.candidate-sdk.outputs.archive }}
         run: bash hugegraph-client/assembly/travis/start-hugegraph-servers.sh "$CANDIDATE_ARCHIVE"
+
+      - name: Verify packaged Loader and Tools round trip
+        timeout-minutes: 8
+        run: |
+          tools=(hugegraph-tools/apache-hugegraph-tools-*)
+          loaders=(hugegraph-loader/apache-hugegraph-loader-*)
+          [[ ${#tools[@]} -eq 1 && -d "${tools[0]}" ]]
+          [[ ${#loaders[@]} -eq 1 && -d "${loaders[0]}" ]]
+          python3 hugegraph-tools/src/test/python/tools_cli_roundtrip.py \
+            --tools "${tools[0]}" --loader "${loaders[0]}" --fixture-root "$RUNNER_TEMP"
 
       - name: Run test
         run: |

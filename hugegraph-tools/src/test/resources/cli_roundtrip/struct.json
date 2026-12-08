@@ -1,0 +1,9 @@
+{
+  "version": "2.0",
+  "structs": [
+    {"id": "people", "input": {"type": "FILE", "path": "people.csv", "format": "CSV"},
+     "vertices": [{"label": "portable_person", "id": "id"}]},
+    {"id": "links", "input": {"type": "FILE", "path": "links.json", "format": "JSON"},
+     "edges": [{"label": "portable_link", "source": ["source_id"], "target": ["target_id"]}]}
+  ]
+}

@@ -55,6 +55,7 @@ ENTRY_WORKFLOW = ".github/workflows/ci.yml"
 # Optional compatibility checks follow direct inputs, rather than consumer fan-out.
 LOADER = "hugegraph-loader/"
 LOADER_JAVA = LOADER + "src/main/java/org/apache/hugegraph/loader/"
+LOADER_LAUNCHER = LOADER + "assembly/static/bin/hugegraph-loader.sh"
 SERVER_BOOTSTRAP = (".github/actions/get-hugegraph-commit/", ".github/actions/setup-candidate-sdk/",
                     ".github/actions/setup-hugegraph-server/", ".github/actions/setup-java-env/",
                     "hugegraph-client/assembly/travis/")
@@ -87,7 +88,7 @@ def optional_checks(paths):
         name = Path(path).name.lower()
         shared = (path in SHARED_BUILD_INPUTS or path.startswith((".mvn/",) + SERVER_BOOTSTRAP)
                   or path.startswith(LOADER + "assembly/descriptor/")
-                  or path == LOADER + "assembly/static/bin/hugegraph-loader.sh")
+                  or path == LOADER_LAUNCHER)
         module_workflow = (path.startswith(".github/workflows/")
                            and bool(WORKFLOWS["toolchain"].get(Path(path).name)))
         checks["legacy"] |= (shared or module_workflow or "legacy" in name or "compatibility" in name
@@ -310,6 +311,11 @@ def select(project, paths):
         if module is None or path.endswith(".proto"):
             return set(MODULES[project])
         selected.add(module)
+        # Tools CI imports test data through the packaged Loader CLI.
+        if module == "loader" and (path in {LOADER + "pom.xml", LOADER_LAUNCHER}
+                                  or path.startswith((LOADER + "src/main/", LOADER + "assembly/descriptor/",
+                                                      LOADER + "assembly/static/conf/"))):
+            selected.add("tools")
         if project == "server" and ("Dockerfile" in Path(path).name or "docker-entrypoint" in path):
             selected.add("docker")
     changed = True
