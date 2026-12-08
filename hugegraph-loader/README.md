@@ -127,6 +127,36 @@ checkpoints and failure journal directory from input. Explicit file ranges keep 
 existing positions. If progress output appears before the end of a range, adjust it or
 set an input file filter before resuming.
 
+For incremental imports with ordinary checkpoints, a read limit cannot select an uncompressed local
+CSV directory that uses `SUM` or `APPEND`. If a checkpoint already exists, Loader also stops
+when the recorded progress is missing or partial, or a file range could drop progress for
+unvisited files. The checkpoint stays intact. Verify the checkpoint and the target values before
+resuming.
+
+#### Recovering a protected single-CSV import
+
+The standalone Loader protects incremental imports when the mapping has exactly one input
+and it is an unsplit, uncompressed local CSV file. Use a configured HTTP endpoint without
+PD discovery, `--direct`, `--check-vertex`, file ranges, or schema and graph setup options.
+This path rejects prefiltering, short IDs, and vertex edge limits.
+
+A normal stop at the read limit saves acknowledged progress. Restart with the same mapping,
+endpoint, graph space and graph. Loader checks the CSV contents and modification time before
+resuming. You can change the read limit. Keep the CSV unchanged while Loader is running.
+The checkpoint does not identify a graph instance after a same-name graph is recreated.
+If Loader rejects an older checkpoint format, keep it and reconcile the target before resuming.
+
+If the run leaves `.incremental-import-incomplete` in the progress directory beside the mapping
+(for example, `mapping/` for `mapping.json`), stop all imports for the target and keep the marker
+and checkpoint while you reconcile the graph. A request may have succeeded even if Loader never
+received its reply. Remove the marker and resume only after verifying that the target matches the
+saved checkpoint or restoring a matching graph backup and checkpoint. For a new empty target,
+start with a separate mapping and progress directory.
+
+Run a Loader build that supports the incomplete-run marker in every process sharing a progress
+directory. Older builds can ignore the marker even when they report the same version number.
+The directory lock coordinates only loaders that acquire it for the same physical directory.
+
 #### Kafka offsets
 
 Loader commits Kafka offsets after all graph writes for the fetched records succeed, including any

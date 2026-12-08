@@ -34,6 +34,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -1896,6 +1897,67 @@ public class LoadContextTest {
             this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
             Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
             Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+        }
+    }
+
+    @Test
+    public void testIncrementalCliRejectsChangedCsvContents() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            Path source = mapping.resolveSibling("cli-people.csv");
+            String original = Files.readString(source);
+            FileTime originalTimestamp = Files.getLastModifiedTime(source);
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+
+            Path checkpoint = incrementalCliCheckpoint(finiteFileOptions(server, mapping));
+            String originalCheckpoint = Files.readString(checkpoint);
+            Assert.assertTrue(originalCheckpoint.contains("guarded-endpoint-v3"));
+            Files.writeString(checkpoint, originalCheckpoint.replace("guarded-endpoint-v3", "guarded-endpoint-v2"));
+            this.assertIncrementalCliConfigRejected(server, mapping, "Unsupported protected CSV source");
+            Files.writeString(checkpoint, originalCheckpoint);
+
+            Files.writeString(source, original.replace("a,5", "a,9"));
+            Files.setLastModifiedTime(source, originalTimestamp);
+            this.assertIncrementalCliConfigRejected(server, mapping, "CSV source");
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+
+            Files.writeString(source, original);
+            Files.setLastModifiedTime(source, FileTime.fromMillis(originalTimestamp.toMillis() + 60_000L));
+            this.assertIncrementalCliConfigRejected(server, mapping, "CSV source");
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+
+            Files.setLastModifiedTime(source, originalTimestamp);
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+        }
+    }
+
+    @Test
+    public void testIncrementalCliStopsIfCsvChangesBeforeReading() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            Path source = mapping.resolveSibling("cli-people.csv");
+            String changed = Files.readString(source).replace("a,5", "a,9");
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+            Path checkpoint = incrementalCliCheckpoint(finiteFileOptions(server, mapping));
+            byte[] saved = Files.readAllBytes(checkpoint);
+
+            server.beforeLoadingModeWrite = () -> {
+                try {
+                    Files.writeString(source, changed);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            };
+            String rejected = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true");
+            Assert.assertTrue(rejected, rejected.contains("changed after checkpoint validation"));
+            Assert.assertEquals(changed, Files.readString(source));
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+            Assert.assertArrayEquals(saved, Files.readAllBytes(checkpoint));
+            Assert.assertThrows(IOException.class,
+                                () -> IncrementalRunGuard.requireClear(checkpoint.getParent()));
         }
     }
 

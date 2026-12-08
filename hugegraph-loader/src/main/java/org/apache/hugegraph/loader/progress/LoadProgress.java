@@ -70,6 +70,7 @@ import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.ser.std.StdSerializer;
 import com.google.common.hash.Hashing;
+import com.google.common.io.MoreFiles;
 
 import okhttp3.HttpUrl;
 
@@ -139,8 +140,11 @@ public final class LoadProgress {
         // Use the same resolved source, but keep the name used to key file progress.
         ObjectNode snapshot = BINDING_MAPPER.valueToTree(mapping);
         ObjectNode input = (ObjectNode) snapshot.path("structs").path(0).path("input");
-        input.put("path", source.toRealPath().toString());
-        return binding(List.of(source.getFileName().toString(), snapshot));
+        Path resolved = source.toRealPath();
+        input.put("path", resolved.toString());
+        long modified = Files.getLastModifiedTime(resolved).toMillis();
+        String checksum = MoreFiles.asByteSource(resolved).hash(Hashing.sha256()).toString();
+        return binding(List.of(source.getFileName().toString(), modified, checksum, snapshot));
     }
 
     public static String binding(List<?> configuration) {
@@ -310,9 +314,13 @@ public final class LoadProgress {
             throw new LoadException("Checkpoint target does not match the configured endpoint, graph space, " +
                                     "or graph. Reconcile the target before starting protected incremental import.");
         }
-        if (!Objects.equals(this.checkpointTarget.format(), expected.format()) ||
-            !Objects.equals(this.checkpointTarget.configuration(), expected.configuration())) {
-            throw new LoadException("Checkpoint import mapping or Loader options do not match. " +
+        if (!Objects.equals(this.checkpointTarget.format(), expected.format())) {
+            throw new LoadException("Unsupported protected CSV source checkpoint format. " +
+                                    "Reconcile the target before starting protected incremental import.");
+        }
+        if (!Objects.equals(this.checkpointTarget.configuration(), expected.configuration())) {
+            throw new LoadException("Checkpoint import mapping or Loader options do not match, " +
+                                    "or the CSV source has changed. " +
                                     "Reconcile the target before starting protected incremental import.");
         }
     }
@@ -378,7 +386,7 @@ public final class LoadProgress {
                                         "with only scheme, host and port");
             }
             String graphSpace = HugeClient.builder(address, options.graphSpace, options.graph).graphSpace();
-            return new CheckpointTarget("guarded-endpoint-v2", endpoint.toString(), graphSpace,
+            return new CheckpointTarget("guarded-endpoint-v3", endpoint.toString(), graphSpace,
                                         options.graph, guardedBinding);
         }
     }

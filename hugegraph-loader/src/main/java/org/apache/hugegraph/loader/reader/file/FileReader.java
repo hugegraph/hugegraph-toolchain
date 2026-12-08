@@ -53,6 +53,7 @@ public abstract class FileReader extends AbstractReader {
     private FileLineFetcher fetcher;
     private Line nextLine;
     private boolean readableExhausted;
+    private boolean guardedIncremental;
     private String readableName;
     public FileReader(FileSource source) {
         this.source = source;
@@ -153,6 +154,7 @@ public abstract class FileReader extends AbstractReader {
     @Override
     public void init(LoadContext context, InputStruct struct)
             throws InitException {
+        this.guardedIncremental = context.guardedIncremental();
         this.progress(context, struct);
     }
 
@@ -285,10 +287,12 @@ public abstract class FileReader extends AbstractReader {
             // The file has been loaded half before and it is not changed
             this.newProgress.addLoadingItem(readable.name(), loading);
             return LoadStatus.LOADED_HALF;
-        } else {
-            this.newProgress.addLoadingItem(readable.name(), input);
-            return LoadStatus.NOT_LOADED;
         }
+        if (this.guardedIncremental && this.oldProgress.hasItems()) {
+            throw new LoadException("CSV source '%s' changed after checkpoint validation", readable.name());
+        }
+        this.newProgress.addLoadingItem(readable.name(), input);
+        return LoadStatus.NOT_LOADED;
     }
 
     private enum LoadStatus {
