@@ -1249,8 +1249,12 @@ public class LoadContextTest {
     }
 
     private static void awaitGate(CountDownLatch gate) {
+        awaitGate(gate, 5);
+    }
+
+    private static void awaitGate(CountDownLatch gate, int seconds) {
         try {
-            Assert.assertTrue(gate.await(5, TimeUnit.SECONDS));
+            Assert.assertTrue(gate.await(seconds, TimeUnit.SECONDS));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new AssertionError(e);
@@ -1876,6 +1880,63 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testGuardedCliExcludesAliasedProgressDirectoryUntilItExits() throws Exception {
+        try (ModeServer owner = new ModeServer(); ModeServer contender = new ModeServer()) {
+            Path sourceMapping = this.writeIncrementalCliInput(owner);
+            Path ownerDirectory = this.folder.newFolder("lock-owner").toPath();
+            Path mapping = Files.move(sourceMapping, ownerDirectory.resolve(sourceMapping.getFileName()));
+            Path alias = this.folder.getRoot().toPath().resolve("lock-owner-alias");
+            Files.createSymbolicLink(alias, ownerDirectory);
+            try {
+                this.assertConcurrentCliRejected(owner, mapping, true, contender,
+                                                 alias.resolve(mapping.getFileName()), "--dry-run", "true");
+            } finally {
+                Files.deleteIfExists(alias);
+            }
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(owner.submittedVertexIds));
+
+            this.runIncrementalCli(owner, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(owner.submittedVertexIds));
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), owner.vertexAmounts);
+        }
+    }
+
+    @Test
+    public void testUnguardedCliExcludesConcurrentFailureReplay() throws Exception {
+        try (ModeServer owner = new ModeServer(); ModeServer contender = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(owner);
+            this.assertConcurrentCliRejected(owner, mapping, false, contender, mapping, "--failure-mode", "true");
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(owner.submittedVertexIds));
+        }
+    }
+
+    private void assertConcurrentCliRejected(ModeServer owner, Path mapping, boolean incremental,
+                                             ModeServer contender, Path contenderMapping, String... contenderArgs)
+                                             throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        owner.beforeLoadingModeWrite = () -> {
+            entered.countDown();
+            awaitGate(release, 30);
+        };
+        Path log = this.folder.newFile().toPath();
+        Process process = this.startIncrementalCli(owner, mapping, log, 40, "--incremental-mode",
+                                                   Boolean.toString(incremental), "--max-read-lines", "2");
+        try {
+            Assert.assertTrue("Owner did not reach loading mode", entered.await(10, TimeUnit.SECONDS));
+            String rejected = this.runIncrementalCli(contender, contenderMapping, 1, contenderArgs);
+            Assert.assertTrue(rejected, rejected.contains("Another Loader run is using progress directory"));
+            Assert.assertEquals(0, contender.requests);
+            Assert.assertTrue("Owner exited before the contender was rejected", process.isAlive());
+            release.countDown();
+            awaitIncrementalCli(process, log, 0);
+        } finally {
+            release.countDown();
+            stopIncrementalCli(process);
+        }
+    }
+
+    @Test
     public void testIncrementalCliRejectsCheckpointForDifferentServer() throws Exception {
         try (ModeServer first = new ModeServer(); ModeServer second = new ModeServer()) {
             Path mapping = this.writeIncrementalCliInput(first);
@@ -1982,6 +2043,17 @@ public class LoadContextTest {
     }
 
     private String runIncrementalCli(ModeServer server, Path mapping, int exit, String... args) throws Exception {
+        Path log = this.folder.newFile().toPath();
+        Process process = this.startIncrementalCli(server, mapping, log, 2, args);
+        try {
+            return awaitIncrementalCli(process, log, exit);
+        } finally {
+            stopIncrementalCli(process);
+        }
+    }
+
+    private Process startIncrementalCli(ModeServer server, Path mapping, Path log, int timeout, String... args)
+                                        throws IOException {
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
         String classPath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         List<String> command = new ArrayList<>(List.of(java.toString(), "-Xmx128m", "-XX:ActiveProcessorCount=2",
@@ -1989,20 +2061,22 @@ public class LoadContextTest {
                 "--port", Integer.toString(server.server.getAddress().getPort()), "--graph", "hugegraph",
                 "--file", mapping.toString(), "--batch-size", "2", "--batch-insert-threads", "1",
                 "--single-insert-threads", "1", "--parser-threads", "1", "--retry-interval", "1",
-                "--timeout", "2", "--print-progress", "false"));
+                "--timeout", Integer.toString(timeout), "--print-progress", "false"));
         command.addAll(Arrays.asList(args));
-        Path log = this.folder.newFile().toPath();
-        Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
-        try {
-            Assert.assertTrue("Loader subprocess did not exit", process.waitFor(20, TimeUnit.SECONDS));
-            String output = Files.readString(log);
-            Assert.assertEquals(output, exit, process.exitValue());
-            return output;
-        } finally {
-            if (process.isAlive()) {
-                process.destroyForcibly();
-                process.waitFor(5, TimeUnit.SECONDS);
-            }
+        return new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+    }
+
+    private static String awaitIncrementalCli(Process process, Path log, int exit) throws Exception {
+        Assert.assertTrue("Loader subprocess did not exit", process.waitFor(20, TimeUnit.SECONDS));
+        String output = Files.readString(log);
+        Assert.assertEquals(output, exit, process.exitValue());
+        return output;
+    }
+
+    private static void stopIncrementalCli(Process process) throws InterruptedException {
+        if (process.isAlive()) {
+            process.destroyForcibly();
+            process.waitFor(5, TimeUnit.SECONDS);
         }
     }
 
