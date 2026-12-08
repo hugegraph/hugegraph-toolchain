@@ -21,10 +21,13 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.hugegraph.exception.ServerException;
@@ -34,8 +37,11 @@ import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.mapping.EdgeMapping;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
+import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.task.BatchInsertTask;
+import org.apache.hugegraph.loader.task.TaskManager;
+import org.apache.hugegraph.loader.util.LoadUtil;
 import org.apache.hugegraph.structure.graph.Edge;
 import org.apache.hugegraph.testutil.Assert;
 import org.junit.After;
@@ -160,7 +166,54 @@ public class BatchInsertRetryTest {
         Assert.assertEquals(1, this.batchRequests.get());
     }
 
+    @Test
+    public void testGuardedBatchDoesNotRetryAfterLostReply() throws Exception {
+        this.assertGuardedBatchDoesNotRetry(HttpExchange::close);
+    }
+
+    @Test
+    public void testGuardedBatchIgnoresRetryAfterOnError() throws Exception {
+        this.assertGuardedBatchDoesNotRetry(exchange -> {
+            exchange.getResponseHeaders().set("Retry-After", "0");
+            reply(exchange, 503, serverError("java.lang.IllegalStateException", "unknown outcome"));
+        });
+    }
+
+    @Test
+    public void testGuardedBatchDoesNotFollowRedirect() throws Exception {
+        this.assertGuardedBatchDoesNotRetry(exchange -> {
+            exchange.getResponseHeaders().set("Location", exchange.getRequestURI().getPath());
+            reply(exchange, 307, serverError("java.lang.IllegalStateException", "redirect"));
+        });
+    }
+
+    private void assertGuardedBatchDoesNotRetry(Handler reply) throws Exception {
+        this.batchHandlers.add(reply);
+        LoadContext context = this.context(3, true);
+        InputStruct struct = edgeStruct(context);
+        EdgeMapping mapping = struct.edges().get(0);
+        TaskManager manager = new TaskManager(context);
+        try {
+            Assert.assertFalse(manager.submitAcknowledgedBatch(struct, mapping, batch())
+                                      .get(5, TimeUnit.SECONDS));
+            Assert.assertEquals(1, this.batchRequests.get());
+            Assert.assertEquals(1L, context.summary().totalInsertFailures());
+            Assert.assertFalse(context.noError());
+        } finally {
+            try {
+                manager.shutdown();
+            } finally {
+                context.close(false);
+                this.context = null;
+            }
+        }
+    }
+
     private LoadContext context(int retryTimes) throws Exception {
+        return this.context(retryTimes, false);
+    }
+
+    private LoadContext context(int retryTimes, boolean guardedIncremental) throws Exception {
         LoadOptions options = new LoadOptions();
         options.retryTimes = retryTimes;
         // No sleep between retries
@@ -169,7 +222,13 @@ public class BatchInsertRetryTest {
         options.host = "127.0.0.1";
         options.port = this.server.getAddress().getPort();
         options.timeout = 1;
-        this.context = new LoadContext(options);
+        options.batchFailureFallback = true;
+        options.incrementalMode = guardedIncremental;
+        if (guardedIncremental) {
+            Files.createDirectories(Path.of(LoadUtil.getStructDirPrefix(options)));
+        }
+        String binding = guardedIncremental ? LoadProgress.binding(List.of("batch-retry-test")) : null;
+        this.context = new LoadContext(options, binding);
         return this.context;
     }
 

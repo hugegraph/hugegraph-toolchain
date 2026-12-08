@@ -29,8 +29,11 @@ import com.beust.jcommander.JCommander;
 public final class LoadUtil {
 
     public static String getStructDirPrefix(LoadOptions options) {
-        String structFileName = options.file;
-        E.checkArgument(options.file.endsWith(Constants.JSON_SUFFIX),
+        return getStructDirPrefix(options.file);
+    }
+
+    public static String getStructDirPrefix(String structFileName) {
+        E.checkArgument(structFileName.endsWith(Constants.JSON_SUFFIX),
                         "The mapping description file name must be end with %s",
                         Constants.JSON_SUFFIX);
         int lastDotIdx = structFileName.lastIndexOf(Constants.DOT_STR);

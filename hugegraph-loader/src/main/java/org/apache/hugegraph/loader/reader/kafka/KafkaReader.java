@@ -19,12 +19,22 @@ package org.apache.hugegraph.loader.reader.kafka;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 
 import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.InitException;
+import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.parser.CsvLineParser;
@@ -36,9 +46,13 @@ import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.file.FileFormat;
 import org.apache.hugegraph.loader.source.kafka.KafkaSource;
 import org.apache.hugegraph.util.Log;
+import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.slf4j.Logger;
 
@@ -56,16 +70,36 @@ public class KafkaReader extends AbstractReader {
     private Queue<String> batch;
 
     private static final String BASE_CONSUMER_GROUP = "kafka-reader-base";
-    private final KafkaConsumer dataConsumer;
+    private static final Duration OFFSET_TIMEOUT = Duration.ofSeconds(5);
+
+    private final Consumer<String, String> dataConsumer;
     private final boolean earlyStop;
     private boolean emptyPoll;
+    private long assignmentVersion;
 
     public KafkaReader(KafkaSource source) {
-        this.source = source;
+        this(source, new KafkaConsumer<>(consumerProperties(source)));
+    }
 
-        this.dataConsumer = createKafkaConsumer();
+    KafkaReader(KafkaSource source, Consumer<String, String> dataConsumer) {
+        this.source = source;
+        this.dataConsumer = dataConsumer;
         this.parser = createLineParser();
         this.earlyStop = source.isEarlyStop();
+        this.dataConsumer.subscribe(ImmutableList.of(source.getTopic()), new ConsumerRebalanceListener() {
+            @Override
+            public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
+                KafkaReader.this.assignmentVersion++;
+            }
+
+            @Override
+            public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
+                KafkaReader.this.assignmentVersion++;
+                if (!partitions.isEmpty()) {
+                    KafkaReader.this.anchorStartOffsets(partitions);
+                }
+            }
+        });
     }
 
     @Override
@@ -77,6 +111,84 @@ public class KafkaReader extends AbstractReader {
     @Override
     public void confirmOffset() {
         // Do Nothing
+    }
+
+    /**
+     * Reads a bounded Kafka poll window. Only delivered records within the caller's read limit
+     * are eligible for acknowledgement.
+     */
+    public Window readWindow(long limit) {
+        return this.readWindow(this.pollWindow(), limit);
+    }
+
+    public PolledWindow pollWindow() {
+        ConsumerRecords<String, String> records =
+                this.dataConsumer.poll(Duration.ofMillis(Constants.KAFKA_POLL_DURATION));
+        this.emptyPoll = records.isEmpty() && this.dataConsumer.groupMetadata().generationId() >= 0;
+        return new PolledWindow(records, this.assignmentVersion);
+    }
+
+    public Window readWindow(PolledWindow polled, long limit) {
+        List<Line> lines = new ArrayList<>();
+        Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
+        for (ConsumerRecord<String, String> record : polled.records()) {
+            if (lines.size() >= limit) {
+                break;
+            }
+            if (record.value() == null) {
+                throw new LoadException("Unsupported Kafka tombstone at topic '%s', partition %s, offset %s. " +
+                                        "This window was not committed",
+                                        record.topic(), record.partition(), record.offset());
+            }
+            Line line = this.parser.parse(this.source.header(), record.value());
+            if (line == null) {
+                throw new LoadException("Kafka records without a parsed line cannot be confirmed");
+            }
+            lines.add(line);
+            offsets.put(new TopicPartition(record.topic(), record.partition()),
+                        new OffsetAndMetadata(record.offset() + 1L));
+        }
+        return new Window(List.copyOf(lines), Map.copyOf(offsets), polled.assignmentVersion());
+    }
+
+    public void confirm(Window window, List<CompletableFuture<Boolean>> writes, BooleanSupplier stopped) {
+        Set<TopicPartition> assigned = this.dataConsumer.assignment();
+        checkWindow(window, stopped);
+        this.dataConsumer.pause(assigned);
+        try {
+            CompletableFuture<?> completion = CompletableFuture.allOf(writes.toArray(new CompletableFuture<?>[0]));
+            // The write tasks own their request timeout and retry policy.
+            while (!completion.isDone()) {
+                this.dataConsumer.poll(Duration.ofMillis(100));
+                checkWindow(window, stopped);
+            }
+            if (completion.isCompletedExceptionally() ||
+                writes.stream().anyMatch(write -> !Boolean.TRUE.equals(write.join()))) {
+                throw new LoadException("Kafka window did not receive successful write acknowledgements");
+            }
+            this.dataConsumer.poll(Duration.ZERO);
+            checkWindow(window, stopped);
+            this.dataConsumer.commitSync(window.offsets(), OFFSET_TIMEOUT);
+        } finally {
+            if (window.assignmentVersion() == this.assignmentVersion) {
+                this.dataConsumer.resume(assigned);
+            }
+        }
+    }
+
+    private void checkWindow(Window window, BooleanSupplier stopped) {
+        if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted() ||
+            window.assignmentVersion() != this.assignmentVersion ||
+            !this.dataConsumer.assignment().containsAll(window.offsets().keySet())) {
+            throw new LoadException("Kafka window stopped or lost its partition assignment before confirmation");
+        }
+    }
+
+    public record PolledWindow(ConsumerRecords<String, String> records, long assignmentVersion) {
+    }
+
+    public record Window(List<Line> lines, Map<TopicPartition, OffsetAndMetadata> offsets,
+                         long assignmentVersion) {
     }
 
     @Override
@@ -122,25 +234,57 @@ public class KafkaReader extends AbstractReader {
         return count;
     }
 
-    private KafkaConsumer<String, String> createKafkaConsumer() {
+    static Properties consumerProperties(KafkaSource source) {
         Properties props = new Properties();
-        props.put("bootstrap.servers", this.source.getBootstrapServer());
-        props.put("max.poll.records", this.source.getBatchSize());
-        props.put("group.id", this.source.getGroup());
-        props.put("enable.auto.commit", Constants.KAFKA_AUTO_COMMIT);
-        props.put("auto.commit.interval.ms", String.valueOf(Constants.KAFKA_AUTO_COMMIT_INTERVAL));
+        props.put("bootstrap.servers", source.getBootstrapServer());
+        props.put("max.poll.records", source.getBatchSize());
+        props.put("group.id", source.getGroup());
+        props.put("enable.auto.commit", "false");
         props.put("session.timeout.ms", String.valueOf(Constants.KAFKA_SESSION_TIMEOUT));
-        if (this.source.isFromBeginning()) {
-            props.put("auto.offset.reset", Constants.KAFKA_EARLIEST_OFFSET);
-        } else {
-            props.put("auto.offset.reset", Constants.KAFKA_LATEST_OFFSET);
-        }
+        // Assignment anchors new starts. An expired committed offset must fail.
+        props.put("auto.offset.reset", "none");
         props.put("key.deserializer", StringDeserializer.class.getName());
         props.put("value.deserializer", StringDeserializer.class.getName());
+        return props;
+    }
 
-        KafkaConsumer<String, String> consumer = new KafkaConsumer<>(props);
-        consumer.subscribe(ImmutableList.of(this.source.getTopic()));
-        return consumer;
+    private void anchorStartOffsets(Collection<TopicPartition> partitions) {
+        Set<TopicPartition> assigned = Set.copyOf(this.dataConsumer.assignment());
+        long version = this.assignmentVersion;
+        int generation = this.dataConsumer.groupMetadata().generationId();
+        Set<TopicPartition> missing = new HashSet<>(partitions);
+        Map<TopicPartition, OffsetAndMetadata> committed = this.dataConsumer.committed(missing, OFFSET_TIMEOUT);
+        missing.removeIf(partition -> committed.get(partition) != null);
+        if (missing.isEmpty()) {
+            return;
+        }
+
+        Map<TopicPartition, Long> offsets = this.source.isFromBeginning() ?
+                                            this.dataConsumer.beginningOffsets(missing, OFFSET_TIMEOUT) :
+                                            this.dataConsumer.endOffsets(missing, OFFSET_TIMEOUT);
+        Map<TopicPartition, OffsetAndMetadata> starts = new HashMap<>();
+        for (TopicPartition partition : missing) {
+            Long offset = offsets.get(partition);
+            if (offset == null || offset < 0L) {
+                throw new LoadException("Kafka did not return a valid start offset");
+            }
+            starts.put(partition, new OffsetAndMetadata(offset));
+        }
+        this.checkStartAssignment(assigned, missing, version, generation);
+        // Persist the initial reset position before reading any new records. Restart can then
+        // recover records fetched but not yet acknowledged by Loader.
+        this.dataConsumer.commitSync(starts, OFFSET_TIMEOUT);
+        this.checkStartAssignment(assigned, missing, version, generation);
+        starts.forEach((partition, offset) -> this.dataConsumer.seek(partition, offset.offset()));
+    }
+
+    private void checkStartAssignment(Set<TopicPartition> assigned, Set<TopicPartition> missing,
+                                      long version, int generation) {
+        if (Thread.currentThread().isInterrupted() || version != this.assignmentVersion ||
+            generation != this.dataConsumer.groupMetadata().generationId() ||
+            !assigned.equals(this.dataConsumer.assignment()) || !assigned.containsAll(missing)) {
+            throw new LoadException("Kafka assignment changed before anchoring start offsets");
+        }
     }
 
     @SneakyThrows

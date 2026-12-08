@@ -133,11 +133,11 @@ public class SparkRowTest {
             for (String format : Arrays.asList("CSV", "TEXT")) {
                 for (String header : Arrays.asList("\"header\":[\"name\"]",
                                                    "\"header\":[\"name\"],\"has_header\":false")) {
-                    HugeGraphSparkLoader.checkHeaders(MappingUtil.parse(
+                    HugeGraphSparkLoader.checkInputs(MappingUtil.parse(
                             "{\"vertices\":[" + headerMapping(type, format, header) + "]}").structs());
                 }
             }
-            HugeGraphSparkLoader.checkHeaders(MappingUtil.parse(
+            HugeGraphSparkLoader.checkInputs(MappingUtil.parse(
                     "{\"vertices\":[" + headerMapping(type, "JSON", "\"header\":null") + "]}").structs());
         }
     }
@@ -152,7 +152,7 @@ public class SparkRowTest {
             for (String type : Arrays.asList("file", "hdfs")) {
                 for (String format : Arrays.asList("CSV", "JSON", "TEXT")) {
                     for (String charset : Arrays.asList("UTF-8", "utf8")) {
-                        HugeGraphSparkLoader.checkHeaders(MappingUtil.parse(
+                        HugeGraphSparkLoader.checkInputs(MappingUtil.parse(
                                 "{\"vertices\":[" + headerMapping(type, format,
                                         "\"header\":[\"name\"],\"charset\":\"" + charset + "\"") +
                                 "]}").structs());
@@ -161,7 +161,7 @@ public class SparkRowTest {
                         String options = "\"header\":[\"name\"],\"charset\":\"" + charset + "\"";
                         assertHeaderRejectedBeforeInitialization(type, format, options);
                         try {
-                            HugeGraphSparkLoader.checkHeaders(MappingUtil.parse(
+                            HugeGraphSparkLoader.checkInputs(MappingUtil.parse(
                                     "{\"vertices\":[" + headerMapping(type, format, options) +
                                     "]}").structs());
                             Assert.fail("Expected non-UTF-8 input rejection");
@@ -194,6 +194,51 @@ public class SparkRowTest {
                 Assert.assertTrue(expected.getMessage().contains("--incremental-mode"));
                 Assert.assertTrue(expected.getMessage().contains("--failure-mode"));
             }
+        }
+    }
+
+    @Test
+    public void testCsvMigrationRejectedBeforeMappingOrSpark() throws Exception {
+        LoadOptions options = new LoadOptions();
+        options.migrateLegacyCsvCheckpoint = true;
+        HugeGraphSparkLoader loader = allocate(HugeGraphSparkLoader.class);
+        set(loader, "loadOptions", options);
+        try {
+            loader.load();
+            Assert.fail("Expected Spark to reject CSV migration");
+        } catch (LoadException failure) {
+            Assert.assertTrue(failure.getMessage().contains("--migrate-legacy-csv-checkpoint"));
+        }
+    }
+
+    @Test
+    public void testJdbcRejectsUnappliedMappingFilters() throws Exception {
+        String mapping = """
+                {"vertices":[{"label":"person","id":"id","input":{
+                  "type":"jdbc","vendor":"mysql","url":"jdbc:mysql://127.0.0.1:1",
+                  "database":"fixture","table":"person","username":"fixture","password":""%s}}]}
+                """;
+        HugeGraphSparkLoader.checkInputs(MappingUtil.parse(mapping.formatted("")).structs());
+        String blankFilters = ",\"where\":\" \",\"custom_sql\":\"\"";
+        HugeGraphSparkLoader.checkInputs(MappingUtil.parse(mapping.formatted(blankFilters)).structs());
+        Path file = Files.createTempFile("spark-jdbc-preflight-", ".json");
+        try {
+            LoadOptions options = new LoadOptions();
+            options.file = file.toString();
+            HugeGraphSparkLoader loader = allocate(HugeGraphSparkLoader.class);
+            set(loader, "loadOptions", options);
+            for (String filter : List.of("\"custom_sql\":\"SELECT id FROM person\"",
+                                         "\"where\":\"id > 10\"")) {
+                Files.writeString(file, mapping.formatted("," + filter));
+                try {
+                    loader.load();
+                    Assert.fail("Expected unsupported JDBC input option to be rejected");
+                } catch (LoadException failure) {
+                    Assert.assertTrue(failure.getMessage().contains("Spark JDBC"));
+                }
+            }
+        } finally {
+            Files.deleteIfExists(file);
         }
     }
 

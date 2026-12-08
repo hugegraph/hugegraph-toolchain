@@ -38,14 +38,14 @@ public class JDBCReader extends AbstractReader {
     private int offsetInBatch;
 
     public JDBCReader(JDBCSource source) {
-        this.source = source;
+        this.source = source.requireTableImport();
         try {
             // if JDBCFetcher works well,it should replace RowFetcher
 
             // @2022-10-12
             // bug: RowFetcher may lost data when source is oracle
             // use JDBCFetcher as default fetcher
-            this.fetcher = new JDBCFetcher(source);
+            this.fetcher = new JDBCFetcher(this.source);
         } catch (Exception e) {
             throw new LoadException("Failed to connect database via '%s'",
                                     e, source.url());

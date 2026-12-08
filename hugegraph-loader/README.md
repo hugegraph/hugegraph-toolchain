@@ -113,6 +113,112 @@ sh bin/hugegraph-loader.sh -g hugegraph -f example/file/struct.json -s example/f
 
 More details is in the [doc](https://hugegraph.apache.org/docs/quickstart/hugegraph-loader/)
 
+#### Local file checkpoints at the read limit
+
+In incremental mode, when `--max-read-lines` is reached, Loader looks ahead up to 65,536 decoded
+characters to check whether a local text file ends with only configured skipped lines. If the
+lookahead budget runs out, Loader logs a warning and leaves the file unfinished. A later run can
+read previously written rows again when the file has no saved partial checkpoint. This also applies
+to a single compressed text file. For non-idempotent writes such as `SUM`, verify the graph totals
+before rerunning the load.
+
+When a local input directory also holds Loader progress, Loader excludes its generated
+checkpoints and failure journal directory from input. Explicit file ranges keep their
+existing positions. If progress output appears before the end of a range, adjust it or
+set an input file filter before resuming.
+
+The lock and temporary files for protected checkpoints live in `.loader-checkpoint-staging`
+inside the progress directory. That directory is excluded from the local input scan.
+
+#### Recovering a protected CSV import
+
+The standalone Loader protects incremental SUM or APPEND imports with one unsplit,
+uncompressed local CSV input. For a directory of CSV files, start with a finite read limit
+or migrate an existing checkpoint into protected recovery. Use a configured HTTP endpoint without
+PD discovery, `--direct`, `--check-vertex`, file ranges, or schema and graph setup options.
+This path rejects prefiltering, short IDs, and vertex edge limits. Other mapping and
+option combinations can reread previously loaded rows after a capped run. For resumable
+non-idempotent imports, use a mapping that meets these requirements.
+
+A normal stop at the read limit saves acknowledged progress. Restart with the same mapping,
+endpoint, graph space and graph. Loader checks the selected files, their contents, and their
+modification times before resuming. You can change the read limit. Keep the input files
+unchanged throughout a protected import, including between restarts. Keep input files named
+`load-progress_*` outside the progress directory, where the Loader looks for checkpoints.
+The checkpoint does not identify a graph instance after a same-name graph is recreated.
+If Loader rejects an older checkpoint format, keep it and reconcile the target before resuming.
+
+Ordinary single-file upserts can continue using their existing unbound checkpoints.
+To move a legacy SUM or APPEND import to protected CSV recovery, first verify that the
+mapping, source files, target graph, and confirmed writes match the old checkpoint.
+After schema creation, omit `--schema` and run the same Loader command with
+`--incremental-mode true --migrate-legacy-csv-checkpoint true`. This command checks
+the saved files and offsets, backs up the original checkpoint under
+`.loader-checkpoint-staging`, binds the checkpoint to the configured graph and
+current input, and exits without contacting the server. Loader cannot infer where or
+whether an earlier batch was written from the old checkpoint. Do not migrate until
+the target has been reconciled. Resume without the migration flag.
+
+If the run leaves `.incremental-import-incomplete` in the progress directory beside the mapping
+(for example, `mapping/` for `mapping.json`), stop all imports for the target and keep the marker
+and checkpoint while you reconcile the graph. A request may have succeeded even if Loader never
+received its reply. Remove the marker and resume only after verifying that the target matches the
+saved checkpoint or restoring a matching graph backup and checkpoint. For a new empty target,
+start with a separate mapping and progress directory.
+
+Run a Loader build that supports the incomplete-run marker in every process sharing a progress
+directory. Older builds can ignore the marker even when they report the same version number.
+The CLI and embedded Loader share the lock for the same physical progress directory. Hubble
+also holds that lock while publishing its mapping. The mapping directory must support atomic
+file replacement. Coordinate imports that write to the same graph from other directories or
+through Spark and Flink separately.
+
+Other CLI incremental runs over local CSV files or directories keep compatible checkpoints.
+With one plain unsplit CSV input and no file ranges, split vertex/edge loading, stateful
+filters or graph setup, a successful capped run can also resume inside a file. For other
+combinations, verify what the previous run loaded before restarting at a read limit.
+If such a run fails or is interrupted, `.incremental-csv-reconciliation`
+preserves the last confirmed checkpoint and blocks ordinary restart. An explicit
+`--failure-mode true` can still replay its failure journal and leaves the checkpoint and
+marker in place. A successful replay does not consume the original journal. Before
+replaying again or removing the marker, verify what reached the graph.
+A missing response can mean a write already succeeded. Resume only when the graph and
+checkpoint match.
+
+#### Kafka offsets
+
+Loader commits Kafka offsets after all graph writes for the fetched records succeed, including any
+per-record fallback writes. Restarting may replay records when writes succeeded but Kafka did not
+receive the offset commit. Choose stable graph IDs if repeated writes must target the same records.
+
+A Kafka record rejected during parsing or insertion stops the import and leaves the current
+window uncommitted. Error limits such as `--max-parse-errors` and `--max-insert-errors` do not
+skip rejected Kafka records. Fix the record or mapping before restarting. If you choose to skip
+data, verify the impact before changing the consumer group's offsets.
+
+A Kafka tombstone has a null value. Loader does not translate tombstones into graph deletions.
+It reports the topic, partition and offset and leaves the window uncommitted. Use an input
+stream without tombstones if you need to import subsequent records.
+
+For a partition with no committed offset, Loader saves its first position before reading. The
+`from_beginning` setting selects the earliest retained record or the end of the partition. If
+Kafka retention removes an existing committed position, Loader stops and reports the failed read.
+Check for missing data before choosing a new consumer group or resetting its offsets.
+
+When `--check-vertex` runs vertex and edge imports in separate phases, give those phases distinct
+consumer groups if they read the same Kafka cluster and topic. The startup check compares the
+configured bootstrap addresses. Two disjoint broker lists or different address aliases can still
+refer to the same cluster.
+
+Loader checks which slots a file range selects before writing to the graph if a range could
+exclude shared Kafka inputs or includes secured HDFS inputs. Kerberos-enabled HDFS mappings are
+listed in a separate JVM using the configured `core_site_path`, `hdfs_site_path`, and
+`kerberos_config`. Use `JAVA_TOOL_OPTIONS` for any additional Java security properties both JVMs
+need. A run uses one Kerberos principal, keytab, krb5 configuration, and compatible Hadoop
+security settings. Run separate Loader processes for different security settings.
+Hadoop applies its security configuration JVM-wide. If HDFS listing succeeds but the Loader
+process fails to activate the selected keytab, restart Loader before trying Kerberos again.
+
 #### Arguments from a file
 
 The launcher accepts JCommander's `@file` syntax. Put each option and its value on separate lines:
@@ -136,6 +242,15 @@ and emits one warning after successful option validation.
 Paths in the argument file resolve from the working directory. Protect files containing credentials with mode `0600`;
 the credentials can then stay out of the process arguments. The mapping directory must be writable for progress output,
 so copy a mapping mounted from a read-only Kubernetes ConfigMap to a writable volume before running Loader.
+
+#### JDBC inputs
+
+With `bin/hugegraph-loader.sh`, JDBC imports read the configured `table` and apply `where` when
+present. The importer rejects a nonblank `custom_sql` on selected JDBC inputs before opening the
+source or writing to the graph. Remove that field and express the filter in `where` when possible.
+
+Spark JDBC and Flink CDC require a `table` and reject nonblank `custom_sql` and `where` before
+starting the job. For a JDBC import filtered by `where`, use `bin/hugegraph-loader.sh`.
 
 #### Graph mode during startup and cleanup
 

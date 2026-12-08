@@ -24,6 +24,7 @@ import java.util.TimeZone;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
@@ -35,6 +36,9 @@ import org.apache.parquet.example.data.simple.SimpleGroup;
 import org.apache.parquet.example.data.simple.convert.GroupRecordConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.hadoop.util.HadoopStreams;
+import org.apache.parquet.io.InputFile;
+import org.apache.parquet.io.SeekableInputStream;
 import org.apache.parquet.io.ColumnIOFactory;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.io.RecordReader;
@@ -50,6 +54,7 @@ public class ParquetFileLineFetcher extends FileLineFetcher {
     private static final Logger LOG = Log.logger(ParquetFileLineFetcher.class);
 
     private final Configuration conf;
+    private final FileSystem fileSystem;
 
     private ParquetFileReader reader;
     private MessageType schema;
@@ -64,8 +69,13 @@ public class ParquetFileLineFetcher extends FileLineFetcher {
     }
 
     public ParquetFileLineFetcher(FileSource source, Configuration conf) {
+        this(source, conf, null);
+    }
+
+    public ParquetFileLineFetcher(FileSource source, Configuration conf, FileSystem fileSystem) {
         super(source);
         this.conf = conf;
+        this.fileSystem = fileSystem;
         this.resetReader();
     }
 
@@ -108,8 +118,7 @@ public class ParquetFileLineFetcher extends FileLineFetcher {
     public void openReader(Readable readable) {
         Path path = readable.path();
         try {
-            HadoopInputFile file = HadoopInputFile.fromPath(path, this.conf);
-            this.reader = ParquetFileReader.open(file);
+            this.reader = ParquetFileReader.open(this.inputFile(path));
             this.schema = this.reader.getFooter().getFileMetaData().getSchema();
             this.columnIO = new ColumnIOFactory().getColumnIO(this.schema);
         } catch (IOException e) {
@@ -117,6 +126,23 @@ public class ParquetFileLineFetcher extends FileLineFetcher {
                                     e, readable);
         }
         this.resetOffset();
+    }
+
+    private InputFile inputFile(Path path) throws IOException {
+        if (this.fileSystem == null) {
+            return HadoopInputFile.fromPath(path, this.conf);
+        }
+        return new InputFile() {
+            @Override
+            public long getLength() throws IOException {
+                return ParquetFileLineFetcher.this.fileSystem.getFileStatus(path).getLen();
+            }
+
+            @Override
+            public SeekableInputStream newStream() throws IOException {
+                return HadoopStreams.wrap(ParquetFileLineFetcher.this.fileSystem.open(path));
+            }
+        };
     }
 
     @Override

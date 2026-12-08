@@ -51,7 +51,6 @@ import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.source.file.FileFormat;
 import org.apache.hugegraph.loader.source.file.FileSource;
-import org.apache.hugegraph.loader.util.MappingUtil;
 import org.apache.hugegraph.loader.util.Printer;
 import org.apache.hugegraph.mapper.load.JobManagerMapper;
 import org.apache.hugegraph.mapper.load.FileMappingMapper;
@@ -1203,27 +1202,17 @@ public class LoadTaskService {
                                    FileMapping fileMapping, HugeClient client) {
         try {
             LoadOptions options = this.buildLoadOptions(connection, fileMapping);
-            // NOTE: For simplicity, one file corresponds to one import task
-            LoadMapping mapping = this.buildLoadMapping(connection, fileMapping,
-                                                        client);
-            this.bindMappingToOptions(options, mapping, fileMapping.getPath());
-            return new LoadTask(options, connection, fileMapping);
+            // One file corresponds to one import task.
+            String parentDir = new File(fileMapping.getPath()).getParentFile().getAbsolutePath();
+            options.file = Paths.get(parentDir, Constant.MAPPING_FILE_NAME).toString();
+            LoadTask task = new LoadTask(options, connection, fileMapping,
+                                         () -> this.buildLoadMapping(connection, fileMapping, client));
+            log.info("Stored import mapping at {}", options.file);
+            return task;
         } catch (Exception e) {
             Throwable rootCause = Ex.rootCause(e);
             throw new ExternalException("load.build-task.failed", rootCause);
         }
-    }
-
-    private void bindMappingToOptions(LoadOptions options, LoadMapping mapping,
-                                      String fileMappingPath) {
-        String parentDir = new File(fileMappingPath).getParentFile()
-                                                    .getAbsolutePath();
-        String mappingPath = Paths.get(parentDir, Constant.MAPPING_FILE_NAME)
-                                  .toString();
-        MappingUtil.write(mapping, mappingPath);
-        log.info("Convert mapping file successfuly, stored at {}", mappingPath);
-        // NOTE: HugeGraphLoader need specified mapping file(on disk)
-        options.file = mappingPath;
     }
 
     private LoadOptions buildLoadOptions(GraphConnection connection,

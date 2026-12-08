@@ -22,6 +22,7 @@ import java.util.Date;
 import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 import org.apache.hugegraph.annotation.MergeProperty;
 import org.apache.hugegraph.entity.GraphConnection;
@@ -31,6 +32,7 @@ import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
+import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.util.Ex;
 import org.apache.hugegraph.util.HubbleUtil;
 import org.apache.hugegraph.util.SerializeUtil;
@@ -170,6 +172,11 @@ public class LoadTask implements Runnable {
 
     public LoadTask(LoadOptions options, GraphConnection connection,
                     FileMapping mapping) {
+        this(options, connection, mapping, null);
+    }
+
+    public LoadTask(LoadOptions options, GraphConnection connection,
+                    FileMapping mapping, Supplier<LoadMapping> buildMapping) {
         this.finished = false;
         this.id = null;
         this.connId = connection.getId();
@@ -190,7 +197,8 @@ public class LoadTask implements Runnable {
         this.currDuration = 0L;
         this.createTime = HubbleUtil.nowDate();
 
-        this.loader = new HugeGraphLoader(this.options, false);
+        this.loader = buildMapping == null ? new HugeGraphLoader(this.options, false) :
+                      HugeGraphLoader.withPublishedMapping(this.options, buildMapping, false);
     }
 
     @Override

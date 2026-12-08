@@ -38,6 +38,8 @@ public class SingleInsertTask extends InsertTask {
 
     private static final Logger LOG = Log.logger(TaskManager.class);
 
+    private boolean fullySucceeded = true;
+
     public SingleInsertTask(LoadContext context, InputStruct struct,
                             ElementMapping mapping, List<Record> batch) {
         super(context, struct, mapping, batch);
@@ -54,6 +56,7 @@ public class SingleInsertTask extends InsertTask {
                 }
                 this.increaseLoadSuccess();
             } catch (Exception e) {
+                this.fullySucceeded = false;
                 this.metrics().increaseInsertFailure(this.mapping);
                 InsertException ie = new InsertException(record.rawLine(), e);
                 this.handleInsertFailure(ie);
@@ -61,6 +64,10 @@ public class SingleInsertTask extends InsertTask {
         }
         Printer.printProgress(this.context, this.type(),
                               SINGLE_PRINT_FREQ, this.batch.size());
+    }
+
+    boolean fullySucceeded() {
+        return this.fullySucceeded;
     }
 
     private void handleInsertFailure(InsertException e) {

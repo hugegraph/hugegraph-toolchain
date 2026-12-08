@@ -19,9 +19,12 @@ package org.apache.hugegraph.loader.reader.file;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.NoSuchElementException;
 
 import org.apache.hugegraph.util.Log;
@@ -49,6 +52,8 @@ public abstract class FileReader extends AbstractReader {
     private Readable readable;
     private FileLineFetcher fetcher;
     private Line nextLine;
+    private boolean readableExhausted;
+    private boolean guardedIncremental;
     private String readableName;
     public FileReader(FileSource source) {
         this.source = source;
@@ -85,6 +90,10 @@ public abstract class FileReader extends AbstractReader {
 
     @Override
     public List<InputReader> split() {
+        return this.split(false);
+    }
+
+    protected List<InputReader> split(boolean preserveExcludedSlots) {
         List<Readable> readableList;
         try {
             readableList = this.scanReadables();
@@ -102,19 +111,32 @@ public abstract class FileReader extends AbstractReader {
             return  new ArrayList<>();
         }
 
-        this.fetcher = this.createLineFetcher();
-        this.fetcher.readHeaderIfNeeded(readableList);
+        List<Readable> inputFiles = readableList.stream().filter(this::isDataFile).toList();
+        if (!inputFiles.isEmpty()) {
+            this.fetcher = this.createLineFetcher();
+            this.fetcher.readHeaderIfNeeded(inputFiles);
+        }
 
-        this.readables = readableList.iterator();
+        Set<Readable> dataSlots = preserveExcludedSlots ? new HashSet<>(inputFiles) : Collections.emptySet();
+        this.readables = (preserveExcludedSlots ? readableList : inputFiles).iterator();
         List<InputReader> readers = new ArrayList<>();
         while (this.readables.hasNext()) {
             Readable readable = this.readables.next();
+            if (preserveExcludedSlots && !dataSlots.contains(readable)) {
+                // Keep historical file range indices, but never open the artifact.
+                readers.add(null);
+                continue;
+            }
             LOG.debug("try to create reader for {}", readable.name());
             FileReader fileReader = this.newFileReader(this.source, readable);
             fileReader.fetcher = fileReader.createLineFetcher();
             readers.add(fileReader);
         }
         return readers;
+    }
+
+    protected boolean isDataFile(Readable readable) {
+        return true;
     }
 
     protected abstract FileReader newFileReader(InputSource source,
@@ -124,15 +146,31 @@ public abstract class FileReader extends AbstractReader {
 
     protected abstract FileLineFetcher createLineFetcher();
 
+    protected void prepareSingleReadable(Readable readable, FileLineFetcher fetcher) {
+        this.readables(List.of(readable).iterator());
+        this.fetcher = fetcher;
+    }
+
     @Override
     public void init(LoadContext context, InputStruct struct)
             throws InitException {
+        this.guardedIncremental = context.guardedIncremental();
         this.progress(context, struct);
     }
 
     @Override
     public void confirmOffset() {
         this.newProgress.confirmOffset();
+    }
+
+    /**
+     * Checks for EOF or trailing ignored lines before closing this reader.
+     * This terminal probe may consume the underlying stream without advancing the checkpoint.
+     * Returns false if the bounded probe cannot establish EOF.
+     */
+    public boolean atEndOfReadable() {
+        return this.readable != null && this.nextLine == null &&
+               (this.readableExhausted || this.fetcher != null && this.fetcher.atEndOfStream(this.readable.name()));
     }
 
     @Override
@@ -183,6 +221,7 @@ public abstract class FileReader extends AbstractReader {
         Line line;
         try {
             while ((line = this.fetcher.fetch()) == null) {
+                this.readableExhausted = true;
                 // The current file is read at the end, ready to read next one
                 this.fetcher.closeReader();
                 if (!this.openNextReadable()) {
@@ -226,6 +265,7 @@ public abstract class FileReader extends AbstractReader {
     private boolean moveToNextReadable() {
         boolean hasNext = this.readables.hasNext();
         if (hasNext) {
+            this.readableExhausted = false;
             this.readable = this.readables.next();
             this.readableName = this.readable.name();
         }
@@ -247,10 +287,13 @@ public abstract class FileReader extends AbstractReader {
             // The file has been loaded half before and it is not changed
             this.newProgress.addLoadingItem(readable.name(), loading);
             return LoadStatus.LOADED_HALF;
-        } else {
-            this.newProgress.addLoadingItem(readable.name(), input);
-            return LoadStatus.NOT_LOADED;
         }
+        if (this.guardedIncremental && (this.oldProgress.loadedItem(readable.name()) != null ||
+                                        this.oldProgress.loadingItem(readable.name()) != null)) {
+            throw new LoadException("CSV source '%s' changed after checkpoint validation", readable.name());
+        }
+        this.newProgress.addLoadingItem(readable.name(), input);
+        return LoadStatus.NOT_LOADED;
     }
 
     private enum LoadStatus {

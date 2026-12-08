@@ -141,7 +141,7 @@ public class HugeGraphSparkLoader implements Serializable {
         checkLoadOptions(this.loadOptions);
         LoadMapping mapping = LoadMapping.of(this.loadOptions.file);
         List<InputStruct> structs = mapping.structs();
-        checkHeaders(structs);
+        checkInputs(structs);
         SparkConf conf = new SparkConf();
         boolean sinkType = this.loadOptions.sinkType;
         //if (!sinkType) {
@@ -199,13 +199,17 @@ public class HugeGraphSparkLoader implements Serializable {
     }
 
     static void checkLoadOptions(LoadOptions options) {
+        if (options.migrateLegacyCsvCheckpoint) {
+            throw new LoadException("Spark does not support --migrate-legacy-csv-checkpoint true; " +
+                                    "use hugegraph-loader.sh for migration");
+        }
         if (options.incrementalMode || options.failureMode) {
             throw new LoadException("Spark does not support --incremental-mode or --failure-mode; " +
                                     "see docs/spark-java17.md");
         }
     }
 
-    static void checkHeaders(List<InputStruct> structs) {
+    static void checkInputs(List<InputStruct> structs) {
         for (InputStruct struct : structs) {
             switch (struct.input().type()) {
                 case FILE:
@@ -229,6 +233,9 @@ public class HugeGraphSparkLoader implements Serializable {
                                                 "be true); see docs/spark-java17.md",
                                                 source.format(), source.path());
                     }
+                    break;
+                case JDBC:
+                    ((JDBCSource) struct.input()).requireUnfilteredTable("Spark");
                     break;
                 default:
                     break;
@@ -429,13 +436,13 @@ public class HugeGraphSparkLoader implements Serializable {
             LoadOptions options = JsonUtil.fromJson(this.optionsJson, LoadOptions.class);
             InputStruct struct = JsonUtil.fromJson(this.structJson, InputStruct.class);
             Map<ElementBuilder, List<GraphElement>> builders = new HashMap<>();
-            LoadContext context = new LoadContext(options);
+            LoadContext context = LoadContext.forNonResumableImport(options);
             try {
                 initPartition(context, struct, builders);
                 rows.forEachRemaining(row -> loadRow(struct, row, context, builders,
                                                      options.checkVertex));
             } finally {
-                context.close();
+                context.close(false);
             }
         }
     }

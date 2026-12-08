@@ -40,7 +40,7 @@ public class JDBCFetcher extends Fetcher {
     private ResultSet result = null;
 
     public JDBCFetcher(JDBCSource source) throws SQLException {
-        super(source);
+        super(source.requireTableImport());
     }
 
     @Override

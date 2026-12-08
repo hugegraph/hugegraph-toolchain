@@ -26,6 +26,7 @@ import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.util.DateUtil;
 import org.apache.hugegraph.loader.util.HugeClientHolder;
+import org.apache.hugegraph.loader.util.LoadUtil;
 import org.slf4j.Logger;
 
 import lombok.SneakyThrows;
@@ -63,6 +64,12 @@ public final class LoadContext implements Cloneable {
     private volatile boolean noError;
     private volatile Throwable failure;
     private final LoadOptions options;
+    private final String ownedProgressDirectory;
+    private final boolean progressDirectoryManaged;
+    private final boolean guardedIncremental;
+    private final boolean durableCheckpoint;
+    private final boolean checkpointDisabled;
+    private volatile boolean progressSaved;
     private final LoadSummary summary;
     // The old progress just used to read
     private final LoadProgress oldProgress;
@@ -80,6 +87,22 @@ public final class LoadContext implements Cloneable {
         this(options, null);
     }
 
+    public LoadContext(LoadOptions options, String guardedBinding) {
+        this(options, null, guardedBinding, null, false, false, false);
+    }
+
+    public static LoadContext forNonResumableImport(LoadOptions options) {
+        return new LoadContext(options, null, null, null, false, false, true);
+    }
+
+    public static LoadContext forLoader(LoadOptions options, String guardedBinding,
+                                        String ownedProgressDirectory, boolean durableCheckpoint) {
+        if (ownedProgressDirectory == null && (guardedBinding != null || options.incrementalMode)) {
+            throw new LoadException("Loader has no progress directory");
+        }
+        return new LoadContext(options, null, guardedBinding, ownedProgressDirectory, true, durableCheckpoint, false);
+    }
+
     /**
      * Create a file parser context without creating server clients.
      * Supply a complete schema cache with no server client, such as one parsed from JSON.
@@ -87,21 +110,43 @@ public final class LoadContext implements Cloneable {
      */
     public static LoadContext forOffline(LoadOptions options, SchemaCache schemaCache) {
         return new LoadContext(Objects.requireNonNull(options, "options"),
-                               Objects.requireNonNull(schemaCache, "schemaCache"));
+                               Objects.requireNonNull(schemaCache, "schemaCache"), null, null, false, false, false);
     }
 
     @SneakyThrows
-    private LoadContext(LoadOptions options, SchemaCache schemaCache) {
+    private LoadContext(LoadOptions options, SchemaCache schemaCache,
+                        String guardedBinding, String ownedProgressDirectory,
+                        boolean progressDirectoryManaged, boolean durableCheckpoint, boolean checkpointDisabled) {
+        boolean guardedIncremental = guardedBinding != null;
         this.timestamp = DateUtil.now("yyyyMMdd-HHmmss");
         this.closed = false;
         this.stopReason = null;
         this.noError = true;
         this.options = options;
+        this.ownedProgressDirectory = ownedProgressDirectory;
+        this.progressDirectoryManaged = progressDirectoryManaged;
+        this.guardedIncremental = guardedIncremental;
+        this.durableCheckpoint = guardedIncremental || durableCheckpoint;
+        this.checkpointDisabled = checkpointDisabled;
         this.summary = new LoadSummary();
-        this.oldProgress = LoadProgress.parse(options);
-        this.newProgress = new LoadProgress();
+        if (this.checkpointDisabled) {
+            this.oldProgress = new LoadProgress();
+        } else if (schemaCache != null) {
+            this.oldProgress = LoadProgress.parse(options);
+        } else if (progressDirectoryManaged && ownedProgressDirectory == null) {
+            this.oldProgress = new LoadProgress();
+        } else {
+            this.oldProgress = LoadProgress.parseForLoad(options, guardedBinding, ownedProgressDirectory);
+        }
+        this.newProgress = guardedIncremental ? this.oldProgress.nextGuardedCheckpoint() : new LoadProgress();
         this.loggers = new ConcurrentHashMap<>();
-        this.client = schemaCache == null ? HugeClientHolder.create(options) : null;
+        if (schemaCache != null) {
+            this.client = null;
+        } else if (guardedIncremental) {
+            this.client = HugeClientHolder.createGuarded(options);
+        } else {
+            this.client = HugeClientHolder.create(options);
+        }
         if (this.client != null && this.options.direct) {
             // options implements ShallowClone
             LoadOptions indirectOptions = (LoadOptions) options.clone();
@@ -140,6 +185,18 @@ public final class LoadContext implements Cloneable {
         return this.stopReason == StopReason.READ_LIMIT;
     }
 
+    public boolean guardedIncremental() {
+        return this.guardedIncremental;
+    }
+
+    public boolean durableCheckpoint() {
+        return this.durableCheckpoint;
+    }
+
+    public boolean progressSaved() {
+        return this.progressSaved;
+    }
+
     public boolean noError() {
         return this.noError;
     }
@@ -166,6 +223,16 @@ public final class LoadContext implements Cloneable {
         if (this.failure != null) {
             throw new LoadException("Loading failed without recoverable progress", this.failure);
         }
+    }
+
+    public String progressDirectory() {
+        if (!this.progressDirectoryManaged) {
+            return LoadUtil.getStructDirPrefix(this.options);
+        }
+        if (this.ownedProgressDirectory == null) {
+            throw new LoadException("Loader has no progress directory");
+        }
+        return this.ownedProgressDirectory;
     }
 
     public LoadOptions options() {
@@ -327,9 +394,14 @@ public final class LoadContext implements Cloneable {
             this.throwIfFailed();
             this.newProgress.plusVertexLoaded(this.summary.vertexLoaded());
             this.newProgress.plusEdgeLoaded(this.summary.edgeLoaded());
-            if (this.client != null && saveProgress) {
+            boolean clean = this.noError() && this.summary.totalReadFailures() == 0 &&
+                            this.summary.totalParseFailures() == 0 &&
+                            this.summary.totalInsertFailures() == 0;
+            boolean saveCheckpoint = saveProgress && !this.checkpointDisabled && (!this.durableCheckpoint || clean);
+            if (this.client != null && saveCheckpoint) {
                 try {
                     this.newProgress.write(this);
+                    this.progressSaved = true;
                 } catch (IOException e) {
                     this.occurredError();
                     throw new LoadException("Failed to write load progress", e);

@@ -100,9 +100,12 @@ public class LoadMapping implements Checkable {
     }
 
     public List<InputStruct> structsForFailure(LoadOptions options) {
+        return this.structsForFailure(LoadUtil.getStructDirPrefix(options));
+    }
+
+    public List<InputStruct> structsForFailure(String progressDirectory) {
         List<InputStruct> targetStructs = new ArrayList<>();
-        String dir = LoadUtil.getStructDirPrefix(options);
-        String path = Paths.get(dir, Constants.FAILURE_DATA).toString();
+        String path = Paths.get(progressDirectory, Constants.FAILURE_DATA).toString();
         File pathDir = FileUtils.getFile(path);
         // It means no failure data if the path directory does not exist
         if (!pathDir.exists()) {

@@ -141,7 +141,8 @@ public final class TaskManager {
             while (this.submissions != 0) {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) {
-                    LoadException failure = new LoadException("Batch submitters did not finish within shutdown timeout");
+                    LoadException failure =
+                            new LoadException("Batch submitters did not finish within shutdown timeout");
                     this.context.failLoading(failure);
                     throw failure;
                 }
@@ -217,6 +218,18 @@ public final class TaskManager {
 
     public void submitBatch(InputStruct struct, ElementMapping mapping,
                             List<Record> batch) {
+        this.submitBatch(struct, mapping, batch, null);
+    }
+
+    public CompletableFuture<Boolean> submitAcknowledgedBatch(InputStruct struct, ElementMapping mapping,
+                                                               List<Record> batch) {
+        CompletableFuture<Boolean> completion = new CompletableFuture<>();
+        this.submitBatch(struct, mapping, batch, completion);
+        return completion;
+    }
+
+    private void submitBatch(InputStruct struct, ElementMapping mapping, List<Record> batch,
+                             CompletableFuture<Boolean> completion) {
         synchronized (this) {
             if (!this.accepting) {
                 LoadException failure = new LoadException("Cannot submit batch after insert tasks shutdown");
@@ -226,7 +239,7 @@ public final class TaskManager {
             this.submissions++;
         }
         try {
-            this.submitBatchInternal(struct, mapping, batch);
+            this.submitBatchInternal(struct, mapping, batch, completion);
         } finally {
             synchronized (this) {
                 this.submissions--;
@@ -235,8 +248,8 @@ public final class TaskManager {
         }
     }
 
-    private void submitBatchInternal(InputStruct struct, ElementMapping mapping,
-                                     List<Record> batch) {
+    private void submitBatchInternal(InputStruct struct, ElementMapping mapping, List<Record> batch,
+                                     CompletableFuture<Boolean> completion) {
         long start = System.currentTimeMillis();
         this.checkAcceptingBatches();
         try {
@@ -261,6 +274,7 @@ public final class TaskManager {
                 }
             } finally {
                 this.batchSemaphore.release();
+                complete(completion, false);
             }
             return;
         }
@@ -269,14 +283,17 @@ public final class TaskManager {
         InsertFuture task = new InsertFuture(new BatchInsertTask(this.context, struct, mapping, batch));
         task.whenComplete((r, e) -> {
             boolean singleSubmitted = false;
+            boolean callbackSucceeded = true;
+            CompletableFuture<Boolean> fallback = null;
             try {
                 if (e != null) {
                     if (e instanceof CancellationException) {
                         this.context.failLoading(e);
-                    } else if (this.options.batchFailureFallback) {
+                    } else if (this.options.batchFailureFallback && !this.context.guardedIncremental()) {
                         LOG.warn("Batch insert {} error, try single insert", mapping.type(), e);
                         singleSubmitted = true;
-                        this.submitInSingle(struct, mapping, batch);
+                        fallback = completion == null ? null : new CompletableFuture<>();
+                        this.submitInSingle(struct, mapping, batch, fallback);
                     } else {
                         this.context.occurredError();
                         this.context.stopLoading();
@@ -287,6 +304,7 @@ public final class TaskManager {
                     }
                 }
             } catch (Throwable failure) {
+                callbackSucceeded = false;
                 this.context.failLoading(failure);
             } finally {
                 try {
@@ -296,9 +314,16 @@ public final class TaskManager {
                     this.context.summary().addTimeRange(mapping.type(), start,
                                                         System.currentTimeMillis());
                 } catch (Throwable failure) {
+                    callbackSucceeded = false;
                     this.context.failLoading(failure);
                 } finally {
                     this.batchSemaphore.release();
+                    if (callbackSucceeded && fallback != null) {
+                        fallback.whenComplete((success, failure) ->
+                                complete(completion, failure == null && Boolean.TRUE.equals(success)));
+                    } else {
+                        complete(completion, callbackSucceeded && e == null);
+                    }
                 }
             }
         });
@@ -327,8 +352,8 @@ public final class TaskManager {
         }
     }
 
-    private void submitInSingle(InputStruct struct, ElementMapping mapping,
-                                List<Record> batch) {
+    private void submitInSingle(InputStruct struct, ElementMapping mapping, List<Record> batch,
+                                CompletableFuture<Boolean> completion) {
         long start = System.currentTimeMillis();
         try {
             this.singleSemaphore.acquire();
@@ -339,8 +364,10 @@ public final class TaskManager {
                                     "batch in single mode", e, mapping.type());
         }
         LoadSummary summary = this.context.summary();
-        InsertFuture task = new InsertFuture(new SingleInsertTask(this.context, struct, mapping, batch));
+        SingleInsertTask insert = new SingleInsertTask(this.context, struct, mapping, batch);
+        InsertFuture task = new InsertFuture(insert);
         task.whenComplete((r, e) -> {
+            boolean callbackSucceeded = true;
             try {
                 if (e != null) {
                     this.context.failLoading(e);
@@ -351,13 +378,21 @@ public final class TaskManager {
                     this.context.summary().addTimeRange(mapping.type(), start,
                                                         System.currentTimeMillis());
                 } catch (Throwable failure) {
+                    callbackSucceeded = false;
                     this.context.failLoading(failure);
                 } finally {
                     this.singleSemaphore.release();
+                    complete(completion, callbackSucceeded && e == null && insert.fullySucceeded());
                 }
             }
         });
         this.execute(task, this.singleService);
+    }
+
+    private static void complete(CompletableFuture<Boolean> completion, boolean succeeded) {
+        if (completion != null) {
+            completion.complete(succeeded);
+        }
     }
 
     private void execute(InsertFuture task, ExecutorService service) {

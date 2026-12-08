@@ -23,6 +23,7 @@ import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hive.ql.io.orc.OrcFile;
 import org.apache.hadoop.hive.ql.io.orc.Reader;
@@ -43,6 +44,7 @@ public class OrcFileLineFetcher extends FileLineFetcher {
     private static final Logger LOG = Log.logger(OrcFileLineFetcher.class);
 
     private final Configuration conf;
+    private final FileSystem fileSystem;
 
     private Reader reader;
     private RecordReader recordReader;
@@ -54,8 +56,13 @@ public class OrcFileLineFetcher extends FileLineFetcher {
     }
 
     public OrcFileLineFetcher(FileSource source, Configuration conf) {
+        this(source, conf, null);
+    }
+
+    public OrcFileLineFetcher(FileSource source, Configuration conf, FileSystem fileSystem) {
         super(source);
         this.conf = conf;
+        this.fileSystem = fileSystem;
         this.reader = null;
         this.recordReader = null;
         this.inspector = null;
@@ -102,6 +109,9 @@ public class OrcFileLineFetcher extends FileLineFetcher {
         Path path = readable.path();
         try {
             OrcFile.ReaderOptions options = OrcFile.readerOptions(this.conf);
+            if (this.fileSystem != null) {
+                options.filesystem(this.fileSystem);
+            }
             this.reader = OrcFile.createReader(path, options);
             this.recordReader = this.reader.rows();
             this.inspector = (StructObjectInspector) this.reader.getObjectInspector();

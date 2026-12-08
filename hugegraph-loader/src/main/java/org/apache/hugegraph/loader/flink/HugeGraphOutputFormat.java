@@ -93,6 +93,9 @@ public class HugeGraphOutputFormat<T> implements OutputFormat<T> {
     }
 
     static void validateOptions(LoadOptions options) {
+        E.checkArgument(!options.migrateLegacyCsvCheckpoint,
+                        "CDC does not support --migrate-legacy-csv-checkpoint true; " +
+                        "use hugegraph-loader.sh for migration");
         E.checkArgument(!options.dryRun, "CDC does not support --dry-run true");
         E.checkArgument(!options.usePrefilter, "CDC does not support --use-prefilter true");
     }

@@ -30,9 +30,13 @@ import java.util.zip.CheckedInputStream;
 import org.apache.commons.io.FileUtils;
 import org.apache.hadoop.fs.Path;
 
+import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.InputItemProgress;
+import org.apache.hugegraph.loader.progress.IncrementalRunGuard;
+import org.apache.hugegraph.loader.progress.LoadProgress;
+import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.loader.reader.Readable;
 import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.file.Compression;
@@ -42,15 +46,50 @@ import com.google.common.collect.ImmutableSet;
 
 public class LocalFileReader extends FileReader {
 
+    private final boolean sharesProgressDirectory;
+    private final boolean preserveProgressSlots;
+    private java.nio.file.Path splitPath;
+
     public LocalFileReader(FileSource source) {
+        this(source, false, false);
+    }
+
+    public LocalFileReader(FileSource source, boolean sharesProgressDirectory, boolean preserveProgressSlots) {
         super(source);
+        this.sharesProgressDirectory = sharesProgressDirectory;
+        this.preserveProgressSlots = preserveProgressSlots;
+    }
+
+    @Override
+    public List<InputReader> split() {
+        return super.split(this.preserveProgressSlots);
+    }
+
+    @Override
+    protected boolean isDataFile(Readable readable) {
+        if (!this.sharesProgressDirectory) {
+            return true;
+        }
+        File file = ((LocalFile) readable).file();
+        return !IncrementalRunGuard.isMarker(file.toPath()) && !LoadProgress.isGeneratedCheckpoint(file) &&
+               !(Constants.FAILURE_DATA.equals(file.getName()) && file.isDirectory());
     }
 
     @Override
     public FileReader newFileReader(InputSource source, Readable readable) {
         LocalFileReader reader = new LocalFileReader((FileSource) source);
         reader.readables(ImmutableSet.of(readable).iterator());
+        reader.splitPath = ((LocalFile) readable).file().toPath();
         return reader;
+    }
+
+    public java.nio.file.Path splitPath() {
+        return this.splitPath;
+    }
+
+    public List<java.nio.file.Path> checkpointFiles() throws IOException {
+        return this.scanReadables().stream().filter(this::isDataFile)
+                   .map(file -> ((LocalFile) file).file().toPath()).toList();
     }
 
     @Override
@@ -74,6 +113,10 @@ public class LocalFileReader extends FileReader {
                                         "path '%s'", file);
             }
             for (File subFile : subFiles) {
+                if (this.sharesProgressDirectory && LoadProgress.isStagingDirectory(subFile.toPath())) {
+                    // The new internal directory never occupies a file range slot.
+                    continue;
+                }
                 if (filter.reserved(subFile.getName())) {
                     files.add(new LocalFile(subFile));
                 }
