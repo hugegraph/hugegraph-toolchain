@@ -199,6 +199,10 @@ public class HugeGraphSparkLoader implements Serializable {
     }
 
     static void checkLoadOptions(LoadOptions options) {
+        if (options.migrateLegacyCsvCheckpoint) {
+            throw new LoadException("Spark does not support --migrate-legacy-csv-checkpoint true; " +
+                                    "use hugegraph-loader.sh for migration");
+        }
         if (options.incrementalMode || options.failureMode) {
             throw new LoadException("Spark does not support --incremental-mode or --failure-mode; " +
                                     "see docs/spark-java17.md");

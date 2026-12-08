@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 
 import org.apache.hugegraph.loader.executor.LoadOptions;
+import org.apache.hugegraph.loader.flink.HugeGraphFlinkCDCLoader;
 import org.apache.hugegraph.loader.flink.HugeGraphOutputFormat;
 import org.apache.hugegraph.loader.flink.HugeGraphSink;
 import org.apache.hugegraph.loader.mapping.InputStruct;
@@ -72,6 +73,20 @@ public class FlinkSinkSerializationTest {
             Assert.assertEquals(JsonUtil.toJson(struct), JsonUtil.toJson(restoredStruct));
             Assert.assertNull(field(restoredFormat, "loadContext"));
             Assert.assertNull(field(restoredFormat, "builders"));
+        } finally {
+            Files.deleteIfExists(mapping);
+        }
+    }
+
+    @Test
+    public void testCsvMigrationRejectedBeforeStartingCdc() throws Exception {
+        Path mapping = Files.createTempFile("flink-migration", ".json");
+        try {
+            String[] args = {"--file", mapping.toString(), "--graph", "fixture",
+                             "--migrate-legacy-csv-checkpoint", "true"};
+            Throwable failure = Assert.assertThrows(IllegalArgumentException.class,
+                    () -> new HugeGraphFlinkCDCLoader(args));
+            Assert.assertTrue(failure.getMessage().contains("--migrate-legacy-csv-checkpoint"));
         } finally {
             Files.deleteIfExists(mapping);
         }

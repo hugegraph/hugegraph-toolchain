@@ -197,6 +197,20 @@ public class SparkRowTest {
         }
     }
 
+    @Test
+    public void testCsvMigrationRejectedBeforeMappingOrSpark() throws Exception {
+        LoadOptions options = new LoadOptions();
+        options.migrateLegacyCsvCheckpoint = true;
+        HugeGraphSparkLoader loader = allocate(HugeGraphSparkLoader.class);
+        set(loader, "loadOptions", options);
+        try {
+            loader.load();
+            Assert.fail("Expected Spark to reject CSV migration");
+        } catch (LoadException failure) {
+            Assert.assertTrue(failure.getMessage().contains("--migrate-legacy-csv-checkpoint"));
+        }
+    }
+
     private static void assertHeaderRejectedBeforeInitialization(String type, String format,
                                                                  String header) throws Exception {
         // The valid first mapping must not submit any partition before the second is checked.
