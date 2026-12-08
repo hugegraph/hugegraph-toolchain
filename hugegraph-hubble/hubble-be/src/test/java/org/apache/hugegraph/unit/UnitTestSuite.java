@@ -125,6 +125,7 @@ import org.junit.runners.Suite;
     LoadTaskCheckpointTest.class,
     LoaderScopeControllerTest.class,
     LoginAttemptGuardTest.class,
+    org.apache.hugegraph.service.op.ESExportTest.class,
     org.apache.hugegraph.controller.op.LogControllerTest.class,
     OltpAlgoControllerTest.class,
     OltpAlgoServiceTest.class,
