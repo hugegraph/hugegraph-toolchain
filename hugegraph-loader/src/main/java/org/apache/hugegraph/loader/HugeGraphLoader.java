@@ -1128,6 +1128,16 @@ public final class HugeGraphLoader {
 
     private void cleanupEmptyProgress(boolean keepPartialProgress) {
         Map<String, InputProgress> inputProgressMap = this.context.newProgress().inputProgress();
+        for (InputStruct struct : this.mapping.structs()) {
+            if (struct.input() instanceof FileSource source &&
+                (source.compression() == Compression.ORC || source.compression() == Compression.PARQUET)) {
+                InputProgress progress = inputProgressMap.get(struct.id());
+                if (progress != null) {
+                    // Columnar readers on this path cannot resume a saved row offset.
+                    progress.loadingItems().clear();
+                }
+            }
+        }
         inputProgressMap.values().removeIf(progress -> progress.loadedItems().isEmpty() &&
                                                        (!keepPartialProgress || progress.loadingItems().isEmpty()));
     }

@@ -1029,21 +1029,29 @@ public class LoadContextTest {
     @Test
     public void testFiniteOrcDoesNotKeepPartialCheckpoint() throws Exception {
         Path source = this.folder.getRoot().toPath().resolve("people.orc");
+        writeOrcRows(source, List.of("a", "b", "c"));
+        this.assertColumnarCheckpointDiscarded(source, Compression.ORC);
+    }
+
+    private static void writeOrcRows(Path source, List<String> ids) throws IOException {
         OrcFile.WriterOptions writerOptions = OrcFile.writerOptions(new Configuration())
                 .inspector(TypeInfoUtils.getStandardJavaObjectInspectorFromTypeInfo(
                         TypeInfoUtils.getTypeInfoFromTypeString("struct<id:string>")));
         try (Writer writer = OrcFile.createWriter(new org.apache.hadoop.fs.Path(source.toUri()), writerOptions)) {
-            for (String id : List.of("a", "b", "c")) {
+            for (String id : ids) {
                 writer.addRow(List.of(id));
             }
         }
-
-        this.assertColumnarCheckpointDiscarded(source, Compression.ORC);
     }
 
     @Test
     public void testFiniteParquetDoesNotKeepPartialCheckpoint() throws Exception {
         Path source = this.folder.getRoot().toPath().resolve("people.parquet");
+        writeParquetRows(source, List.of("a", "b", "c"));
+        this.assertColumnarCheckpointDiscarded(source, Compression.PARQUET);
+    }
+
+    private static void writeParquetRows(Path source, List<String> ids) throws IOException {
         Configuration conf = new Configuration();
         conf.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");
         MessageType schema = MessageTypeParser.parseMessageType("message person { required binary id (UTF8); }");
@@ -1051,12 +1059,46 @@ public class LoadContextTest {
         try (ParquetWriter<Group> writer = ExampleParquetWriter
                 .builder(new org.apache.hadoop.fs.Path(source.toUri()))
                 .withConf(conf).withType(schema).withCompressionCodec(CompressionCodecName.SNAPPY).build()) {
-            for (String id : List.of("a", "b", "c")) {
+            for (String id : ids) {
                 writer.write(rows.newGroup().append("id", id));
             }
         }
+    }
 
-        this.assertColumnarCheckpointDiscarded(source, Compression.PARQUET);
+    @Test
+    public void testFiniteOrcDirectoryRetainsOnlyCompletedFiles() throws Exception {
+        Path source = this.folder.newFolder("orc-files").toPath();
+        writeOrcRows(source.resolve("first.orc"), List.of("a"));
+        writeOrcRows(source.resolve("second.orc"), List.of("b", "c", "d"));
+        this.assertColumnarDirectoryResumes(source, Compression.ORC, "first.orc");
+    }
+
+    @Test
+    public void testFiniteParquetDirectoryRetainsOnlyCompletedFiles() throws Exception {
+        Path source = this.folder.newFolder("parquet-files").toPath();
+        writeParquetRows(source.resolve("first.parquet"), List.of("a"));
+        writeParquetRows(source.resolve("second.parquet"), List.of("b", "c", "d"));
+        this.assertColumnarDirectoryResumes(source, Compression.PARQUET, "first.parquet");
+    }
+
+    private void assertColumnarDirectoryResumes(Path source, Compression compression, String completed)
+                                                throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.folder.newFile("columnar.json").toPath();
+            writePersonFileMapping(mapping, source, compression);
+            LoadOptions options = finiteFileOptions(server, mapping);
+
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            InputProgress checkpoint = LoadProgress.parse(options).get("people");
+            Assert.assertNotNull(checkpoint);
+            Assert.assertEquals(Set.of(completed), checkpoint.loadedItems().keySet());
+
+            options.maxReadLines = -1;
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a", "b", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
+            Assert.assertTrue(checkpoint.loadingItems().isEmpty());
+        }
     }
 
     private void assertColumnarCheckpointDiscarded(Path source, Compression compression) throws Exception {
@@ -1077,10 +1119,17 @@ public class LoadContextTest {
 
     private static void writePersonFileMapping(Path mapping, Path source, Compression compression)
                                                throws IOException {
+        Map<String, Object> input = new HashMap<>();
+        input.put("type", "FILE");
+        input.put("path", source.toString());
+        input.put("format", "CSV");
+        input.put("compression", compression.name());
+        if (compression == Compression.ORC || compression == Compression.PARQUET) {
+            input.put("file_filter", Map.of("extensions", List.of(compression.string())));
+        }
         Files.writeString(mapping, JsonUtil.toJson(Map.of(
                 "version", "2.0", "structs", List.of(Map.of(
-                        "id", "people", "input", Map.of("type", "FILE", "path", source.toString(),
-                                                       "format", "CSV", "compression", compression.name()),
+                        "id", "people", "input", input,
                         "vertices", List.of(Map.of("label", "person", "id", "id")))))));
     }
 
