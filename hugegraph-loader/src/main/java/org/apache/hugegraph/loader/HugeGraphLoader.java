@@ -769,13 +769,12 @@ public final class HugeGraphLoader {
                 tasks.ensureCapacity(tasks.size() + readerList.size());
                 int seq = 0;
                 for (InputReader r : readerList) {
-                    if (curFile >= this.context.options().startFile &&
-                        (this.context.options().endFile == -1 ||
-                         curFile < this.context.options().endFile)) {
-                        if (r == null && struct.input().type() == SourceType.FILE) {
-                            throw new LoadException("File range includes Loader progress at position %s. " +
-                                                    "Check the range or use a file filter.", curFile);
-                        }
+                    boolean beforeRangeEnd = this.options.endFile == -1 || curFile < this.options.endFile;
+                    if (beforeRangeEnd && r == null && struct.input().type() == SourceType.FILE) {
+                        throw new LoadException("File range includes Loader progress at position %s or selects " +
+                                                "files after it. Check the range or use a file filter.", curFile);
+                    }
+                    if (beforeRangeEnd && curFile >= this.options.startFile) {
                         // Load data from current input mapping
                         tasks.add(new InputTaskItem(struct, r, seq, curIndex));
                     } else {

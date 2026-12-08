@@ -1573,6 +1573,52 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testCsvRangeRejectsCheckpointBeforeSelection() throws Exception {
+        Path source = this.folder.newFolder("csv-range-prefix").toPath();
+        Files.write(source.resolve("x.csv"), List.of("id", "x"));
+        Files.write(source.resolve("y.csv"), List.of("id", "y"));
+        Path mapping = this.folder.newFile("csv-range-prefix.json").toPath();
+        writePersonFileMapping(mapping, source, Compression.NONE);
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.startFile = 1;
+            options.endFile = 2;
+            this.loadFile(options);
+            Assert.assertEquals(List.of("y"), List.copyOf(server.submittedVertexIds));
+            int writes = server.modeWrites;
+
+            LoadException rejected = null;
+            try {
+                this.loadFile(options);
+            } catch (LoadException failure) {
+                rejected = failure;
+            }
+            Assert.assertEquals(List.of("y"), List.copyOf(server.submittedVertexIds));
+            Assert.assertNotNull("A checkpoint changed the requested range", rejected);
+            Assert.assertTrue(rejected.getMessage().contains("File range includes Loader progress"));
+            Assert.assertEquals(writes, server.modeWrites);
+            Assert.assertEquals(Set.of("y.csv"), LoadProgress.parse(options).get("people").loadedItems().keySet());
+        }
+    }
+
+    @Test
+    public void testCsvRangeCanResumeWithCheckpointAfterSelection() throws Exception {
+        Path source = this.folder.newFolder("csv-range-tail").toPath();
+        Files.write(source.resolve("first.csv"), List.of("id", "a"));
+        Files.write(source.resolve("second.csv"), List.of("id", "b"));
+        Path mapping = this.folder.newFile("csv-range-tail.json").toPath();
+        writePersonFileMapping(mapping, source, Compression.NONE);
+        try (ModeServer server = new ModeServer()) {
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.endFile = 1;
+            this.loadFile(options);
+            this.loadFile(options);
+            Assert.assertEquals(List.of("a"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Set.of("first.csv"), LoadProgress.parse(options).get("people").loadedItems().keySet());
+        }
+    }
+
+    @Test
     public void testCsvDefaultIgnoredTailDoesNotStallNextFile() throws Exception {
         this.assertIgnoredTailDoesNotStall(Compression.NONE, null, List.of("", "# comment", "// note"));
     }

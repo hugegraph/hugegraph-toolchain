@@ -124,8 +124,8 @@ before rerunning the load.
 
 When a local input directory also holds Loader progress, Loader excludes its generated
 checkpoints and failure journal directory from input. Explicit file ranges keep their
-existing positions. If a range includes progress output, adjust it or set an input file
-filter before resuming.
+existing positions. If progress output appears before the end of a range, adjust it or
+set an input file filter before resuming.
 
 #### Kafka offsets
 
