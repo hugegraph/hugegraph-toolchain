@@ -34,6 +34,7 @@ import java.util.stream.Stream;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.hadoop.security.SaslRpcServer;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.hugegraph.loader.exception.LoadException;
@@ -113,6 +114,51 @@ public class HDFSFileReaderTest {
         }
         Assert.assertEquals(1, headerReads.get());
         Assert.assertEquals(List.of("name"), List.of(source.header()));
+    }
+
+    @Test
+    public void testPlannedReadersShareOnlyTheirOwnedClient() throws Exception {
+        Configuration conf = new Configuration();
+        conf.set("fs.defaultFS", "file:///");
+        conf.setClass("fs.file.impl", TrackingLocalFileSystem.class, FileSystem.class);
+        Class<?> planType = Class.forName(HDFSFileReader.class.getName() + "$PlannedFiles");
+        Constructor<?> constructor = planType.getDeclaredConstructor(String.class, List.class);
+        constructor.setAccessible(true);
+        Method acquire = planType.getDeclaredMethod("acquire", Configuration.class);
+        acquire.setAccessible(true);
+        Method release = planType.getDeclaredMethod("release");
+        release.setAccessible(true);
+        Object first = constructor.newInstance(null, List.of());
+        Object second = constructor.newInstance(null, List.of());
+
+        TrackingLocalFileSystem primary = (TrackingLocalFileSystem) acquire.invoke(first, conf);
+        try {
+            Assert.assertSame(primary, acquire.invoke(first, conf));
+            release.invoke(first);
+            Assert.assertEquals(0, primary.closes);
+            TrackingLocalFileSystem independent = (TrackingLocalFileSystem) acquire.invoke(second, conf);
+            try {
+                Assert.assertNotSame(primary, independent);
+            } finally {
+                release.invoke(second);
+            }
+            Assert.assertEquals(1, independent.closes);
+            Assert.assertEquals(0, primary.closes);
+        } finally {
+            release.invoke(first);
+        }
+        Assert.assertEquals(1, primary.closes);
+    }
+
+    public static final class TrackingLocalFileSystem extends LocalFileSystem {
+
+        private int closes;
+
+        @Override
+        public void close() throws IOException {
+            this.closes++;
+            super.close();
+        }
     }
 
     @Test

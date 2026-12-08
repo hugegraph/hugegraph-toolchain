@@ -104,7 +104,7 @@ public class HDFSFileReader extends FileReader {
     private void openFileSystem() {
         try {
             this.enableKerberos(this.source());
-            this.hdfs = getFileSystem(this.conf);
+            this.hdfs = this.planned == null ? this.getFileSystem(this.conf) : this.planned.acquire(this.conf);
         } catch (IOException e) {
             throw new LoadException("Failed to create HDFS file system", e);
         }
@@ -205,11 +205,29 @@ public class HDFSFileReader extends FileReader {
 
         private final String root;
         private final List<Path> paths;
+        private FileSystem client;
+        private int readers;
         private boolean headerResolved;
 
         private PlannedFiles(String root, List<Path> paths) {
             this.root = root;
             this.paths = paths;
+        }
+
+        private synchronized FileSystem acquire(Configuration conf) throws IOException {
+            if (this.client == null) {
+                this.client = FileSystem.newInstance(conf);
+            }
+            this.readers++;
+            return this.client;
+        }
+
+        private synchronized void release() throws IOException {
+            if (--this.readers == 0) {
+                FileSystem closed = this.client;
+                this.client = null;
+                closed.close();
+            }
         }
 
         private synchronized void readHeader(FileSystem fs, FileLineFetcher fetcher) {
@@ -409,9 +427,22 @@ public class HDFSFileReader extends FileReader {
         return reader;
     }
 
+    @Override
     public void close() {
-        super.close();
-        //closeFileSystem(this.hdfs);
+        if (this.planned == null) {
+            super.close();
+        } else if (this.hdfs != null) {
+            try {
+                super.close();
+            } finally {
+                this.hdfs = null;
+                try {
+                    this.planned.release();
+                } catch (IOException e) {
+                    LOG.warn("Failed to close planned HDFS reader for {}", this.source(), e);
+                }
+            }
+        }
     }
 
     public void closeFileSystem(FileSystem fileSystem) {
@@ -505,10 +536,11 @@ public class HDFSFileReader extends FileReader {
 
     @Override
     protected FileLineFetcher createLineFetcher() {
+        FileSystem client = this.planned == null ? null : this.hdfs;
         if (Compression.ORC == this.source().compression()) {
-            return new OrcFileLineFetcher(this.source(), this.conf);
+            return new OrcFileLineFetcher(this.source(), this.conf, client);
         } else if (Compression.PARQUET == this.source().compression()) {
-            return new ParquetFileLineFetcher(this.source(), this.conf);
+            return new ParquetFileLineFetcher(this.source(), this.conf, client);
         } else {
             return new FileLineFetcher(this.source());
         }
