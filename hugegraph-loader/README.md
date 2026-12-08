@@ -138,6 +138,11 @@ consumer groups if they read the same Kafka cluster and topic. The startup check
 configured bootstrap addresses. Two disjoint broker lists or different address aliases can still
 refer to the same cluster.
 
+When a file range may exclude shared Kafka inputs, Loader checks the selected slots before writing
+to the graph. A Kerberos-enabled HDFS mapping in that range is listed in a separate JVM using its
+configured `core_site_path`, `hdfs_site_path`, and `kerberos_config`. If that listing needs additional
+Java security properties, supply them through `JAVA_TOOL_OPTIONS` so both JVMs receive them.
+
 #### Arguments from a file
 
 The launcher accepts JCommander's `@file` syntax. Put each option and its value on separate lines:

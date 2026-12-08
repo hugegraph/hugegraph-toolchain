@@ -74,6 +74,7 @@ import org.apache.hugegraph.loader.metrics.LoadMetrics;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.loader.reader.file.LocalFileReader;
+import org.apache.hugegraph.loader.reader.hdfs.HDFSFileReader;
 import org.apache.hugegraph.loader.reader.kafka.KafkaReader;
 import org.apache.hugegraph.loader.reader.kafka.KafkaReader.PolledWindow;
 import org.apache.hugegraph.loader.reader.line.Line;
@@ -763,9 +764,8 @@ public final class HugeGraphLoader {
                     return Collections.singletonList(null);
                 case HDFS:
                     HDFSSource hdfs = (HDFSSource) source;
-                    // Kerberos login and relogin are process-wide, including on a rejected load.
                     if (hdfs.kerberosConfig() != null && hdfs.kerberosConfig().enable()) {
-                        throw kafkaPhaseConflict();
+                        return HDFSFileReader.planSplits(hdfs);
                     }
                     break;
                 case FILE:

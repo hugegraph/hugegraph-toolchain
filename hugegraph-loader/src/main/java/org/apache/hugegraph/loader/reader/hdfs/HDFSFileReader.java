@@ -19,8 +19,13 @@ package org.apache.hugegraph.loader.reader.hdfs;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.security.PrivilegedExceptionAction;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -30,37 +35,42 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileChecksum;
 import org.apache.hadoop.fs.FileStatus;
-import org.apache.hadoop.fs.FileUtil;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.FileUtil;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.security.UserGroupInformation;
-
 import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
+import org.apache.hugegraph.loader.executor.LoadContext;
+import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.InputItemProgress;
-import org.apache.hugegraph.loader.source.file.Compression;
-import org.apache.hugegraph.loader.source.InputSource;
-import org.apache.hugegraph.loader.source.file.DirFilter;
-import org.apache.hugegraph.loader.source.file.FileFilter;
-import org.apache.hugegraph.loader.source.hdfs.HDFSSource;
-import org.apache.hugegraph.loader.source.hdfs.KerberosConfig;
-import org.slf4j.Logger;
-
+import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.loader.reader.Readable;
 import org.apache.hugegraph.loader.reader.file.FileLineFetcher;
 import org.apache.hugegraph.loader.reader.file.FileReader;
 import org.apache.hugegraph.loader.reader.file.OrcFileLineFetcher;
 import org.apache.hugegraph.loader.reader.file.ParquetFileLineFetcher;
+import org.apache.hugegraph.loader.source.InputSource;
+import org.apache.hugegraph.loader.source.file.Compression;
+import org.apache.hugegraph.loader.source.file.DirFilter;
+import org.apache.hugegraph.loader.source.file.FileFilter;
+import org.apache.hugegraph.loader.source.hdfs.HDFSSource;
+import org.apache.hugegraph.loader.source.hdfs.KerberosConfig;
+import org.apache.hugegraph.loader.util.JsonUtil;
 import org.apache.hugegraph.util.Log;
+import org.slf4j.Logger;
+
 import com.google.common.collect.ImmutableSet;
 
 public class HDFSFileReader extends FileReader {
 
     private static final Logger LOG = Log.logger(HDFSFileReader.class);
 
-    private final FileSystem hdfs;
+    private FileSystem hdfs;
     private final Configuration conf;
+    private final PlannedFiles planned;
+    private final int plannedIndex;
 
     /**
      * Only supports single cluster
@@ -68,20 +78,171 @@ public class HDFSFileReader extends FileReader {
     private static boolean hasLogin = false;
 
     public static final ScheduledExecutorService RELOGIN_EXECUTOR =
-            Executors.newSingleThreadScheduledExecutor();
+            Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "loader-kerberos-renewal");
+                thread.setDaemon(true);
+                return thread;
+            });
     private static boolean isCheckKerberos = false;
 
     public HDFSFileReader(HDFSSource source) {
+        this(source, loadConfiguration(source), null, null, -1);
+        this.openFileSystem();
+    }
+
+    private HDFSFileReader(HDFSSource source, Configuration conf, FileSystem hdfs, PlannedFiles planned, int index) {
         super(source);
-        this.conf = this.loadConfiguration();
+        this.conf = conf;
+        this.hdfs = hdfs;
+        this.planned = planned;
+        this.plannedIndex = index;
+    }
+
+    private void openFileSystem() {
         try {
-            this.enableKerberos(source);
+            this.enableKerberos(this.source());
             this.hdfs = getFileSystem(this.conf);
         } catch (IOException e) {
             throw new LoadException("Failed to create HDFS file system", e);
         }
-        //Path path = new Path(source.path());
-        //this.checkExist(path);
+    }
+
+    // Each mapping may specify its own JVM-wide Kerberos configuration.
+    public static List<InputReader> planSplits(HDFSSource source) {
+        try (ScanProcess scanProcess = new ScanProcess()) {
+            scanProcess.start(source);
+            if (!scanProcess.process.waitFor(2, TimeUnit.MINUTES)) {
+                throw new LoadException("Timed out scanning secured HDFS input '%s'", source.path());
+            }
+            if (scanProcess.process.exitValue() != 0) {
+                throw new LoadException("Failed to scan secured HDFS input '%s'", source.path());
+            }
+            Scan scan = JsonUtil.fromJson(Files.readString(scanProcess.manifest), Scan.class);
+            List<Path> paths = scan.paths().stream().map(path -> new Path(URI.create(path))).toList();
+            PlannedFiles files = new PlannedFiles(scan.directory() ? source.path() : null, paths);
+            Configuration conf = loadConfiguration(source);
+            List<InputReader> readers = new ArrayList<>(paths.size());
+            for (int index = 0; index < paths.size(); index++) {
+                readers.add(new HDFSFileReader(source, conf, null, files, index));
+            }
+            return readers;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new LoadException("Interrupted scanning secured HDFS input '%s'", e, source.path());
+        } catch (IOException e) {
+            throw new LoadException("Failed to scan secured HDFS input '%s'", e, source.path());
+        }
+    }
+
+    private static final class ScanProcess implements AutoCloseable {
+
+        private final Thread shutdownHook = new Thread(this::cleanup, "loader-hdfs-scan-cleanup");
+        private java.nio.file.Path manifest;
+        private Process process;
+        private boolean closed;
+
+        private ScanProcess() {
+            Runtime.getRuntime().addShutdownHook(this.shutdownHook);
+        }
+
+        private synchronized void start(HDFSSource source) throws IOException {
+            if (this.closed) {
+                throw new IOException("Loader is shutting down");
+            }
+            this.manifest = Files.createTempFile("loader-hdfs-splits-", ".json");
+            Files.writeString(this.manifest, JsonUtil.toJson(source));
+            String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+            this.process = new ProcessBuilder(java, "-cp", System.getProperty("java.class.path"),
+                                              SplitScanner.class.getName(), this.manifest.toString())
+                           .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                           .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        }
+
+        @Override
+        public void close() {
+            this.cleanup();
+            try {
+                Runtime.getRuntime().removeShutdownHook(this.shutdownHook);
+            } catch (IllegalStateException ignored) {
+                // The JVM has started shutdown and will run the hook itself.
+            }
+        }
+
+        private synchronized void cleanup() {
+            if (this.closed) {
+                return;
+            }
+            this.closed = true;
+            if (this.process != null && this.process.isAlive()) {
+                this.process.destroyForcibly().onExit().completeOnTimeout(this.process, 5, TimeUnit.SECONDS).join();
+            }
+            if (this.manifest != null) {
+                try {
+                    Files.deleteIfExists(this.manifest);
+                } catch (IOException e) {
+                    LOG.warn("Failed to remove secured HDFS split manifest", e);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void init(LoadContext context, InputStruct struct) {
+        if (this.planned != null) {
+            this.openFileSystem();
+            FileLineFetcher fetcher = this.createLineFetcher();
+            if (fetcher.needReadHeader()) {
+                List<Readable> files = new ArrayList<>(this.planned.paths().size());
+                for (Path path : this.planned.paths()) {
+                    files.add(new HDFSFile(this.hdfs, path, this.planned.root()));
+                }
+                fetcher.readHeaderIfNeeded(files);
+            }
+            Path path = this.planned.paths().get(this.plannedIndex);
+            this.prepareSingleReadable(new HDFSFile(this.hdfs, path, this.planned.root()), fetcher);
+        }
+        super.init(context, struct);
+    }
+
+    private record PlannedFiles(String root, List<Path> paths) {
+    }
+
+    private record Scan(boolean directory, List<String> paths) {
+
+        Scan {
+            paths = List.copyOf(paths);
+        }
+    }
+
+    // This short-lived entry point keeps the Java and Hadoop security configuration out of the Loader JVM.
+    public static final class SplitScanner {
+
+        public static void main(String[] args) throws Exception {
+            java.nio.file.Path manifest = Paths.get(args[0]);
+            HDFSSource source = (HDFSSource) JsonUtil.fromJson(Files.readString(manifest), InputSource.class);
+            KerberosConfig kerberos = source.kerberosConfig();
+            System.setProperty("java.security.krb5.conf", kerberos.krb5Conf());
+            Configuration conf = loadConfiguration(source);
+            UserGroupInformation.setConfiguration(conf);
+            UserGroupInformation user = UserGroupInformation.loginUserFromKeytabAndReturnUGI(
+                    kerberos.principal(), kerberos.keyTab());
+            try {
+                Scan scan = user.doAs((PrivilegedExceptionAction<Scan>) () -> {
+                    try (FileSystem fs = FileSystem.newInstance(conf)) {
+                        HDFSFileReader reader = new HDFSFileReader(source, conf, fs, null, -1);
+                        List<Readable> files = reader.scanReadables();
+                        files.sort(Comparator.comparing(Readable::name));
+                        boolean directory = !files.isEmpty() && ((HDFSFile) files.get(0)).inputPath != null;
+                        return new Scan(directory, files.stream().map(file -> file.path().toUri().toString())
+                                                        .toList());
+                    }
+                });
+                Files.writeString(manifest, JsonUtil.toJson(scan),
+                                  StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+            } finally {
+                user.logoutUserFromKeytab();
+            }
+        }
     }
 
     public FileSystem getFileSystem(Configuration conf) throws IOException {
@@ -252,11 +413,11 @@ public class HDFSFileReader extends FileReader {
         }
     }
 
-    private Configuration loadConfiguration() {
+    private static Configuration loadConfiguration(HDFSSource source) {
         Configuration conf = new Configuration();
-        conf.addResource(new Path(this.source().coreSitePath()));
-        if (this.source().hdfsSitePath() != null) {
-            conf.addResource(new Path(this.source().hdfsSitePath()));
+        conf.addResource(new Path(source.coreSitePath()));
+        if (source.hdfsSitePath() != null) {
+            conf.addResource(new Path(source.hdfsSitePath()));
         }
         return conf;
     }

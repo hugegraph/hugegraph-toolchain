@@ -85,6 +85,7 @@ import org.apache.hugegraph.loader.metrics.LoadSummary;
 import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.reader.AbstractReader;
+import org.apache.hugegraph.loader.reader.hdfs.HDFSFileReader;
 import org.apache.hugegraph.loader.reader.line.Line;
 import org.apache.hugegraph.loader.source.file.Compression;
 import org.apache.hugegraph.loader.source.file.FileSource;
@@ -1266,6 +1267,67 @@ public class LoadContextTest {
             Assert.assertTrue(Files.exists(added));
             Assert.assertEquals(List.of("original"), List.copyOf(server.submittedVertexIds));
             Assert.assertEquals(List.of("original->original"), List.copyOf(server.submittedEdgeIds));
+        }
+    }
+
+    @Test
+    public void testKafkaPhaseRangeUsesSecuredHdfsSplitsBeforeSelectingKafka() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path files = this.folder.newFolder("hdfs-phase-inputs").toPath();
+            Path coreSite = this.folder.newFile("phase-core-site.xml").toPath();
+            Files.writeString(coreSite, """
+                    <configuration>
+                      <property><name>fs.defaultFS</name><value>file:///</value></property>
+                      <property><name>hadoop.security.authentication</name><value>simple</value></property>
+                    </configuration>
+                    """);
+            Path krb5 = this.folder.newFile("phase-krb5.conf").toPath();
+            Path keytab = this.folder.newFile("phase.keytab").toPath();
+            Path mapping = this.folder.newFile("hdfs-phases.json").toPath();
+            List<Map<String, Object>> vertices = List.of(Map.of(
+                    "label", "person", "id", "id", "ignored", List.of("src", "dst")));
+            List<Map<String, Object>> edges = List.of(Map.of(
+                    "label", "knows", "source", List.of("src"), "target", List.of("dst"), "ignored", List.of("id")));
+            Files.writeString(mapping, JsonUtil.toJson(Map.of("version", "2.0", "structs", List.of(
+                    Map.of("id", "hdfs", "input", Map.of(
+                            "type", "HDFS", "path", files.toString(), "core_site_path", coreSite.toString(),
+                            "kerberos_config", Map.of("enable", true, "krb5_conf", krb5.toString(),
+                                                      "principal", "unused", "keytab", keytab.toString())),
+                           "vertices", vertices, "edges", edges),
+                    Map.of("id", "kafka", "input", Map.of("type", "KAFKA", "format", "JSON",
+                                                         "bootstrap_server", "invalid-bootstrap-address",
+                                                         "group", "fixture", "topic", "input"),
+                           "vertices", vertices, "edges", edges)))));
+
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.checkVertex = true;
+            options.endFile = 1;
+            String originalKerberosConfig = System.getProperty("java.security.krb5.conf");
+            HugeGraphLoader loader = new HugeGraphLoader(options, LoadMapping.of(options.file));
+            try {
+                // Empty HDFS occupies no slot, so both phases select Kafka.
+                LoadException conflict = (LoadException) Assert.assertThrows(LoadException.class, loader::load);
+                Assert.assertTrue(conflict.getMessage().contains("cannot share a live Kafka"));
+                Assert.assertEquals(0, server.modeWrites);
+                Assert.assertEquals(originalKerberosConfig, System.getProperty("java.security.krb5.conf"));
+
+                Files.writeString(files.resolve("10.csv"), "id,src,dst\na,a,a\n");
+                Method checkKafkaInputs = HugeGraphLoader.class.getDeclaredMethod("checkKafkaInputs");
+                checkKafkaInputs.setAccessible(true);
+                try (AutoCloseable prepared = (AutoCloseable) checkKafkaInputs.invoke(loader)) {
+                    for (String field : List.of("vertices", "edges")) {
+                        Field tasks = prepared.getClass().getDeclaredField(field);
+                        tasks.setAccessible(true);
+                        List<?> selected = (List<?>) tasks.get(prepared);
+                        Assert.assertEquals(1, selected.size());
+                        Assert.assertTrue(((InputTaskItem) selected.get(0)).reader instanceof HDFSFileReader);
+                    }
+                }
+                Assert.assertEquals(originalKerberosConfig, System.getProperty("java.security.krb5.conf"));
+                Assert.assertEquals(0, server.modeWrites);
+            } finally {
+                loader.shutdown();
+            }
         }
     }
 

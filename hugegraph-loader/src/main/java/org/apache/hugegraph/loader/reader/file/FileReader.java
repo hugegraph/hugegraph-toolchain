@@ -124,6 +124,11 @@ public abstract class FileReader extends AbstractReader {
 
     protected abstract FileLineFetcher createLineFetcher();
 
+    protected void prepareSingleReadable(Readable readable, FileLineFetcher fetcher) {
+        this.readables(List.of(readable).iterator());
+        this.fetcher = fetcher;
+    }
+
     @Override
     public void init(LoadContext context, InputStruct struct)
             throws InitException {
