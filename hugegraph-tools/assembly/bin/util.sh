@@ -22,6 +22,15 @@ function command_available() {
     return $?
 }
 
+# Return the physical component directory with a suffix that preserves whitespace.
+function installation_component_path() {
+    local root="$1" physical
+    physical="$(CDPATH= cd -P -- "$2" 2>/dev/null && printf '%s.' "$PWD")" || return 1
+    physical="${physical%.}"
+    [[ "$physical" != "$root" && "$physical" == "${root%/}/"* ]] || return 1
+    printf '%s.' "$physical"
+}
+
 # read a property from .properties file
 function read_property() {
     # file path
@@ -51,7 +60,7 @@ function parse_yaml() {
     local version=$2
     local module=$3
 
-    cat $file | tr -d '\n {}' | awk -F',+|:' '''{
+    tr -d '\n {}' < "$file" | awk -F',+|:' '''{
         pre="";
         for(i=1; i<=NF; ) {
             if(match($i, /version/)) {
@@ -304,27 +313,6 @@ function ensure_package_exist() {
 
 ###########################################################################
 
-function wait_for_shutdown() {
-    local p_name="$1"
-    local timeout_s="$2"
-
-    local now_s=$(date '+%s')
-    local stop_s=$((now_s + timeout_s))
-
-    while [ $now_s -le $stop_s ]; do
-        process_status "$p_name" >/dev/null
-        if [ $? -eq 1 ]; then
-            # Class not found in the jps output. Assume that it stopped.
-            return 0
-        fi
-        sleep 2
-        now_s=$(date '+%s')
-    done
-
-    echo "$p_name shutdown timeout(exceeded $timeout_s seconds)" >&2
-    return 1
-}
-
 function process_status() {
     local p=$(ps -ef | grep "$1" | grep -v grep | awk '{print $2}')
     if [ -n "$p" ]; then
@@ -334,24 +322,4 @@ function process_status() {
         echo "The process $1 does not exist"
         return 1
     fi
-}
-
-function kill_process() {
-    local pids=$(ps -ef | grep "$1" | grep -v grep | awk '{print $2}' | xargs)
-
-    if [ "$pids" = "" ]; then
-        echo "There is no $1 process"
-    fi
-
-    for pid in "${pids[@]}"; do
-        if [ -z "$pid" ]; then
-            echo "The process $1 does not exist"
-            return
-        fi
-        echo "Killing $1 (pid $pid)..." >&2
-        case "$(uname)" in
-            CYGWIN*) taskkill /F /PID "$pid" ;;
-            *)       kill "$pid" ;;
-        esac
-    done
 }

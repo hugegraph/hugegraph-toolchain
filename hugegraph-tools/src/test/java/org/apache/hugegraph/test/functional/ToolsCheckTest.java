@@ -27,7 +27,9 @@ import java.util.Collections;
 import java.util.List;
 
 import org.apache.hugegraph.base.HdfsDirectory;
+import org.apache.hugegraph.cmd.HugeGraphCommand;
 import org.apache.hugegraph.cmd.SubCommands;
+import org.apache.hugegraph.exception.ExitException;
 import org.apache.hugegraph.rest.ClientException;
 import org.apache.hugegraph.structure.constant.HugeType;
 import org.apache.hugegraph.testutil.Assert;
@@ -96,6 +98,17 @@ public class ToolsCheckTest {
         Assert.assertThrows(ParameterException.class, () -> {
             validator.validate("--limit", "-3000000000");
         });
+    }
+
+    @Test
+    public void testStopAllHelpShowsOptionalInstallationAndVersion() {
+        ExitException help = (ExitException) Assert.assertThrows(ExitException.class, () ->
+                new HugeGraphCommand().parseCommand(new String[]{"help", "stop-all"}));
+        Assert.assertContains("-p", help.details());
+        Assert.assertContains("-v", help.details());
+        Assert.assertContains("-h", help.details());
+        Assert.assertEquals("stop-all", new HugeGraphCommand()
+                            .parseCommand(new String[]{"stop-all"}).getParsedCommand());
     }
 
     @Test
