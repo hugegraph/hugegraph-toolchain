@@ -1082,6 +1082,19 @@ node --test hubble-dist/assembly/travis/ui_auth.test.js \
 python3 hubble-dist/assembly/travis/test_run_live_hubble_smoke.py
 ```
 
+To verify OLTP supplemental-edge queries, run this opt-in test from the
+toolchain root against a disposable, unauthenticated HugeGraph Server
+1.7 or 1.8 with the `hugegraph` graph. The test creates unique labels and
+sample records and runs the production query through the Java Client. It
+checks mixed numeric and text IDs, empty typed ID bindings, and both
+self-loop degree cases.
+
+```bash
+mvn test -P unit-test -pl hugegraph-hubble/hubble-be \
+  '-Dtest=OltpAlgoServiceTest#testSupplementalEdgesAgainstRealServer' \
+  -Dhubble.oltp.test.disposableServer=http://127.0.0.1:8080 -ntp
+```
+
 The [Operations diagnostics guide](docs/operations-diagnostics-20261023.md) explains
 collection health, Server/Store request evidence and PD address matching. Run its
 [browser fixture](hubble-dist/assembly/travis/run_ui_operations_diagnostics.js)

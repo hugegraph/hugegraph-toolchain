@@ -19,6 +19,7 @@
 package org.apache.hugegraph.service.algorithm;
 
 // TODO import difference
+import org.apache.hugegraph.api.gremlin.GremlinRequest;
 import org.apache.hugegraph.api.traverser.NeighborRankAPI;
 import org.apache.hugegraph.api.traverser.PersonalRankAPI;
 //import org.apache.hugegraph.client.api.traverser.PersonalRankAPI;
@@ -102,7 +103,9 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -1157,7 +1160,6 @@ public class OltpAlgoService {
         try {
             TraverserManager traverser = client.traverser();
             SameNeighborsBatch result = traverser.sameNeighbors(body);
-            Map<String, Edge> edges = new HashMap<>();
             Map<Object, Vertex> vertices = new HashMap<>();
             List<List<Object>> elementlist = result.sameNeighbors;
             for (List<Object> elements : elementlist) {
@@ -1172,9 +1174,9 @@ public class OltpAlgoService {
                         Vertex vertex = iter.next().getVertex();
                         vertices.put(vertex.id(), vertex);
                     }
-                    edges.putAll(this.edgesOfVertex(vertices, client));
                 }
             }
+            Map<String, Edge> edges = this.edgesOfVertex(vertices, client);
             status = ExecuteStatus.SUCCESS;
             return GremlinResult.builder()
                     .type(GremlinResult.Type.PATH)
@@ -1195,9 +1197,12 @@ public class OltpAlgoService {
     private GraphView buildPathGraphView(HugeClient client, List<Path> results) {
         Map<String, Edge> edges = new HashMap<>();
         Map<Object, Vertex> vertices = new HashMap<>();
+        Set<Object> backfillVertexIds = new LinkedHashSet<>();
         for (Path result : results) {
-            this.fillPathGraph(client, result, vertices, edges);
+            this.fillPathGraph(client, result, vertices, edges, backfillVertexIds);
         }
+        backfillVertexIds.retainAll(vertices.keySet());
+        this.addEdgesOfVertex(backfillVertexIds, client, edges);
 
         return new GraphView(vertices.values(), edges.values());
     }
@@ -1245,51 +1250,52 @@ public class OltpAlgoService {
     }
 
     private GraphView buildPathGraphView(HugeClient client, Path result) {
-        Map<String, Edge> edges = new HashMap<>();
-        Map<Object, Vertex> vertices = new HashMap<>(result.size());
-        this.fillPathGraph(client, result, vertices, edges);
-        return new GraphView(vertices.values(), edges.values());
+        return this.buildPathGraphView(client, List.of(result));
     }
 
     private void fillPathGraph(HugeClient client, Path result,
                                Map<Object, Vertex> vertices,
-                               Map<String, Edge> edges) {
-        Set<Object> vertexIds = new LinkedHashSet<>();
+                               Map<String, Edge> edges,
+                               Set<Object> backfillVertexIds) {
+        Set<Object> missingVertexIds = new LinkedHashSet<>();
+        Set<Object> pathVertexIds = new LinkedHashSet<>();
+        boolean hasVertexIds = false;
         List<Edge> pathEdges = new ArrayList<>();
         for (Object element : result.objects()) {
             if (element instanceof Vertex) {
                 Vertex vertex = (Vertex) element;
                 vertices.put(vertex.id(), vertex);
+                pathVertexIds.add(vertex.id());
             } else if (element instanceof Edge) {
                 Edge edge = (Edge) element;
                 edges.put(edge.id(), edge);
                 pathEdges.add(edge);
-            } else {
-                this.addAbsentVertexId(element, vertices, vertexIds);
+            } else if (element != null) {
+                hasVertexIds = true;
+                pathVertexIds.add(element);
+                this.addAbsentVertexId(element, vertices, missingVertexIds);
             }
         }
+        if (hasVertexIds && pathEdges.isEmpty()) {
+            backfillVertexIds.addAll(pathVertexIds);
+        }
         for (Edge edge : pathEdges) {
-            this.addAbsentVertexId(edge.sourceId(), vertices, vertexIds);
-            this.addAbsentVertexId(edge.targetId(), vertices, vertexIds);
+            this.addAbsentVertexId(edge.sourceId(), vertices, missingVertexIds);
+            this.addAbsentVertexId(edge.targetId(), vertices, missingVertexIds);
         }
-        if (vertexIds.isEmpty()) {
+        missingVertexIds.removeAll(vertices.keySet());
+        if (missingVertexIds.isEmpty()) {
             return;
         }
-        List<String> escapedIds = vertexIds.stream()
-                                           .map(GremlinUtil::escapeId)
-                                           .collect(Collectors.toList());
+        List<String> escapedIds = missingVertexIds.stream()
+                                                   .map(GremlinUtil::escapeId)
+                                                   .collect(Collectors.toList());
         String ids = StringUtils.join(escapedIds, ",");
-        if (ids.isEmpty()) {
-            return;
-        }
         String gremlin = String.format("g.V(%s).limit(1000)", ids);
         ResultSet resultSet = client.gremlin().gremlin(gremlin).execute();
         for (Iterator<Result> iter = resultSet.iterator(); iter.hasNext();) {
             Vertex vertex = iter.next().getVertex();
             vertices.put(vertex.id(), vertex);
-        }
-        if (pathEdges.isEmpty()) {
-            edges.putAll(this.edgesOfVertex(vertices, client));
         }
     }
 
@@ -1305,48 +1311,115 @@ public class OltpAlgoService {
 
     private Map<String, Edge> edgesOfVertex(Map<Object, Vertex> vertices,
                                             HugeClient client) {
-        int batchSize = this.config.get(HubbleOptions.GREMLIN_BATCH_QUERY_IDS);
-        int edgeLimit = this.config.get(HubbleOptions.GREMLIN_EDGES_TOTAL_LIMIT);
-        int degreeLimit = this.config.get(HubbleOptions.GREMLIN_VERTEX_DEGREE_LIMIT);
-
-        Set<Object> vertexIds = vertices.keySet();
-        Map<String, Edge> edges = new HashMap<>(vertexIds.size());
-        Iterables.partition(vertexIds, batchSize).forEach(batch -> {
-            List<String> escapedIds = batch.stream()
-                    .map(GremlinUtil::escapeId)
-                    .collect(Collectors.toList());
-            String ids = StringUtils.join(escapedIds, ",");
-            // Any better way to find two vertices has linked?
-            String gremlin;
-            gremlin = String.format("g.V(%s).bothE().local(limit(%s)).dedup()",
-                    ids, degreeLimit);
-            ResultSet resultSet = client.gremlin().gremlin(gremlin).execute();
-            // The edges count for per vertex
-            Map<Object, Integer> degrees = new HashMap<>(resultSet.size());
-            for (Iterator<Result> iter = resultSet.iterator(); iter.hasNext();) {
-                Edge edge = iter.next().getEdge();
-                Object source = edge.sourceId();
-                Object target = edge.targetId();
-                // only add the interconnected edges of the found vertices
-                if (!vertexIds.contains(source) || !vertexIds.contains(target)) {
-                    continue;
-                }
-                edges.put(edge.id(), edge);
-                if (edges.size() >= edgeLimit) {
-                    break;
-                }
-
-                int deg = degrees.compute(source, (k, v) -> v == null ? 1 : v + 1);
-                if (deg >= degreeLimit) {
-                    break;
-                }
-                deg = degrees.compute(target, (k, v) -> v == null ? 1 : v + 1);
-                if (deg >= degreeLimit) {
-                    break;
-                }
-            }
-        });
+        Map<String, Edge> edges = new HashMap<>(vertices.size());
+        this.addEdgesOfVertex(vertices.keySet(), client, edges);
         return edges;
+    }
+
+    private void addEdgesOfVertex(Set<Object> vertexIds, HugeClient client,
+                                  Map<String, Edge> edges) {
+        if (vertexIds.isEmpty()) {
+            return;
+        }
+        int edgeLimit = this.config.get(HubbleOptions.GREMLIN_EDGES_TOTAL_LIMIT);
+        if (edges.size() >= edgeLimit) {
+            return;
+        }
+        int batchSize = this.config.get(HubbleOptions.GREMLIN_BATCH_QUERY_IDS);
+        int degreeLimit = this.config.get(HubbleOptions.GREMLIN_VERTEX_DEGREE_LIMIT);
+        Map<Object, Integer> degrees = new HashMap<>();
+        for (Edge edge : edges.values()) {
+            degrees.merge(edge.sourceId(), 1, Integer::sum);
+            degrees.merge(edge.targetId(), 1, Integer::sum);
+        }
+        Set<Object> eligibleIds = new LinkedHashSet<>(vertexIds);
+        eligibleIds.removeIf(id -> degrees.getOrDefault(id, 0) >= degreeLimit);
+        for (List<Object> batch : Iterables.partition(vertexIds, batchSize)) {
+            long offset = 0;
+            while (true) {
+                List<Object> frontier = batch.stream().filter(eligibleIds::contains).toList();
+                if (frontier.isEmpty()) {
+                    break;
+                }
+                List<Object> oneSlotIds = eligibleIds.stream()
+                        .filter(id -> degrees.getOrDefault(id, 0) == degreeLimit - 1)
+                        .toList();
+                ResultSet resultSet = this.querySupplementalEdges(client, frontier, eligibleIds,
+                                                                  oneSlotIds, offset, edgeLimit);
+                boolean candidateSetChanged = false;
+                for (Iterator<Result> iter = resultSet.iterator(); iter.hasNext();) {
+                    Edge edge = iter.next().getEdge();
+                    Object source = edge.sourceId();
+                    Object target = edge.targetId();
+                    if (edges.containsKey(edge.id()) ||
+                        !eligibleIds.contains(source) || !eligibleIds.contains(target)) {
+                        continue;
+                    }
+                    // GraphView counts both ends of a self-loop toward the vertex degree.
+                    int sourceCost = Objects.equals(source, target) ? 2 : 1;
+                    if (degrees.getOrDefault(source, 0) + sourceCost > degreeLimit) {
+                        continue;
+                    }
+                    edges.put(edge.id(), edge);
+                    int sourceDegree = degrees.merge(source, 1, Integer::sum);
+                    int targetDegree = degrees.merge(target, 1, Integer::sum);
+                    if (sourceDegree == degreeLimit) {
+                        eligibleIds.remove(source);
+                    }
+                    if (targetDegree == degreeLimit) {
+                        eligibleIds.remove(target);
+                    }
+                    candidateSetChanged |= sourceDegree >= degreeLimit - 1 ||
+                                           targetDegree >= degreeLimit - 1;
+                    if (edges.size() == edgeLimit) {
+                        return;
+                    }
+                }
+                if (resultSet.size() < edgeLimit) {
+                    break;
+                }
+                // A saturated vertex or one newly unable to accept a self-loop
+                // changes the candidate stream and invalidates the offset.
+                offset = candidateSetChanged ? 0 : offset + edgeLimit;
+            }
+        }
+    }
+
+    private ResultSet querySupplementalEdges(HugeClient client, List<Object> frontier,
+                                             Set<Object> eligibleIds, List<Object> oneSlotIds,
+                                             long offset, int pageSize) {
+        List<Object> textIds = new ArrayList<>();
+        List<Object> numericIds = new ArrayList<>();
+        for (Object id : eligibleIds) {
+            if (id instanceof Number) {
+                numericIds.add(id);
+            } else {
+                textIds.add(id);
+            }
+        }
+        List<String> escapedIds = frontier.stream().map(GremlinUtil::escapeId).toList();
+        String ids = StringUtils.join(escapedIds, ",");
+        // HugeGraph's hasId compares text and numeric ID lists differently.
+        String loopFilter = oneSlotIds.isEmpty() ? "" :
+                ".not(and(or(where(outV().hasId(P.within(oltp_one_text_ids)))," +
+                "where(outV().hasId(P.within(oltp_one_numeric_ids))))," +
+                "where(bothV().dedup().count().is(P.eq(1L)))))";
+        String gremlin = String.format(Locale.ROOT, "g.V(%s).bothE()" +
+                ".or(where(outV().hasId(P.within(oltp_text_ids)))," +
+                "where(outV().hasId(P.within(oltp_numeric_ids))))" +
+                ".or(where(inV().hasId(P.within(oltp_text_ids)))," +
+                "where(inV().hasId(P.within(oltp_numeric_ids))))" +
+                "%s.range(%d,%d)", ids, loopFilter, offset, offset + pageSize);
+        GremlinRequest.Builder request = client.gremlin().gremlin(gremlin)
+                                               .binding("oltp_text_ids", textIds)
+                                               .binding("oltp_numeric_ids", numericIds);
+        if (!oneSlotIds.isEmpty()) {
+            request.binding("oltp_one_text_ids",
+                            oneSlotIds.stream().filter(id -> !(id instanceof Number)).toList());
+            request.binding("oltp_one_numeric_ids",
+                            oneSlotIds.stream().filter(Number.class::isInstance).toList());
+        }
+        return request.execute();
     }
 
     private Map<Object, Vertex> verticesOfEdge(Map<String, Edge> edges,
