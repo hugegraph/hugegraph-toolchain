@@ -48,7 +48,6 @@ jest.mock('antd', () => ({
 jest.mock('../../api', () => ({
     auth: {getVermeer: jest.fn(async () => ({status: 200, data: {enable: false}}))},
     manage: {
-        getGraphSpace: jest.fn(),
         getGraphList: jest.fn(),
         getGraph: jest.fn(),
         updateGraph: jest.fn(),
@@ -72,6 +71,14 @@ const installMatchMedia = () => {
 
 beforeAll(installMatchMedia);
 
+const graphListResponse = {
+    status: 200,
+    data: {
+        records: [{name: 'movie_graph', nickname: 'Movie graph', graphspace: 'space'}],
+        total: 1,
+    },
+};
+
 beforeEach(() => {
     jest.clearAllMocks();
     installMatchMedia();
@@ -83,46 +90,24 @@ beforeEach(() => {
             scopes: {all_graphspaces: false, admin_graphspaces: ['space']},
         },
     };
-    api.manage.getGraphSpace.mockResolvedValue({
-        status: 200,
-        data: {name: 'space', nickname: 'Space'},
-    });
-    api.manage.getGraphList.mockResolvedValue({
-        status: 200,
-        data: {
-            records: [{
-                name: 'movie_graph',
-                nickname: 'Movie graph',
-                graphspace: 'space',
-            }],
-            total: 1,
-        },
-    });
+    api.manage.getGraphList.mockReset().mockResolvedValue(graphListResponse);
 });
 
-const openListMode = async () => {
-    await screen.findByText('graph card');
-    await waitFor(() => expect(document.querySelector('.ant-spin-spinning')).toBeNull());
-    await act(async () => {
-        fireEvent.click(screen.getByLabelText('common.label.list_mode'));
-        await Promise.resolve();
-        await api.manage.getGraphList.mock.results[1]?.value;
-        await Promise.resolve();
-    });
+const settleGraphList = async trigger => {
+    const list = Promise.withResolvers();
+    api.manage.getGraphList.mockReturnValueOnce(list.promise);
+    const result = trigger();
+    expect(api.manage.getGraphList.mock.results.at(-1)?.value).toBe(list.promise);
+    await act(async () => list.resolve(graphListResponse));
+    return result;
 };
 
-const renderGraph = async () => {
-    let view;
-    await act(async () => {
-        view = render(<Graph />);
-        await Promise.resolve();
-        await Promise.all([
-            api.manage.getGraphSpace.mock.results[0]?.value,
-            api.manage.getGraphList.mock.results[0]?.value,
-        ].filter(Boolean));
-        await Promise.resolve();
-    });
-    return view;
+const renderGraph = () => settleGraphList(() => render(<Graph />));
+
+const openListMode = async () => {
+    expect(screen.getByText('graph card')).toBeInTheDocument();
+    await settleGraphList(() => fireEvent.click(screen.getByLabelText('common.label.list_mode')));
+    expect(screen.getByText('Movie graph')).toBeInTheDocument();
 };
 
 test('updates only nickname through the existing PUT contract and uses its server value', async () => {
@@ -199,12 +184,8 @@ test.each([
     ['conflicted', {response: {status: 409, data: {message: 'Nickname already exists'}}}, 'Nickname already exists'],
     ['throttled', null, null],
 ])('keeps a %s PUT draft visible', async (_failure, rejection, notice) => {
-    if (rejection) {
-        api.manage.updateGraph.mockRejectedValue(rejection);
-    }
-    else {
-        api.manage.updateGraph.mockResolvedValue({status: 429});
-    }
+    const write = Promise.withResolvers();
+    api.manage.updateGraph.mockReturnValueOnce(write.promise);
     await renderGraph();
     await openListMode();
 
@@ -213,9 +194,18 @@ test.each([
     }));
     const input = screen.getByRole('textbox', {name: 'graph.form.nickname'});
     fireEvent.change(input, {target: {value: 'Keep draft'}});
-    fireEvent.click(screen.getByRole('button', {name: 'common.action.save'}));
+    const save = () => screen.getByRole('button', {name: 'common.action.save'});
+    fireEvent.click(save());
+    expect(save()).toBeDisabled();
 
-    await waitFor(() => expect(screen.getByRole('button', {name: 'common.action.save'})).toBeEnabled());
+    await act(async () => {
+        if (rejection) {
+            write.reject(rejection);
+        }
+        else {
+            write.resolve({status: 429});
+        }
+    });
     if (notice) {
         expect(screen.getByText(notice)).toHaveAttribute('role', 'alert');
         expect(screen.getAllByText(notice)).toHaveLength(1);
@@ -225,7 +215,7 @@ test.each([
     }
     expect(screen.getByRole('textbox', {name: 'graph.form.nickname'}))
         .toHaveValue('Keep draft');
-    expect(screen.getByRole('button', {name: 'common.action.save'})).toBeEnabled();
+    expect(save()).toBeEnabled();
     expect(api.manage.getGraph).not.toHaveBeenCalled();
     expect(api.manage.updateGraph).toHaveBeenCalledWith(
         'space',
@@ -239,8 +229,9 @@ test.each([
 }, 10000);
 
 test.each([503, 429])('cancels to the refreshed nickname after an accepted PUT and detail status %s', async status => {
+    const detail = Promise.withResolvers();
     api.manage.updateGraph.mockResolvedValue({status: 200});
-    api.manage.getGraph.mockResolvedValue({status});
+    api.manage.getGraph.mockReturnValueOnce(detail.promise);
     await renderGraph();
     await openListMode();
     const refreshed = Promise.withResolvers();
@@ -250,9 +241,15 @@ test.each([503, 429])('cancels to the refreshed nickname after an accepted PUT a
     fireEvent.click(editButton());
     const input = screen.getByRole('textbox', {name: 'graph.form.nickname'});
     fireEvent.change(input, {target: {value: 'Movies'}});
-    fireEvent.click(screen.getByRole('button', {name: 'common.action.save'}));
+    const save = () => screen.getByRole('button', {name: 'common.action.save'});
+    await act(async () => {
+        fireEvent.click(save());
+    });
+    expect(api.manage.getGraph).toHaveReturnedWith(detail.promise);
+    expect(save()).toBeDisabled();
 
-    await waitFor(() => expect(screen.getByRole('button', {name: 'common.action.save'})).toBeEnabled());
+    await act(async () => detail.resolve({status}));
+    expect(save()).toBeEnabled();
     if (status === 429) {
         expect(screen.queryByText('common.msg.operation_failed')).not.toBeInTheDocument();
     }
