@@ -32,8 +32,11 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1477,6 +1480,26 @@ public class LoadContextTest {
             } finally {
                 ordinary.shutdown();
             }
+        }
+    }
+
+    @Test
+    public void testGuardedProgressRefusesUnreadableDirectory() throws Exception {
+        Path directory = this.folder.newFolder("progress-enumeration").toPath();
+        Assume.assumeTrue(Files.getFileStore(directory).supportsFileAttributeView("posix"));
+        Files.writeString(directory.resolve("load-progress_existing"), "{}");
+        LoadOptions options = new LoadOptions();
+        options.file = directory + ".json";
+        options.incrementalMode = true;
+
+        Set<PosixFilePermission> original = Files.getPosixFilePermissions(directory);
+        try {
+            Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("-wx------"));
+            Assume.assumeFalse(Files.isReadable(directory));
+            Assert.assertThrows(LoadException.class, () -> LoadProgress.parse(options, true),
+                                error -> Assert.assertTrue(error.getCause() instanceof AccessDeniedException));
+        } finally {
+            Files.setPosixFilePermissions(directory, original);
         }
     }
 

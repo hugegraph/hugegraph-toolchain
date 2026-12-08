@@ -19,6 +19,8 @@ package org.apache.hugegraph.loader.progress;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
@@ -26,6 +28,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.apache.commons.io.FileUtils;
 
@@ -157,7 +160,7 @@ public final class LoadProgress {
         File file = FileUtils.getFile(fileName);
         String json = JsonUtil.toJson(this);
         if (context.guardedIncremental()) {
-            File latest = latestProgressFile(context.options());
+            File latest = latestProgressFile(context.options(), true);
             if (latest != null && latest.getName().compareTo(file.getName()) > 0) {
                 throw new IOException("The new checkpoint is older than the existing checkpoint " + latest);
             }
@@ -173,23 +176,31 @@ public final class LoadProgress {
     }
 
     public static LoadProgress parse(LoadOptions options) {
+        return parse(options, false);
+    }
+
+    public static LoadProgress parse(LoadOptions options, boolean guardedIncremental) {
         if (!options.incrementalMode) {
             return new LoadProgress();
         }
 
-        File latest = latestProgressFile(options);
-        if (latest == null) {
-            return new LoadProgress();
-        }
         try {
-            return LoadProgress.read(latest);
-        } catch (IOException e) {
+            File latest = latestProgressFile(options, guardedIncremental);
+            return latest == null ? new LoadProgress() : LoadProgress.read(latest);
+        } catch (IOException | UncheckedIOException e) {
             throw new LoadException("Failed to read progress file", e);
         }
     }
 
-    private static File latestProgressFile(LoadOptions options) {
+    private static File latestProgressFile(LoadOptions options, boolean guardedIncremental) throws IOException {
         File dir = FileUtils.getFile(LoadUtil.getStructDirPrefix(options));
+        if (guardedIncremental) {
+            try (Stream<Path> paths = Files.list(dir.toPath())) {
+                return paths.map(Path::toFile)
+                            .filter(file -> file.getName().startsWith(Constants.LOAD_PROGRESS))
+                            .max(Comparator.comparing(File::getName)).orElse(null);
+            }
+        }
         File[] files = dir.listFiles((d, name) -> name.startsWith(Constants.LOAD_PROGRESS));
         return files == null ? null : Arrays.stream(files).max(Comparator.comparing(File::getName)).orElse(null);
     }
