@@ -27,6 +27,7 @@ let mockAuthContext;
 let mockGraphspace;
 let mockEditorRefresh;
 let mockCreationPartial;
+let mockClearConfirm;
 
 jest.mock('../../auth/AuthContext', () => ({
     useAuthContext: () => mockAuthContext,
@@ -91,13 +92,15 @@ jest.mock('./Card', () => ({item, menus}) => (
     </div>
 ));
 
-jest.mock('./ClearGraphConfirmModal', () => ({open, onConfirm}) => (
-    open ? (
+jest.mock('./ClearGraphConfirmModal', () => ({open, onConfirm}) => {
+    if (!open) return null;
+    mockClearConfirm = onConfirm;
+    return (
         <button data-testid='clear-confirm-modal' onClick={onConfirm}>
             confirm clear
         </button>
-    ) : null
-));
+    );
+});
 
 const installMatchMedia = () => {
     window.matchMedia = jest.fn().mockImplementation(query => ({
@@ -119,6 +122,7 @@ beforeEach(() => {
     mockGraphspace = 'space';
     mockEditorRefresh = undefined;
     mockCreationPartial = undefined;
+    mockClearConfirm = undefined;
     clearOlapTasks();
     api.manage.getGraph.mockReset().mockResolvedValue({status: 200});
     installMatchMedia();
@@ -288,6 +292,33 @@ test('offers one conservative graph clear action and calls its canonical API', a
             suppressBusinessErrorToast: true, preserveThrottleStatus: true,
             shouldHandleResponseEffects: expect.any(Function),
         }));
+});
+
+test('discards the previous clear confirmation when a same-named graph is in the new space', async () => {
+    api.manage.clearGraph.mockResolvedValue({status: 200});
+    api.manage.getGraphList.mockImplementation(async graphspace => ({
+        status: 200,
+        data: {records: [{name: 'shared', nickname: graphspace, graphspace}], total: 1},
+    }));
+    const view = render(<Graph />);
+    const openClear = async () => fireEvent.click(within(await screen.findByTestId('graph-card-menu'))
+        .getByText('graph.menu.clear_graph'));
+
+    await openClear();
+    expect(await screen.findByTestId('clear-confirm-modal')).toBeInTheDocument();
+    const oldConfirm = mockClearConfirm;
+
+    mockGraphspace = 'other';
+    view.rerender(<Graph />);
+    await waitFor(() => expect(screen.getByTestId('graph-card-menu')).toHaveTextContent('other'));
+    expect(screen.queryByTestId('clear-confirm-modal')).not.toBeInTheDocument();
+    await expect(oldConfirm()).rejects.toThrow('graph.clear_confirm.request_failed');
+    expect(api.manage.clearGraph).not.toHaveBeenCalled();
+
+    await openClear();
+    fireEvent.click(await screen.findByTestId('clear-confirm-modal'));
+    expect(api.manage.clearGraph).toHaveBeenCalledTimes(1);
+    expect(api.manage.clearGraph).toHaveBeenCalledWith('other', 'shared', expect.any(Object));
 });
 
 test('opens schema clone from the graph card', async () => {
