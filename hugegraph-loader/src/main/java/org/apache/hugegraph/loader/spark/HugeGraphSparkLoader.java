@@ -140,7 +140,13 @@ public class HugeGraphSparkLoader implements Serializable {
     public void load() throws ExecutionException, InterruptedException {
         checkLoadOptions(this.loadOptions);
         LoadMapping mapping = LoadMapping.of(this.loadOptions.file);
-        List<InputStruct> structs = mapping.structs();
+        List<InputStruct> structs = mapping.structs().stream()
+                                          .filter(struct -> !struct.skip()).toList();
+        if (structs.isEmpty()) {
+            LOG.info("All Spark Loader inputs are skipped; no Spark session will be started");
+            this.executor.shutdown();
+            return;
+        }
         checkHeaders(structs);
         SparkConf conf = new SparkConf();
         boolean sinkType = this.loadOptions.sinkType;

@@ -42,6 +42,12 @@ JDBC_SHA256 = "a00ccdf537ff50e50067b989108c2235197ffb65e197149bbb669db843cd1c3e"
 GRAPHS = ("flink_initial", "flink_rebuild")
 SERVER_URL = "http://127.0.0.1:38080"
 FLINK_URL = "http://127.0.0.1:18081"
+SKIPPED_DATABASE = "flink_skipped_fixture"
+SKIPPED_TABLE = "skip_sentinels"
+SKIPPED_USER = "flink_skip_probe"
+SKIPPED_VERTEX_LABEL = "cdc_skipped_person"
+SKIPPED_EDGE_LABEL = "cdc_skipped_link"
+SKIPPED_CHILD_LABEL = "cdc_skipped_child"
 
 
 def validate_jdbc_driver(path):
@@ -109,6 +115,27 @@ def set_property(path, key, value):
     path.write_text(pattern.sub(entry, text) if pattern.search(text) else text + "\n" + entry + "\n")
 
 
+def cdc_mapping(*, only_skipped=False):
+    jdbc = {"type": "jdbc", "vendor": "mysql", "url": "jdbc:mysql://127.0.0.1:13306", "password": ""}
+    header = ["id", "name", "age", "city"]
+    structs = [
+        {"id": "mysql", "input": {**jdbc, "database": "flink_fixture", "table": "person",
+                                  "username": "root", "header": header},
+         "vertices": [
+             {"label": "cdc_person", "id": "id",
+              "update_strategies": {"name": "OVERRIDE", "age": "OVERRIDE", "city": "OVERRIDE"}},
+             {"label": SKIPPED_CHILD_LABEL, "id": "id", "skip": True}
+         ]},
+        {"id": "mysql-skipped", "skip": True,
+         "input": {**jdbc, "database": SKIPPED_DATABASE, "table": SKIPPED_TABLE,
+                   "username": SKIPPED_USER, "header": [*header, "source_id", "target_id"]},
+         "vertices": [{"label": SKIPPED_VERTEX_LABEL, "id": "id", "selected": header}],
+         "edges": [{"label": SKIPPED_EDGE_LABEL, "source": ["source_id"], "target": ["target_id"],
+                    "selected": ["source_id", "target_id"]}]}
+    ]
+    return {"version": "2.0", "structs": [struct for struct in structs if not only_skipped or struct.get("skip")]}
+
+
 class Acceptance:
     def __init__(self, args):
         self.args = args
@@ -174,8 +201,11 @@ class Acceptance:
             url = self.graph_url(graph) + "/schema/"
             for name, kind in (("name", "TEXT"), ("age", "INT"), ("city", "TEXT")):
                 request(url + "propertykeys", {"name": name, "data_type": kind, "cardinality": "SINGLE"})
-            request(url + "vertexlabels", {"name": "cdc_person", "id_strategy": "CUSTOMIZE_NUMBER",
-                                            "properties": ["name", "age", "city"], "nullable_keys": ["city"]})
+            for label in ("cdc_person", SKIPPED_VERTEX_LABEL, SKIPPED_CHILD_LABEL):
+                request(url + "vertexlabels", {"name": label, "id_strategy": "CUSTOMIZE_NUMBER",
+                                                "properties": ["name", "age", "city"], "nullable_keys": ["city"]})
+            request(url + "edgelabels", {"name": SKIPPED_EDGE_LABEL, "source_label": "cdc_person",
+                                          "target_label": "cdc_person", "frequency": "SINGLE"})
         self.phase("server_ready", {"graphs": GRAPHS, "java": self.java_version()})
 
     @staticmethod
@@ -225,10 +255,58 @@ class Acceptance:
         self.run(command + [image] + arguments)
         return name
 
-    def mysql(self, sql):
-        return self.run(["docker", "exec", "-i", self.mysql_name, "mysql", "-uroot", "--protocol=TCP",
+    def mysql(self, sql, *, username="root"):
+        return self.run(["docker", "exec", "-i", self.mysql_name, "mysql", "-u" + username, "--protocol=TCP",
                          "-h127.0.0.1", "-P13306", "--raw", "--batch", "--skip-column-names"],
                         input_text=sql)
+
+    def skipped_mysql_activity(self):
+        # Split the table name so the audit statement cannot count itself.
+        prefix, suffix = SKIPPED_TABLE.split("_", 1)
+        result = self.mysql(
+            "SELECT COUNT(CASE WHEN command_type = 'Connect' AND "
+            f"SUBSTRING_INDEX(CAST(argument AS CHAR), '@', 1) = '{SKIPPED_USER}' THEN 1 END), "
+            "COUNT(CASE WHEN command_type IN ('Query', 'Prepare', 'Execute') AND "
+            "LOWER(CAST(argument AS CHAR)) REGEXP '^[[:space:]]*(select|show|describe|desc|explain)[[:space:]]' AND "
+            f"LOCATE(CONCAT('{prefix}', '_', '{suffix}'), LOWER(CAST(argument AS CHAR))) > 0 THEN 1 END) "
+            "FROM mysql.general_log;"
+        ).strip().split("\t")
+        connections, table_queries = map(int, result)
+        return {"connections": connections, "table_queries": table_queries}
+
+    def prepare_skipped_input(self):
+        table = f"{SKIPPED_DATABASE}.{SKIPPED_TABLE}"
+        self.mysql(f"CREATE DATABASE {SKIPPED_DATABASE}; CREATE TABLE {table} "
+                   "(id INT PRIMARY KEY, name VARCHAR(50) NOT NULL, age INT NOT NULL, city VARCHAR(50), "
+                   "source_id INT NOT NULL, target_id INT NOT NULL); "
+                   f"INSERT INTO {table} VALUES (901,'skipped-snapshot',91,NULL,2,3); "
+                   f"CREATE USER '{SKIPPED_USER}'@'%' IDENTIFIED BY ''; "
+                   "SET GLOBAL log_output='TABLE'; SET GLOBAL general_log=ON;")
+        before = self.skipped_mysql_activity()
+        # A working connection with denied access proves the skipped input is intentional.
+        try:
+            self.mysql(f"SELECT id FROM {table};", username=SKIPPED_USER)
+        except RuntimeError as error:
+            if "ERROR 1142" not in str(error):
+                raise
+        else:
+            raise AssertionError("Skipped MySQL account unexpectedly has SELECT access")
+        self.skipped_activity_baseline = self.skipped_mysql_activity()
+        if any(self.skipped_activity_baseline[key] <= value for key, value in before.items()):
+            raise AssertionError("MySQL general log missed the skipped-input control")
+        self.phase("skipped_input_control", {"database": SKIPPED_DATABASE, "table": SKIPPED_TABLE,
+                                             "mysql": self.skipped_activity_baseline})
+
+    def assert_skipped_input(self, graph):
+        activity = self.skipped_mysql_activity()
+        url = self.graph_url(graph) + "/graph/"
+        graph_rows = {label: request(f"{url}{kind}?label={label}&limit=1")[kind]
+                      for kind, label in (("vertices", SKIPPED_VERTEX_LABEL), ("edges", SKIPPED_EDGE_LABEL),
+                                          ("vertices", SKIPPED_CHILD_LABEL))}
+        observed = {"mysql": activity, "graph_rows": graph_rows}
+        if activity != self.skipped_activity_baseline or any(graph_rows.values()):
+            raise AssertionError(f"Skipped input was accessed or materialized: {observed}")
+        return observed
 
     def start_flink_mysql(self):
         for image in (FLINK_IMAGE, MYSQL_IMAGE):
@@ -247,6 +325,7 @@ class Acceptance:
         self.mysql("CREATE DATABASE flink_fixture; CREATE TABLE flink_fixture.person "
                    "(id INT PRIMARY KEY, name VARCHAR(50) NOT NULL, age INT NOT NULL, city VARCHAR(50)); "
                    "INSERT INTO flink_fixture.person VALUES (1,'one',21,'a'),(2,'two',22,'b'),(3,'three',23,NULL);")
+        self.prepare_skipped_input()
         job = self.work / "job"
         (job / "lib").mkdir(parents=True)
         (job / "bin").mkdir()
@@ -261,12 +340,8 @@ class Acceptance:
         for script in ("hugegraph-flinkcdc-loader.sh", "get-params.sh"):
             shutil.copyfile(Path(__file__).parents[2] / "static/bin" / script,
                             job / "bin" / script)
-        mapping = {"version": "2.0", "structs": [{"id": "mysql", "input": {
-            "type": "jdbc", "vendor": "mysql", "url": "jdbc:mysql://127.0.0.1:13306",
-            "database": "flink_fixture", "table": "person", "username": "root", "password": "",
-            "header": ["id", "name", "age", "city"]}, "vertices": [{"label": "cdc_person", "id": "id",
-            "update_strategies": {"name": "OVERRIDE", "age": "OVERRIDE", "city": "OVERRIDE"}}]}]}
-        (job / "mapping.json").write_text(json.dumps(mapping))
+        (job / "mapping.json").write_text(json.dumps(cdc_mapping()))
+        (job / "all-skipped.json").write_text(json.dumps(cdc_mapping(only_skipped=True)))
         checkpoints = self.work / "checkpoints"
         checkpoints.mkdir(mode=0o777)
         checkpoints.chmod(0o777)
@@ -293,13 +368,30 @@ class Acceptance:
                 raise AssertionError("Flink JVM is not Java 17")
             self.phase(name.rsplit("-", 1)[-1] + "_java", result.strip())
 
-    def submit(self, graph, savepoint=None):
+    def run_loader(self, graph, *, mapping="/job/mapping.json", savepoint=None):
         options = ["-d", "-p", "1"]
         if savepoint:
             options += ["-s", savepoint]
-        output = self.run(["docker", "exec", self.jm, "bash", "/job/bin/hugegraph-flinkcdc-loader.sh"] +
-            options + ["--", "--file", "/job/mapping.json", "--graph", graph, "--host", "127.0.0.1",
-                       "--port", "38080", "--cdc-sink-parallelism", "1", "--cdc-flush-interval", "0"])
+        return self.run(["docker", "exec", self.jm, "bash", "/job/bin/hugegraph-flinkcdc-loader.sh"] +
+                        options + ["--", "--file", mapping, "--graph", graph, "--host", "127.0.0.1",
+                                   "--port", "38080", "--cdc-sink-parallelism", "1", "--cdc-flush-interval", "0"])
+
+    def verify_all_skipped(self, graph):
+        url = FLINK_URL + "/jobs/overview"
+        before = sorted(job["jid"] for job in request(url)["jobs"])
+        self.run_loader(graph, mapping="/job/all-skipped.json")
+        observed = self.assert_skipped_input(graph)
+        observed["graph_rows"]["cdc_person"] = self.graph_rows(graph)
+        after = sorted(job["jid"] for job in request(url)["jobs"])
+        if before != after:
+            raise AssertionError(f"All-skipped submission changed Flink job inventory: {before} -> {after}")
+        if observed["graph_rows"]["cdc_person"]:
+            raise AssertionError("All-skipped submission wrote to the enabled vertex label")
+        self.phase("all_skipped_cli", {"exit_code": 0, "job_ids_before": before, "job_ids_after": after,
+                                       "skipped_input": observed})
+
+    def submit(self, graph, savepoint=None):
+        output = self.run_loader(graph, savepoint=savepoint)
         match = re.search(r"JobID\s+([0-9a-f]{32})", output)
         if not match:
             raise AssertionError("Flink did not return a submitted JobID: " + redact(output))
@@ -338,7 +430,7 @@ class Acceptance:
             wait_for(phase, probe)
         finally:
             self.save(phase + "-rows", {"expected": expected, "actual": observed, "job": job})
-        self.phase(phase, {"job": job, "rows": len(expected)})
+        self.phase(phase, {"job": job, "rows": len(expected), "skipped_input": self.assert_skipped_input(graph)})
 
     def checkpoint(self, job, after=-1):
         def probe():
@@ -367,6 +459,7 @@ class Acceptance:
         self.start_server()
         self.verify_identity_api()
         self.start_flink_mysql()
+        self.verify_all_skipped(GRAPHS[0])
         job = self.submit(GRAPHS[0])
         self.compare("snapshot", GRAPHS[0], job)
         checkpoint = self.checkpoint(job)
@@ -377,7 +470,9 @@ class Acceptance:
             raise AssertionError("Flink did not return a savepoint path")
         savepoint = match.group(1).rstrip(".")
         self.phase("snapshot_checkpoint", {"checkpoint": checkpoint, "savepoint": savepoint})
-        self.mysql("INSERT INTO flink_fixture.person VALUES(4,'four',24,'d'); "
+        self.mysql(f"INSERT INTO {SKIPPED_DATABASE}.{SKIPPED_TABLE} "
+                   "VALUES(902,'skipped-binlog',92,NULL,2,3); "
+                   "INSERT INTO flink_fixture.person VALUES(4,'four',24,'d'); "
                    "UPDATE flink_fixture.person SET name='updated',age=42,city=NULL WHERE id=2; "
                    "DELETE FROM flink_fixture.person WHERE id=1;")
         self.compare("changes_and_null", GRAPHS[0], job)
@@ -410,6 +505,7 @@ class Acceptance:
         self.compare("fresh_target_rebuild", GRAPHS[1], job)
         self.phase("rebuild_checkpoint", self.checkpoint(job))
         self.cancel(job)
+        self.phase("skipped_inputs_after_jobs", {graph: self.assert_skipped_input(graph) for graph in GRAPHS})
         self.report["status"] = "passed"
 
     def cleanup(self):
@@ -449,8 +545,11 @@ def main():
     args = parser.parse_args()
     if not args.run:
         print(json.dumps({"mode": "plan", "images": [FLINK_IMAGE, MYSQL_IMAGE], "graphs": GRAPHS,
-                          "phases": ["identity_api_probe", "snapshot", "changes_and_null", "taskmanager_restart", "primary_key_change",
-                                     "savepoint_replay", "fresh_target_rebuild"]}, indent=2))
+                          "phases": ["identity_api_probe", "skipped_input_control", "all_skipped_cli",
+                                     "snapshot", "changes_and_null",
+                                     "taskmanager_restart", "primary_key_change",
+                                     "savepoint_replay", "fresh_target_rebuild", "skipped_inputs_after_jobs"]},
+                         indent=2))
         return
     if sys.platform != "linux" or not all((args.server_archive, args.server_archive_sha256,
                                            args.sdk_manifest, args.maven_repo, args.job_jar, args.jdbc_driver)):

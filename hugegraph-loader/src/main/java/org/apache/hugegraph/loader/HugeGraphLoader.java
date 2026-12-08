@@ -321,10 +321,10 @@ public final class HugeGraphLoader {
             }
         }
 
-        // create schema for Graph Source
+        // Create schema only for enabled Graph sources.
         List<InputStruct> structs = this.mapping.structs();
         for (InputStruct struct : structs) {
-            if (SourceType.GRAPH.equals(struct.input().type())) {
+            if (!struct.skip() && SourceType.GRAPH.equals(struct.input().type())) {
                 GraphSource graphSouce = (GraphSource) struct.input();
                 if (StringUtils.isEmpty(graphSouce.getPdPeers())) {
                     graphSouce.setPdPeers(this.options.pdPeers);
