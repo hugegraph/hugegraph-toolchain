@@ -18,9 +18,14 @@
 
 package org.apache.hugegraph.service.load;
 
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -49,17 +54,24 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.junit4.SpringRunner;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import org.apache.hugegraph.common.Constant;
 import org.apache.hugegraph.config.HugeConfig;
 import org.apache.hugegraph.controller.ingest.IngestController;
+import org.apache.hugegraph.controller.load.FileUploadController;
+import org.apache.hugegraph.controller.load.JobManagerController;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.test.util.ReflectionTestUtils;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import org.apache.hugegraph.driver.HugeClient;
 import org.apache.hugegraph.entity.GraphConnection;
@@ -72,15 +84,26 @@ import org.apache.hugegraph.entity.load.JobManager;
 import org.apache.hugegraph.entity.load.ListFormat;
 import org.apache.hugegraph.entity.load.LoadParameter;
 import org.apache.hugegraph.entity.load.LoadTask;
+import org.apache.hugegraph.entity.load.NullValues;
+import org.apache.hugegraph.entity.load.VertexMapping;
+import org.apache.hugegraph.entity.schema.VertexLabelEntity;
+import org.apache.hugegraph.exception.ExternalException;
+import org.apache.hugegraph.exception.InternalException;
 import org.apache.hugegraph.handler.LoadTaskExecutor;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.executor.LoadContext;
+import org.apache.hugegraph.loader.exception.ReadException;
+import org.apache.hugegraph.loader.failure.FailLogger;
+import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.options.HubbleOptions;
 import org.apache.hugegraph.service.schema.EdgeLabelService;
 import org.apache.hugegraph.service.schema.VertexLabelService;
+import org.apache.hugegraph.structure.constant.IdStrategy;
 import org.apache.hugegraph.testutil.Assert;
 import org.apache.hugegraph.testutil.NativeCleanupTestSupport;
+
+import com.sun.net.httpserver.HttpServer;
 
 @RunWith(SpringRunner.class)
 @SpringBootTest(classes = IngestTransactionIntegrationTest.TestConfiguration.class,
@@ -139,6 +162,7 @@ public class IngestTransactionIntegrationTest {
         this.cleanup();
         this.executor.reset();
         this.taskService.failTaskInsert(false);
+        this.taskService.useNativeStart(false);
         this.taskService.afterTaskSnapshot(null);
         this.taskService.afterStopCertificate(null);
         this.taskService.stubReconnect(false);
@@ -150,6 +174,486 @@ public class IngestTransactionIntegrationTest {
     @After
     public void teardown() {
         this.cleanup();
+    }
+
+    @Test
+    public void testSharedIngestSourceKeepsMappingFailuresAndRetryPrivate() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(root.resolve("people.csv"), "name\nmarko\n");
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        LoadTask first = null;
+        LoadTask second = null;
+        LoadTask retry = null;
+        try {
+            var alpha = this.nativeMapping(source, "alpha");
+            var beta = this.nativeMapping(source, "beta");
+            first = this.jobService.createIngestTask(this.job(), alpha, connection, this.client());
+            var other = this.job().setJobName("tx-beta");
+            second = this.jobService.createIngestTask(other, beta, connection, this.client());
+            var firstMapping = Path.of(first.getOptions().file);
+            var secondMapping = Path.of(second.getOptions().file);
+            Assert.assertFalse(firstMapping.equals(secondMapping));
+            Assert.assertTrue(Files.readString(firstMapping).contains("alpha"));
+            Assert.assertTrue(Files.readString(secondMapping).contains("beta"));
+            Assert.assertFalse(Files.exists(root.resolve(Constant.MAPPING_FILE_NAME)));
+            Assert.assertThrows(InternalException.class, () ->
+                    this.mappingService.requirePathUnderUploadRoot(firstMapping.toString()));
+            var foreignMapping = LoadTask.builder().jobId(second.getJobId()).graphSpace(second.getGraphSpace())
+                                         .graph(second.getGraph()).options(first.getOptions()).build();
+            var rejected = Assert.assertThrows(ExternalException.class, () -> this.taskService.save(foreignMapping));
+            Assert.assertEquals("Load task mapping location is reserved", rejected.getMessage());
+
+            this.recordFailure(first, "alpha-only");
+            this.recordFailure(second, "beta-only");
+            MockMvc mvc = this.jobReasonEndpoint();
+            mvc.perform(get(this.jobReasonPath(first.getJobId())))
+               .andExpect(jsonPath("$.data[0].reason").value(org.hamcrest.Matchers.containsString("alpha-only")))
+               .andExpect(jsonPath("$.data[0].reason").value(
+                       org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("beta-only"))));
+            mvc.perform(get(this.jobReasonPath(second.getJobId())))
+               .andExpect(jsonPath("$.data[0].reason").value(org.hamcrest.Matchers.containsString("beta-only")));
+
+            retry = this.taskService.retry(first.getId(), "fixture-current-token");
+            Assert.assertEquals(firstMapping.toString(), retry.getOptions().file);
+            Assert.assertTrue(Files.readString(Path.of(retry.getOptions().file)).contains("alpha"));
+            this.finishFixture(retry, LoadStatus.SUCCEED);
+            this.taskService.remove(retry.getId());
+            this.jobService.deleteJob(retry.getJobId());
+            this.assertTableCounts(1, 1, 1);
+            Assert.assertFalse(Files.exists(firstMapping.getParent()));
+            Assert.assertTrue(Files.isRegularFile(secondMapping));
+            Assert.assertEquals("name\nmarko\n", Files.readString(source));
+        } finally {
+            this.closeLoader(first);
+            this.closeLoader(second);
+            this.closeLoader(retry);
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testDeletingIngestJobsKeepsUploadedDatasourceAvailable() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        try {
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_FORMAT_LIST)).thenReturn(List.of("csv"));
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_SINGLE_FILE_SIZE_LIMIT)).thenReturn(1024L);
+            MockMvc mvc = this.ingestEndpoint();
+            String contents = "name\nmarko\n";
+            mvc.perform(multipart(Constant.API_VERSION + "ingest/files/upload")
+                                .file(new MockMultipartFile("file", "people.csv", "text/csv",
+                                                           contents.getBytes(StandardCharsets.UTF_8))))
+               .andExpect(status().isOk());
+            Path source;
+            try (var files = Files.walk(root.resolve("ingest"))) {
+                source = files.filter(Files::isRegularFile).findFirst().orElseThrow();
+            }
+            LoadTask first = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                              connection, this.client());
+            LoadTask second = this.jobService.createIngestTask(this.job().setJobName("tx-beta"),
+                                                               this.nativeMapping(source, "beta"),
+                                                               connection, this.client());
+            this.finishFixture(first, LoadStatus.SUCCEED);
+            this.finishFixture(second, LoadStatus.SUCCEED);
+            mvc.perform(delete(Constant.API_VERSION + "ingest/tasks/" + first.getJobId()))
+               .andExpect(status().isOk());
+            this.assertTableCounts(1, 1, 1);
+            Assert.assertEquals(contents, Files.readString(source));
+            mvc.perform(delete(Constant.API_VERSION + "ingest/tasks/" + second.getJobId()))
+               .andExpect(status().isOk());
+            this.assertTableCounts(0, 0, 0);
+            Assert.assertEquals(contents, Files.readString(source));
+            LoadTask reused = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                               connection, this.client());
+            this.finishFixture(reused, LoadStatus.SUCCEED);
+            this.assertTableCounts(1, 1, 1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testDeletingCrossGraphBorrowerKeepsTheNativeOwnersUpload() throws Exception {
+        this.verifyBorrowedUpload(UploadLayout.COMPLETED);
+    }
+
+    @Test
+    public void testDeletingCrossGraphBorrowerKeepsTheNativeOwnersStagedParts() throws Exception {
+        this.verifyBorrowedUpload(UploadLayout.STAGED);
+    }
+
+    @Test
+    public void testDeletingCrossGraphBorrowerKeepsTheNativeOwnersRestoredFile() throws Exception {
+        this.verifyBorrowedUpload(UploadLayout.RESTORED);
+    }
+
+    @Test
+    public void testDetachedLegacyUploadRetainsCleanupRecordWithoutItsOriginalJob() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(root.toString());
+        JobManager owner = this.job();
+        this.jobService.save(owner);
+        Path directory = root.resolve("graph-connection-DEFAULT-hugegraph").resolve("job-" + owner.getId());
+        Path file = Files.writeString(Files.createDirectories(directory).resolve("people.csv"), "name\nmarko\n");
+        FileMapping mapping = this.mapping().setJobId(owner.getId()).setPath(file.toString());
+        this.mappingService.save(mapping);
+        this.mappingService.detachFromJob(mapping.getId(), owner.getId());
+
+        this.mappingService.deleteOrphanedJobFiles();
+        Assert.assertNotNull(this.mappingService.get(mapping.getId()));
+        Assert.assertTrue(Files.exists(file));
+
+        Path unavailable = Files.move(directory, root.resolve("temporarily-unavailable"));
+        this.mappingService.deleteOrphanedJobFiles();
+        Assert.assertNotNull(this.mappingService.get(mapping.getId()));
+        Files.move(unavailable, directory);
+        Files.delete(file);
+        this.mappingService.deleteOrphanedJobFiles();
+        Assert.assertNull(this.mappingService.get(mapping.getId()));
+    }
+
+    private void verifyBorrowedUpload(UploadLayout layout) throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        GraphConnection connection = this.connection();
+        connection.setGraph("elsewhere");
+        HttpServer server = this.nativeIngestServer(connection, root);
+        try {
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_FORMAT_LIST)).thenReturn(List.of("csv"));
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_SINGLE_FILE_SIZE_LIMIT)).thenReturn(1024L);
+            Mockito.when(this.config.get(HubbleOptions.UPLOAD_TOTAL_FILE_SIZE_LIMIT)).thenReturn(4096L);
+            JobManager ownerJob = this.job().setJobStatus(JobStatus.DEFAULT).setJobSize(0L);
+            this.jobService.save(ownerJob);
+
+            FileUploadController upload = new FileUploadController() {
+                @Override
+                protected HugeClient requireGraphSpaceWrite(String graphSpace) {
+                    return null;
+                }
+            };
+            ReflectionTestUtils.setField(upload, "service", this.mappingService);
+            ReflectionTestUtils.setField(upload, "jobService", this.jobService);
+            ReflectionTestUtils.setField(upload, "config", this.config);
+            String name = "people.csv";
+            String contents = "name\nmarko\n";
+            String token = upload.fileToken("DEFAULT", "hugegraph", ownerJob.getId(), List.of(name)).get(name);
+            upload.upload("DEFAULT", "hugegraph", ownerJob.getId(),
+                          new MockMultipartFile("file", name, "text/csv", contents.getBytes(StandardCharsets.UTF_8)),
+                          name, null, token, layout == UploadLayout.STAGED ? 2 : 1, 0);
+            FileMapping owner = this.mappingService.get("DEFAULT", "hugegraph", ownerJob.getId(), name);
+            Path ownerPath = Path.of(owner.getPath());
+            Path jobPath = layout == UploadLayout.STAGED ? ownerPath.getParent() : ownerPath.getParent().getParent();
+            Path source = ownerPath;
+            if (layout == UploadLayout.STAGED) {
+                Assert.assertEquals(FileMappingStatus.UPLOADING, owner.getFileStatus());
+                source = ownerPath.resolve(name + "-0");
+            } else {
+                Assert.assertEquals("file-mapping-" + owner.getId(), ownerPath.getParent().getFileName().toString());
+                if (layout == UploadLayout.RESTORED) {
+                    source = jobPath.resolve(name);
+                    this.mappingService.restoreMovedUpload(ownerPath.toString(), source.toString());
+                    owner.setPath(source.toString());
+                    owner.setFileStatus(FileMappingStatus.UPLOADING);
+                    this.mappingService.update(owner);
+                }
+            }
+            Path sibling = Files.writeString(jobPath.resolve("unrelated.txt"), "keep");
+
+            FileMapping borrowed = this.nativeMapping(source, "beta").setGraph("elsewhere");
+            borrowed.setName(source.getFileName().toString());
+            LoadTask borrower = this.jobService.createIngestTask(this.job().setGraph("elsewhere"), borrowed,
+                                                                 connection, this.client());
+            this.finishFixture(borrower, LoadStatus.SUCCEED);
+            this.jobService.deleteJob(borrower.getJobId());
+
+            Assert.assertNull(this.mappingService.get(borrowed.getId()));
+            Assert.assertNotNull(this.mappingService.get(owner.getId()));
+            this.assertTableCounts(1, 1, 0);
+            Assert.assertEquals(contents, Files.readString(source));
+
+            this.jobService.deleteJob(ownerJob.getId());
+            this.assertTableCounts(0, 0, 0);
+            Assert.assertFalse(Files.exists(source));
+            Assert.assertEquals("keep", Files.readString(sibling));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private enum UploadLayout {
+        COMPLETED, STAGED, RESTORED
+    }
+
+    @Test
+    public void testIngestArtifactsRollBackAndLegacyFailurePathRemainsReadable() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(root.resolve("people.csv"), "name\nmarko\n");
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        LoadTask legacy = null;
+        try {
+            var transaction = new TransactionTemplate(this.transactionManager);
+            Path discarded = transaction.execute(status -> {
+                LoadTask task = this.jobService.createIngestTask(this.job(),
+                        this.nativeMapping(source, "alpha"), connection, this.client());
+                status.setRollbackOnly();
+                return Path.of(task.getOptions().file).getParent();
+            });
+            Assert.assertFalse(Files.exists(discarded));
+            this.assertTableCounts(0, 0, 0);
+            this.jdbc.execute("ALTER TABLE load_task ADD CONSTRAINT reject_ingest_artifact CHECK (id < 0)");
+            try {
+                Assert.assertThrows(RuntimeException.class, () -> this.jobService.createIngestTask(
+                        this.job(), this.nativeMapping(source, "alpha"), connection, this.client()));
+                try (var children = Files.list(discarded.getParent())) {
+                    Assert.assertEquals(0L, children.count());
+                }
+                this.assertTableCounts(0, 0, 0);
+            } finally {
+                this.jdbc.execute("ALTER TABLE load_task DROP CONSTRAINT reject_ingest_artifact");
+            }
+
+            JobManager parent = this.job();
+            this.jobService.save(parent);
+            FileMapping mapping = this.nativeMapping(source, "beta");
+            mapping.setJobId(parent.getId());
+            this.mappingService.save(mapping);
+            legacy = this.taskService.startLoader(connection, mapping, this.client());
+            Assert.assertEquals(root.resolve(Constant.MAPPING_FILE_NAME), Path.of(legacy.getOptions().file));
+            this.recordFailure(legacy, "legacy-only");
+            var persisted = this.taskService.get(legacy.getId());
+            Assert.assertTrue(this.taskService.readLoadFailedReason(persisted, mapping).contains("legacy-only"));
+            this.taskService.remove(legacy.getId());
+            Assert.assertTrue(Files.isRegularFile(root.resolve(Constant.MAPPING_FILE_NAME)));
+            Assert.assertEquals("name\nmarko\n", Files.readString(source));
+        } finally {
+            this.closeLoader(legacy);
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testGraphRemovalRetriesOwnedArtifactsAfterTaskFinishesWithoutDeletingUploadRoot()
+            throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(root.resolve("people.csv"), "name\nmarko\n");
+        Path sentinel = Files.writeString(root.resolve("keep.txt"), "unrelated");
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        LoadTask active = null;
+        LoadTask otherTask = null;
+        try {
+            active = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                      connection, this.client());
+            connection.setGraph("elsewhere");
+            JobManager other = this.job().setGraph("elsewhere");
+            FileMapping otherMapping = this.nativeMapping(source, "beta").setGraph("elsewhere");
+            otherTask = this.jobService.createIngestTask(other, otherMapping, connection, this.client());
+            Path activeMapping = Path.of(active.getOptions().file);
+            Path otherFile = Path.of(otherTask.getOptions().file);
+
+            this.jobService.removeByGraph("DEFAULT", "hugegraph");
+            this.mappingService.deleteOrphanedJobFiles();
+            Assert.assertNull(this.jobService.get(active.getJobId()));
+            Assert.assertTrue(Files.isRegularFile(activeMapping));
+            Assert.assertTrue(Files.isRegularFile(otherFile));
+
+            this.finishFixture(active, LoadStatus.SUCCEED);
+            this.mappingService.deleteOrphanedJobFiles();
+            Assert.assertFalse(Files.exists(activeMapping.getParent()));
+            Assert.assertNull(this.taskService.get(active.getId()).getOptions().file);
+            Assert.assertTrue(Files.isRegularFile(otherFile));
+            Assert.assertEquals("unrelated", Files.readString(sentinel));
+            this.finishFixture(otherTask, LoadStatus.SUCCEED);
+        } finally {
+            this.closeLoader(active);
+            this.closeLoader(otherTask);
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testGraphCleanupRetainsOnlyUnverifiedRejectedDispatchArtifacts() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(root.resolve("people.csv"), "name\nmarko\n");
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        this.executor.reject(true);
+        try {
+            LoadTask closed = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                               connection, this.client());
+            LoadTask unverified;
+            try (MockedConstruction<HugeGraphLoader> ignored = Mockito.mockConstruction(HugeGraphLoader.class,
+                    (loader, constructor) -> Mockito.doThrow(new IllegalStateException("Unconfirmed close"))
+                                                   .when(loader).shutdown())) {
+                unverified = this.jobService.createIngestTask(this.job().setJobName("tx-unverified"),
+                        this.nativeMapping(source, "beta"), connection, this.client());
+            }
+            LoadTask retried = this.jobService.createIngestTask(this.job().setJobName("tx-retried"),
+                    this.nativeMapping(source, "gamma"), connection, this.client());
+            try (MockedConstruction<HugeGraphLoader> ignored = Mockito.mockConstruction(HugeGraphLoader.class,
+                    (loader, constructor) -> {
+                        throw new IllegalStateException("Unconfirmed retry initialization");
+                    })) {
+                Assert.assertThrows(RuntimeException.class,
+                                    () -> this.taskService.retry(retried.getId(), "fixture-current-token"));
+            }
+            Path closedMapping = Path.of(closed.getOptions().file);
+            Path unverifiedMapping = Path.of(unverified.getOptions().file);
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(closed.getId()).getStatus());
+            Assert.assertEquals(LoadStatus.FAILED, this.taskService.get(unverified.getId()).getStatus());
+            Assert.assertNull(this.taskService.retainedTask(closed.getId()));
+            Assert.assertTrue(unverified.isCleanupFailed());
+            Assert.assertTrue(Files.isRegularFile(closedMapping));
+            Assert.assertTrue(Files.isRegularFile(unverifiedMapping));
+
+            this.jobService.removeByGraph("DEFAULT", "hugegraph");
+            this.mappingService.deleteOrphanedJobFiles();
+            Assert.assertFalse(Files.exists(closedMapping.getParent()));
+            Assert.assertNull(this.taskService.get(closed.getId()).getOptions().file);
+            Assert.assertTrue(Files.isRegularFile(unverifiedMapping));
+            Assert.assertTrue(Files.isRegularFile(Path.of(retried.getOptions().file)));
+        } finally {
+            this.executor.reject(false);
+            server.stop(0);
+        }
+    }
+
+    @Test(timeout = 20000)
+    public void testExplicitStopCertifiesOnlyClosedNativeArtifacts() throws Exception {
+        Path root = this.nativeFolder.newFolder().toPath();
+        Path source = Files.writeString(root.resolve("people.csv"), "name\nmarko\n");
+        GraphConnection connection = this.connection();
+        HttpServer server = this.nativeIngestServer(connection, root);
+        LoadTask stopped = null;
+        LoadTask uncertain = null;
+        try {
+            stopped = this.jobService.createIngestTask(this.job(), this.nativeMapping(source, "alpha"),
+                                                        connection, this.client());
+            uncertain = this.jobService.createIngestTask(this.job().setJobName("tx-uncertain-stop"),
+                    this.nativeMapping(source, "beta"), connection, this.client());
+            Path stoppedMapping = Path.of(stopped.getOptions().file);
+            Path uncertainMapping = Path.of(uncertain.getOptions().file);
+            this.explicitlyStopNative(stopped, false);
+            this.explicitlyStopNative(uncertain, true);
+
+            Assert.assertNull(this.taskService.retainedTask(stopped.getId()));
+            Assert.assertEquals(LoadStatus.STOPPED, this.taskService.get(stopped.getId()).getStatus());
+            Assert.assertTrue(uncertain.isCleanupFailed());
+            Assert.assertTrue(Files.isRegularFile(stoppedMapping));
+            Assert.assertTrue(Files.isRegularFile(uncertainMapping));
+
+            this.jobService.removeByGraph("DEFAULT", "hugegraph");
+            this.mappingService.deleteOrphanedJobFiles();
+            Assert.assertFalse(Files.exists(stoppedMapping.getParent()));
+            Assert.assertNull(this.taskService.get(stopped.getId()).getOptions().file);
+            Assert.assertTrue(Files.isRegularFile(uncertainMapping));
+        } finally {
+            this.closeLoader(stopped);
+            if (uncertain != null && !uncertain.isFinished()) {
+                this.closeLoader(uncertain);
+            }
+            server.stop(0);
+        }
+    }
+
+    private void explicitlyStopNative(LoadTask task, boolean failClose) throws Exception {
+        HugeGraphLoader original = task.getLoader();
+        LoadContext context = original.context();
+        if (failClose) {
+            HugeGraphLoader failing = Mockito.spy(original);
+            Mockito.doThrow(new IllegalStateException("Unconfirmed stop cleanup")).when(failing).shutdown();
+            task.setLoader(failing);
+        }
+        ExecutorService request = Executors.newSingleThreadExecutor();
+        try {
+            Future<LoadTask> stop = request.submit(() -> this.taskService.stop(task.getId()));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (!context.stopped() && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
+            }
+            Assert.assertTrue(context.stopped());
+            task.run();
+            this.executor.complete(task);
+            Assert.assertSame(task, stop.get(5L, TimeUnit.SECONDS));
+        } finally {
+            if (!task.isFinished()) {
+                context.stopLoading();
+                task.run();
+                this.executor.complete(task);
+            }
+            request.shutdownNow();
+            Assert.assertTrue(request.awaitTermination(5L, TimeUnit.SECONDS));
+            original.shutdown();
+        }
+    }
+
+    private HttpServer nativeIngestServer(GraphConnection connection, Path uploadRoot) throws Exception {
+        Mockito.when(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)).thenReturn(uploadRoot.toString());
+        this.taskService.useNativeStart(true);
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/versions", exchange -> {
+            byte[] body = "{\"versions\":{\"core\":\"1.8.0\",\"api\":\"0.74\"}}"
+                          .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var stream = exchange.getResponseBody()) {
+                stream.write(body);
+            }
+        });
+        server.start();
+        connection.setHost("127.0.0.1");
+        connection.setPort(server.getAddress().getPort());
+        connection.setToken("fixture-current-token");
+        return server;
+    }
+
+    private FileMapping nativeMapping(Path source, String label) {
+        var schema = new VertexLabelEntity();
+        schema.setIdStrategy(IdStrategy.CUSTOMIZE_STRING);
+        Mockito.when(this.vertexLabelService.get(Mockito.eq(label), Mockito.any(HugeClient.class))).thenReturn(schema);
+        var vertex = new VertexMapping(List.of("name"));
+        vertex.setId(label);
+        vertex.setLabel(label);
+        vertex.setNullValues(new NullValues(Set.of(), Set.of()));
+        FileMapping mapping = this.mapping();
+        mapping.setPath(source.toString());
+        mapping.setVertexMappings(Set.of(vertex));
+        return mapping;
+    }
+
+    private void recordFailure(LoadTask task, String message) {
+        var mapping = LoadMapping.of(task.getOptions().file);
+        var logger = new FailLogger(task.context(), mapping.structs().get(0));
+        logger.write(new ReadException("marko", message));
+        logger.close();
+        this.finishFixture(task, LoadStatus.FAILED);
+    }
+
+    private void finishFixture(LoadTask task, LoadStatus status) {
+        this.closeLoader(task);
+        task.setFinished(true);
+        task.setStatus(status);
+        this.executor.complete(task);
+    }
+
+    private void closeLoader(LoadTask task) {
+        if (task != null && task.getLoader() != null) {
+            task.getLoader().shutdown();
+            task.setLoader(null);
+        }
+    }
+
+    private MockMvc jobReasonEndpoint() {
+        JobManagerController controller = new JobManagerController(this.jobService);
+        ReflectionTestUtils.setField(controller, "fmService", this.mappingService);
+        ReflectionTestUtils.setField(controller, "taskService", this.taskService);
+        return MockMvcBuilders.standaloneSetup(controller).build();
+    }
+
+    private String jobReasonPath(int jobId) {
+        return Constant.API_VERSION + "graphspaces/DEFAULT/graphs/hugegraph/job-manager/" + jobId + "/reason";
     }
 
     @Test
@@ -910,6 +1414,7 @@ public class IngestTransactionIntegrationTest {
         };
         ReflectionTestUtils.setField(controller, "loadTaskService", this.taskService);
         ReflectionTestUtils.setField(controller, "jobManagerService", this.jobService);
+        ReflectionTestUtils.setField(controller, "config", this.config);
         return MockMvcBuilders.standaloneSetup(controller).build();
     }
 
@@ -1060,6 +1565,7 @@ public class IngestTransactionIntegrationTest {
     public static class TestLoadTaskService extends LoadTaskService {
 
         private boolean failTaskInsert;
+        private boolean useNativeStart;
         private LoadTask createdTask;
         private Runnable afterTaskSnapshot;
         private Runnable afterStopCertificate;
@@ -1129,6 +1635,10 @@ public class IngestTransactionIntegrationTest {
             return snapshot;
         }
 
+        public void useNativeStart(boolean enabled) {
+            this.useNativeStart = enabled;
+        }
+
         public void failTaskInsert(boolean fail) {
             this.failTaskInsert = fail;
         }
@@ -1149,8 +1659,11 @@ public class IngestTransactionIntegrationTest {
         }
 
         @Override
-        public LoadTask start(GraphConnection connection, FileMapping mapping,
-                              HugeClient client) {
+        public LoadTask startIngest(GraphConnection connection, FileMapping mapping,
+                                    HugeClient client) {
+            if (this.useNativeStart) {
+                return super.startIngest(connection, mapping, client);
+            }
             LoadOptions options = new LoadOptions();
             options.token = connection.getToken();
             LoadTask task = LoadTask.builder()

@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.SecureRandom;
@@ -38,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReadWriteLock;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.apache.commons.io.FileUtils;
@@ -76,6 +78,10 @@ public class FileMappingService {
     public static final String CONN_PREIFX = "graph-connection-";
     public static final String JOB_PREIFX = "job-";
     public static final String FILE_PREIFX = "file-mapping-";
+    public static final String INGEST_UPLOAD_DIRECTORY = "ingest";
+
+    private static final Pattern NATIVE_UPLOAD_JOB = Pattern.compile(JOB_PREIFX + "[1-9][0-9]*");
+    private static final Pattern NATIVE_UPLOAD_MAPPING = Pattern.compile(FILE_PREIFX + "[1-9][0-9]*");
 
     private static final String TOKEN_SUFFIX_CHARS =
             "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -381,6 +387,20 @@ public class FileMappingService {
 
     public void deleteDiskFile(FileMapping mapping) {
         File file = this.requirePathUnderUploadRoot(mapping.getPath());
+        Path root = this.uploadRootPath();
+        if (root.equals(file.toPath().getParent()) && !file.isDirectory()) {
+            // A root-level file is a source, and its parent is shared by all uploads.
+            return;
+        }
+        Path relative = root.relativize(file.toPath());
+        if (relative.getNameCount() >= 2 && relative.getName(0).toString().startsWith(CONN_PREIFX) &&
+            NATIVE_UPLOAD_JOB.matcher(relative.getName(1).toString()).matches()) {
+            Path target = this.nativeUploadCleanupTarget(file.toPath(), relative, mapping);
+            if (target != null) {
+                this.deletePathIfExists(target.toFile(), mapping.getId());
+            }
+            return;
+        }
         if (file.isDirectory()) {
             this.deletePathIfExists(file, mapping.getId());
         } else {
@@ -394,6 +414,33 @@ public class FileMappingService {
         }
     }
 
+    private Path nativeUploadCleanupTarget(Path path, Path relative, FileMapping mapping) {
+        String connection = relative.getName(0).toString();
+        String job = relative.getName(1).toString();
+        if (!connection.equals(CONN_PREIFX + mapping.getGraphSpace() + "-" + mapping.getGraph()) ||
+            !path.getFileName().toString().equals(mapping.getName())) {
+            return null;
+        }
+        boolean sameJob = job.equals(JOB_PREIFX + mapping.getJobId());
+        Integer id = mapping.getId();
+        boolean detached = id != null && Integer.valueOf(-id).equals(mapping.getJobId());
+        if (relative.getNameCount() == 3) {
+            // A staging directory or restored file is owned by the job, not its parent directory.
+            if (detached && (!Files.isDirectory(path.getParent(), LinkOption.NOFOLLOW_LINKS) ||
+                             !Files.notExists(path, LinkOption.NOFOLLOW_LINKS))) {
+                throw new InternalException("Cannot confirm the original job of detached upload %s", id);
+            }
+            return sameJob ? path : null;
+        }
+        if (relative.getNameCount() != 4) {
+            return null;
+        }
+        String directory = relative.getName(2).toString();
+        // Detach preserves the mapping ID, which is part of the completed upload's path.
+        return id != null && NATIVE_UPLOAD_MAPPING.matcher(directory).matches() && directory.equals(FILE_PREIFX + id) &&
+               (sameJob || detached) ? path.getParent() : null;
+    }
+
     public void cleanupMappings(List<FileMapping> mappings) {
         for (FileMapping mapping : mappings) {
             this.tryCleanupMapping(mapping);
@@ -403,6 +450,7 @@ public class FileMappingService {
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
     public void deleteOrphanedJobFiles() {
         this.cleanupMappings(this.listOrphanedJobFiles());
+        this.taskService.cleanupDetachedTaskArtifacts();
     }
 
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
@@ -429,6 +477,15 @@ public class FileMappingService {
 
     private void deletePathIfExists(File path, int mappingId) {
         File safePath = this.requirePathUnderUploadRoot(path);
+        Path uploadRoot = this.uploadRootPath();
+        if (safePath.toPath().equals(uploadRoot)) {
+            throw new InternalException("load.upload.file.path.outside-root", safePath, uploadRoot);
+        }
+        Path ingestRoot = this.normalizePath(uploadRoot.resolve(INGEST_UPLOAD_DIRECTORY).toFile());
+        if (safePath.toPath().startsWith(ingestRoot)) {
+            // An uploaded datasource can be reused even after its current jobs are gone.
+            return;
+        }
         if (!safePath.exists()) {
             log.info("Skip deleting path {} for mapping {} because it no " +
                      "longer exists", safePath, mappingId);
@@ -499,14 +556,18 @@ public class FileMappingService {
     }
 
     private File requirePathUnderUploadRoot(File file) {
-        Path uploadRootPath = this.normalizePath(new File(
-                this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
+        Path uploadRootPath = this.uploadRootPath();
         Path targetPath = this.normalizePath(file);
-        if (!targetPath.startsWith(uploadRootPath)) {
+        if (!targetPath.startsWith(uploadRootPath) ||
+            LoadTaskArtifacts.isReservedSource(uploadRootPath, targetPath)) {
             throw new InternalException("load.upload.file.path.outside-root",
                                         targetPath, uploadRootPath);
         }
         return targetPath.toFile();
+    }
+
+    private Path uploadRootPath() {
+        return this.normalizePath(new File(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
     }
 
     private Path normalizePath(File file) {
@@ -532,7 +593,7 @@ public class FileMappingService {
     }
 
     private void tryDeleteUnfinishedMapping(FileMapping mapping) {
-        if (mapping.getJobId() == null) {
+        if (mapping.getJobId() == null || mapping.getJobId() < 0) {
             this.tryCleanupMapping(mapping);
             return;
         }

@@ -149,7 +149,7 @@ public class JobManagerServiceTest {
         HugeClient client = Mockito.mock(HugeClient.class);
         LoadTask task = LoadTask.builder().id(9).build();
         Mockito.when(mapper.insert(job)).thenReturn(1);
-        Mockito.when(taskService.start(connection, mapping, client))
+        Mockito.when(taskService.startIngest(connection, mapping, client))
                .thenReturn(task);
 
         Assert.assertSame(task, service.createIngestTask(job, mapping,
@@ -157,7 +157,7 @@ public class JobManagerServiceTest {
         Assert.assertEquals(7, mapping.getJobId().intValue());
         Mockito.verify(mapper).insert(job);
         Mockito.verify(mappingService).save(mapping);
-        Mockito.verify(taskService).start(connection, mapping, client);
+        Mockito.verify(taskService).startIngest(connection, mapping, client);
     }
 
     @Test
@@ -176,14 +176,14 @@ public class JobManagerServiceTest {
         GraphConnection connection = new GraphConnection();
         HugeClient client = Mockito.mock(HugeClient.class);
         Mockito.when(mapper.insert(job)).thenReturn(1);
-        Mockito.when(taskService.start(connection, mapping, client))
+        Mockito.when(taskService.startIngest(connection, mapping, client))
                .thenThrow(new IllegalArgumentException("invalid mapping"));
 
         Assert.assertThrows(IllegalArgumentException.class, () -> {
             service.createIngestTask(job, mapping, connection, client);
         });
         Mockito.verify(mappingService).save(mapping);
-        Mockito.verify(taskService).start(connection, mapping, client);
+        Mockito.verify(taskService).startIngest(connection, mapping, client);
     }
 
     @Test

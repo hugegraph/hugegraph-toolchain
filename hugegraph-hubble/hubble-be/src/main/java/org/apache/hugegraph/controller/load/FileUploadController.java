@@ -401,7 +401,7 @@ public class FileUploadController extends BaseController {
         boolean needsReservation = mapping == null || !filePath.equals(mapping.getPath()) ||
                                    !Files.isDirectory(directory);
         boolean createdDirectory = needsReservation &&
-                                   this.reservePhysicalUploadDirectory(jobId, fileName, filePath);
+                                   this.reservePhysicalUploadDirectory(jobId, fileName, filePath, mapping == null);
         try {
             if (mapping == null) {
                 mapping = new FileMapping(graphSpace, graph, fileName, filePath);
@@ -423,7 +423,7 @@ public class FileUploadController extends BaseController {
         }
     }
 
-    private boolean reservePhysicalUploadDirectory(int jobId, String fileName, String filePath) {
+    private boolean reservePhysicalUploadDirectory(int jobId, String fileName, String filePath, boolean fresh) {
         Path directory = this.service.requirePathUnderUploadRoot(filePath).toPath();
         boolean created = false;
         try {
@@ -431,6 +431,7 @@ public class FileUploadController extends BaseController {
                 Files.createDirectory(directory);
                 created = true;
             } catch (FileAlreadyExistsException existing) {
+                Ex.check(!fresh, "load.upload.file.existed", fileName);
                 if (!Files.isDirectory(directory)) {
                     throw existing;
                 }
