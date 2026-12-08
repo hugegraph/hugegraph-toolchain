@@ -81,7 +81,7 @@ import okhttp3.HttpUrl;
  */
 public final class LoadProgress {
 
-    private static final String STAGING_DIRECTORY = ".loader-checkpoint-staging";
+    static final String STAGING_DIRECTORY = ".loader-checkpoint-staging";
     private static final Pattern GENERATED_CHECKPOINT =
             Pattern.compile(Constants.LOAD_PROGRESS + "_[0-9]{8}-[0-9]{6}");
     private static final ObjectMapper BINDING_MAPPER = JsonMapper.builder()
@@ -111,6 +111,10 @@ public final class LoadProgress {
         this.vertexLoaded = 0L;
         this.edgeLoaded = 0L;
         this.inputProgress = new LinkedHashMap<>();
+    }
+
+    public boolean guarded() {
+        return this.checkpointTarget != null;
     }
 
     public LoadProgress nextGuardedCheckpoint() {
@@ -146,6 +150,27 @@ public final class LoadProgress {
         long modified = Files.getLastModifiedTime(resolved).toMillis();
         String checksum = MoreFiles.asByteSource(resolved).hash(Hashing.sha256()).toString();
         return binding(List.of(source.getFileName().toString(), modified, checksum, snapshot));
+    }
+
+    public static String csvDirectoryBinding(LoadMapping mapping, Path source,
+                                             List<Path> files) throws IOException {
+        ObjectNode snapshot = BINDING_MAPPER.valueToTree(mapping);
+        ObjectNode input = (ObjectNode) snapshot.path("structs").path(0).path("input");
+        input.put("path", source.toRealPath().toString());
+        if (files.isEmpty()) {
+            throw new LoadException("No files available for protected CSV directory import '%s'", source);
+        }
+        List<List<?>> entries = new ArrayList<>(files.size());
+        for (Path file : files.stream().sorted(Comparator.comparing(Path::getFileName)).toList()) {
+            Path resolved = file.toRealPath();
+            if (!Files.isRegularFile(resolved)) {
+                throw new LoadException("CSV directory input '%s' is not a regular file", file);
+            }
+            entries.add(List.of(file.getFileName().toString(), resolved.toString(),
+                                Files.getLastModifiedTime(resolved).toMillis(),
+                                MoreFiles.asByteSource(resolved).hash(Hashing.sha256()).toString()));
+        }
+        return binding(List.of(snapshot, entries));
     }
 
     public static String binding(List<?> configuration) {

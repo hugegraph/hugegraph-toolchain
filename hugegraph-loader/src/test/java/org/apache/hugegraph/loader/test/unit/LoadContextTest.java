@@ -1991,6 +1991,91 @@ public class LoadContextTest {
         }
     }
 
+    @Test
+    public void testGuardedCliResumesDirectoryBeforeCompletingAnyCsv() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            server.sumAmounts = true;
+            Path inputs = this.folder.newFolder("guarded-csv-directory").toPath();
+            Files.write(inputs.resolve("a.csv"), List.of("id,amount", "a,5", "b,5", "c,5"));
+            Path later = Files.write(inputs.resolve("b.csv"), List.of("id,amount", "d,5", "e,5"));
+            Path mapping = this.folder.newFile("guarded-directory-mapping.json").toPath();
+            writeIncrementalCliMapping(mapping, inputs, Map.of());
+
+            String[] limit = {"--incremental-mode", "true", "--max-read-lines", "2"};
+            this.runIncrementalCli(server, mapping, 0, limit);
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+            InputProgress first = LoadProgress.parse(finiteFileOptions(server, mapping)).get("people");
+            Assert.assertTrue(first.loadedItems().isEmpty());
+            Assert.assertNotNull(first.loadingItem("a.csv"));
+
+            FileTime timestamp = Files.getLastModifiedTime(later);
+            String original = Files.readString(later);
+            Files.writeString(later, original.replace("e,5", "e,9"));
+            Files.setLastModifiedTime(later, timestamp);
+            this.assertIncrementalCliConfigRejected(server, mapping, "CSV source", "--max-read-lines", "2");
+            Files.writeString(later, original);
+            Files.setLastModifiedTime(later, timestamp);
+
+            this.runIncrementalCli(server, mapping, 0, limit);
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(List.of("a", "b", "c", "d", "e"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5, "e", 5), server.vertexAmounts);
+        }
+    }
+
+    @Test
+    public void testGuardedCsvDirectorySharingProgressBlocksUnknownOutcome() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            server.sumAmounts = true;
+            Path inputs = this.folder.newFolder("guarded-shared-directory").toPath();
+            Files.write(inputs.resolve("a.csv"), List.of("id,amount", "a,5", "b,5", "c,5", "d,5"));
+            Files.write(inputs.resolve("b.csv"), List.of("id,amount", "e,5"));
+            Path mapping = this.folder.newFile("guarded-shared-directory.json").toPath();
+            writeIncrementalCliMapping(mapping, inputs, Map.of());
+
+            String[] limit = {"--incremental-mode", "true", "--max-read-lines", "2"};
+            this.runIncrementalCli(server, mapping, 0, limit);
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            Path checkpoint = incrementalCliCheckpoint(options);
+            byte[] saved = Files.readAllBytes(checkpoint);
+
+            server.dropVertexWriteResponse = true;
+            String failed = this.runIncrementalCli(server, mapping, 1, limit);
+            Assert.assertTrue(failed, failed.contains("Reconcile the target"));
+            Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
+            Assert.assertArrayEquals(saved, Files.readAllBytes(checkpoint));
+            Assert.assertEquals(3L, LoadProgress.parse(options).get("people").loadingItem("a.csv").offset());
+
+            server.dropVertexWriteResponse = false;
+            int requests = server.requests;
+            String retry = this.runIncrementalCli(server, mapping, 1, limit);
+            Assert.assertTrue(retry, retry.contains("before removing"));
+            Assert.assertEquals(requests, server.requests);
+            Assert.assertArrayEquals(saved, Files.readAllBytes(checkpoint));
+        }
+    }
+
+    @Test
+    public void testUncappedAdditiveCsvDirectoryAllowsAppendingFiles() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            server.sumAmounts = true;
+            Path inputs = this.folder.newFolder("uncapped-csv").toPath();
+            Files.write(inputs.resolve("a.csv"), List.of("id,amount", "a,5"));
+            Path mapping = this.folder.newFile("uncapped-csv-mapping.json").toPath();
+            writeIncrementalCliMapping(mapping, inputs, Map.of());
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            Assert.assertFalse(LoadProgress.parse(finiteFileOptions(server, mapping)).guarded());
+
+            Files.write(inputs.resolve("b.csv"), List.of("id,amount", "b,5"));
+            this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(server.submittedVertexIds));
+            Assert.assertEquals(Map.of("a", 5, "b", 5), server.vertexAmounts);
+        }
+    }
+
     private void assertIncrementalCliConfigRejected(ModeServer server, Path mapping, String diagnostic,
                                                     String... changedArgs) throws Exception {
         Path checkpoint = incrementalCliCheckpoint(finiteFileOptions(server, mapping));

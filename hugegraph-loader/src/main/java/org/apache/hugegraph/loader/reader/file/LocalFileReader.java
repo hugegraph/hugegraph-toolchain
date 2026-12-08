@@ -31,6 +31,7 @@ import org.apache.hugegraph.loader.constant.Constants;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.progress.FileItemProgress;
 import org.apache.hugegraph.loader.progress.InputItemProgress;
+import org.apache.hugegraph.loader.progress.IncrementalRunGuard;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.reader.InputReader;
 import org.apache.hugegraph.loader.reader.Readable;
@@ -44,6 +45,7 @@ public class LocalFileReader extends FileReader {
 
     private final boolean sharesProgressDirectory;
     private final boolean preserveProgressSlots;
+    private java.nio.file.Path splitPath;
 
     public LocalFileReader(FileSource source) {
         this(source, false, false);
@@ -66,7 +68,7 @@ public class LocalFileReader extends FileReader {
             return true;
         }
         File file = ((LocalFile) readable).file();
-        return !LoadProgress.isGeneratedCheckpoint(file) &&
+        return !IncrementalRunGuard.isMarker(file.toPath()) && !LoadProgress.isGeneratedCheckpoint(file) &&
                !(Constants.FAILURE_DATA.equals(file.getName()) && file.isDirectory());
     }
 
@@ -74,7 +76,17 @@ public class LocalFileReader extends FileReader {
     public FileReader newFileReader(InputSource source, Readable readable) {
         LocalFileReader reader = new LocalFileReader((FileSource) source);
         reader.readables(ImmutableSet.of(readable).iterator());
+        reader.splitPath = ((LocalFile) readable).file().toPath();
         return reader;
+    }
+
+    public java.nio.file.Path splitPath() {
+        return this.splitPath;
+    }
+
+    public List<java.nio.file.Path> checkpointFiles() throws IOException {
+        return this.scanReadables().stream().filter(this::isDataFile)
+                   .map(file -> ((LocalFile) file).file().toPath()).toList();
     }
 
     @Override
@@ -98,7 +110,7 @@ public class LocalFileReader extends FileReader {
                                         "path '%s'", file);
             }
             for (File subFile : subFiles) {
-                if (this.sharedProgressDirectory && LoadProgress.isStagingDirectory(subFile.toPath())) {
+                if (this.sharesProgressDirectory && LoadProgress.isStagingDirectory(subFile.toPath())) {
                     // The new internal directory never occupies a file range slot.
                     continue;
                 }

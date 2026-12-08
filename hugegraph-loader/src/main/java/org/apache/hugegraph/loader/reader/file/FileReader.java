@@ -288,7 +288,8 @@ public abstract class FileReader extends AbstractReader {
             this.newProgress.addLoadingItem(readable.name(), loading);
             return LoadStatus.LOADED_HALF;
         }
-        if (this.guardedIncremental && this.oldProgress.hasItems()) {
+        if (this.guardedIncremental && (this.oldProgress.loadedItem(readable.name()) != null ||
+                                        this.oldProgress.loadingItem(readable.name()) != null)) {
             throw new LoadException("CSV source '%s' changed after checkpoint validation", readable.name());
         }
         this.newProgress.addLoadingItem(readable.name(), input);

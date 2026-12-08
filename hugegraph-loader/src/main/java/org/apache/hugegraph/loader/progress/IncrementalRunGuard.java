@@ -43,7 +43,12 @@ public final class IncrementalRunGuard {
 
     public static FileLock acquireOwnership(Path directory) throws IOException {
         directory = ensureDirectory(directory);
-        Path lockPath = directory.resolve(".loader-progress.lock");
+        Path staging = directory.resolve(LoadProgress.STAGING_DIRECTORY);
+        Files.createDirectories(staging);
+        if (!LoadProgress.isStagingDirectory(staging)) {
+            throw new IOException("Loader checkpoint staging path is not a directory: " + staging);
+        }
+        Path lockPath = staging.resolve(".loader-progress.lock");
         FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         try {
             // The persistent lock file must keep its inode across runs.
@@ -68,6 +73,10 @@ public final class IncrementalRunGuard {
         } catch (IOException e) {
             failure.addSuppressed(e);
         }
+    }
+
+    public static boolean isMarker(Path path) {
+        return MARKER_NAME.equals(path.getFileName().toString());
     }
 
     public static void requireClear(Path directory) throws IOException {

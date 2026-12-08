@@ -127,22 +127,22 @@ checkpoints and failure journal directory from input. Explicit file ranges keep 
 existing positions. If progress output appears before the end of a range, adjust it or
 set an input file filter before resuming.
 
-For incremental imports with ordinary checkpoints, a read limit cannot select an uncompressed local
-CSV directory that uses `SUM` or `APPEND`. If a checkpoint already exists, Loader also stops
-when the recorded progress is missing or partial, or a file range could drop progress for
-unvisited files. The checkpoint stays intact. Verify the checkpoint and the target values before
-resuming.
+The lock and temporary files for protected checkpoints live in `.loader-checkpoint-staging`
+inside the progress directory. That directory is excluded from the local input scan.
 
-#### Recovering a protected single-CSV import
+#### Recovering a protected CSV import
 
 The standalone Loader protects incremental imports when the mapping has exactly one input
-and it is an unsplit, uncompressed local CSV file. Use a configured HTTP endpoint without
+and it is an unsplit, uncompressed local CSV file or a directory of such files using
+SUM or APPEND with a finite read limit. Use a configured HTTP endpoint without
 PD discovery, `--direct`, `--check-vertex`, file ranges, or schema and graph setup options.
 This path rejects prefiltering, short IDs, and vertex edge limits.
 
 A normal stop at the read limit saves acknowledged progress. Restart with the same mapping,
-endpoint, graph space and graph. Loader checks the CSV contents and modification time before
-resuming. You can change the read limit. Keep the CSV unchanged while Loader is running.
+endpoint, graph space and graph. Loader checks the selected files, their contents, and their
+modification times before resuming. You can change the read limit. Keep the input files
+unchanged throughout a protected import, including between restarts. Keep input files named
+`load-progress_*` outside the progress directory, where the Loader looks for checkpoints.
 The checkpoint does not identify a graph instance after a same-name graph is recreated.
 If Loader rejects an older checkpoint format, keep it and reconcile the target before resuming.
 

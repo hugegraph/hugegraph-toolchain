@@ -125,4 +125,17 @@ public final class InputProgress {
             item.confirmOffset();
         }
     }
+    public void retainUnvisitedFiles(InputProgress previous) {
+        previous.loadedItems().forEach((name, item) -> {
+            if (!this.loadingItems.containsKey(name)) {
+                this.loadedItems.putIfAbsent(name, item);
+            }
+        });
+        previous.loadingItems().forEach((name, item) -> {
+            if (!this.loadedItems.containsKey(name)) {
+                this.loadingItems.putIfAbsent(name, item);
+            }
+        });
+    }
+
 }
