@@ -197,14 +197,17 @@
     "set_default_confirm": "确认更改图的默认设置?",
     "set_default": {
       "setting": "设置中...",
-      "success": "设置成功"
+      "success": "设置成功",
+      "retry_after_recheck": "权限确认完成，请重新设置默认图"
     },
     "delete_confirm": {
       "title": "确定删除图吗?",
       "irreversible": "删除后无法恢复",
       "deleting": "删除中",
+      "in_progress": "该图的删除正在处理。",
       "success": "删除成功",
-      "failed": "删除失败"
+      "failed": "删除失败",
+      "unconfirmed": "删除结果未确认，请核对图列表后再试。"
     },
     "clear_confirm": {
       "title": "确认清空图",
@@ -261,6 +264,7 @@
     },
     "form": {
       "title_create": "新建图",
+      "wait_for_previous_deletion": "此前的删除结果未确认，请核实后再使用同名图。",
       "title_edit": "编辑图",
       "name": "图名称",
       "name_placeholder": "例如：movie_graph",
@@ -268,6 +272,10 @@
       "nickname": "别名 / 备注名",
       "nickname_placeholder": "可选，例如：电影推荐图",
       "nickname_help": "可选的显示别名或备注名，不参与 URL 或权限匹配；留空时显示图名称。可使用中文、字母、数字和下划线，最长 48 位",
+      "detail_loading": "正在加载当前图详情。",
+      "detail_load_failed": "暂时无法加载图详情，请重试后再保存。",
+      "detail_retry": "重试图详情",
+      "permission_pending": "图管理权限尚未确认，暂时无法保存。",
       "schema": "Graph Schema",
       "sample_hlm": "红楼梦 Demo 图",
       "sample_rank": "迷你电影 Rank Demo",
@@ -301,7 +309,7 @@
       "name": "克隆图名称",
       "name_duplicate": "在目标 GraphSpace 内不能与已有图名称重复",
       "nickname_label": "克隆图显示名称",
-      "nickname": "{{nickname}}复制",
+      "nickname_suffix": "复制",
       "nickname_duplicate": "不可以和原图名称重复",
       "graphspace": "存储图空间",
       "content": "克隆内容",

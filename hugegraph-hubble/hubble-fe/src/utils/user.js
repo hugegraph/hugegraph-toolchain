@@ -19,6 +19,13 @@
 const key = 'user_'; // 防止缓存问题
 const USER_CHANGE_EVENT = 'hubble:user-change';
 let logoutTransition = false;
+let userChangeVersion = 0;
+
+if (typeof window !== 'undefined') {
+    window.addEventListener(USER_CHANGE_EVENT, () => {userChangeVersion += 1;});
+}
+
+const getUserChangeVersion = () => userChangeVersion;
 
 const notifyUserChange = () => {
     window.dispatchEvent(new CustomEvent(USER_CHANGE_EVENT));
@@ -95,5 +102,6 @@ export {
     endLogoutTransition,
     isLogoutTransition,
     getDefaultGraphspace,
+    getUserChangeVersion,
     USER_CHANGE_EVENT,
 };

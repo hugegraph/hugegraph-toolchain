@@ -34,9 +34,9 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
     const savingRef = useRef(false);
 
     useEffect(() => {
+        const nextValue = getResourceAlias(name, nickname);
+        setValue(nextValue);
         if (!editingRef.current) {
-            const nextValue = getResourceAlias(name, nickname);
-            setValue(nextValue);
             setDraft(nextValue);
         }
     }, [name, nickname]);
@@ -59,7 +59,7 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
     }, [value]);
 
     const save = useCallback(async () => {
-        if (savingRef.current) {
+        if (!canEdit || savingRef.current) {
             return;
         }
         savingRef.current = true;
@@ -67,6 +67,9 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
         setError('');
         try {
             const savedValue = await onSave(draft);
+            if (savedValue === false) {
+                return;
+            }
             const nextValue = typeof savedValue === 'string' ? savedValue : draft;
             setValue(getResourceAlias(name, nextValue));
             setDraft(getResourceAlias(name, nextValue));
@@ -80,7 +83,7 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
             savingRef.current = false;
             setSaving(false);
         }
-    }, [draft, name, onSave, t]);
+    }, [canEdit, draft, name, onSave, t]);
 
     const handleKeyDown = useCallback(event => {
         if (event.key === 'Enter') {
@@ -113,7 +116,7 @@ const EditableNicknameCell = ({canEdit, name, nickname, onSave, renderValue}) =>
                         />
                         <Button
                             aria-label={t('common.action.save')}
-                            disabled={saving}
+                            disabled={!canEdit || saving}
                             icon={<CheckOutlined />}
                             loading={saving}
                             onClick={save}

@@ -16,7 +16,7 @@
  * under the License.
  */
 
-import {act, render, screen, waitFor} from '@testing-library/react';
+import {act, fireEvent, render, screen, waitFor} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import enPages from '../../i18n/resources/en-US/modules/pages.json';
 import zhPages from '../../i18n/resources/zh-CN/modules/pages.json';
@@ -114,6 +114,21 @@ test('uses a conservative schema-and-data scope for destructive clear', () => {
     expect(zhPages.graph.clear_confirm.scope).toBe(
         '删除范围：图 Schema 与数据。清空前请先完整备份。'
     );
+});
+
+test('blocks clearing during a permission check while retaining confirmation input', () => {
+    const {rerender, props} = renderModal();
+    const input = screen.getByPlaceholderText('Graph name');
+    const confirm = screen.getByRole('button', {name: 'Clear graph'});
+    fireEvent.change(input, {target: {value: 'hugegraph'}});
+    expect(confirm).toBeEnabled();
+    rerender(<ClearGraphConfirmModal {...props} submitDisabled />);
+    expect(confirm).toBeDisabled();
+    expect(input).toHaveValue('hugegraph');
+    fireEvent.click(confirm);
+    expect(props.onConfirm).not.toHaveBeenCalled();
+    rerender(<ClearGraphConfirmModal {...props} />);
+    expect(confirm).toBeEnabled();
 });
 
 test('calls onSuccess only after a successful clear response', async () => {

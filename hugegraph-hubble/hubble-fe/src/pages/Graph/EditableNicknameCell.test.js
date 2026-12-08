@@ -72,6 +72,11 @@ test('saves explicitly with Enter and displays the server value', async () => {
     await waitFor(() => expect(onSave).toHaveBeenCalledWith('Movies'));
     expect(await screen.findByText('Movies from server')).toBeInTheDocument();
     expect(screen.getByText('movie_graph')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', {name: /common.action.edit/}));
+    fireEvent.keyDown(screen.getByRole('textbox'), {key: 'Escape'});
+    expect(screen.getByText('Movies from server')).toBeInTheDocument();
+    expect(onSave).toHaveBeenCalledTimes(1);
 });
 
 test('cancels with Escape without saving', () => {

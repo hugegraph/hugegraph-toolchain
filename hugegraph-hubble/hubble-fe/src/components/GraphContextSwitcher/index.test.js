@@ -557,6 +557,52 @@ describe('GraphContextSwitcher', () => {
         expect(screen.queryByRole('option', {name: 'old'})).not.toBeInTheDocument();
     });
 
+    test.each([200, 403])(
+        'ignores a previous GraphSpace response with status %s',
+        async status => {
+            sessionStorage.setItem('hubble_config_', JSON.stringify({pd_enabled: true}));
+            let resolvePrevious;
+            api.manage.getGraphList.mockImplementation(space => (
+                space === 'space_a'
+                    ? new Promise(resolve => {resolvePrevious = resolve;})
+                    : Promise.resolve({status: 200, data: {records: [
+                        {name: 'shared', nickname: 'Graph in Space B'},
+                    ]}})
+            ));
+            renderSwitcher('/graphspace/space_a');
+            await waitFor(() => expect(resolvePrevious).toBeDefined());
+            const previousConfig = api.manage.getGraphList.mock.calls
+                .find(([space]) => space === 'space_a')[2];
+            expect(previousConfig.shouldHandleResponseEffects()).toBe(true);
+
+            fireEvent.change(screen.getByRole('combobox', {name: 'workbench.context.graphspace'}), {
+                target: {value: 'space_b'},
+            });
+            await screen.findByRole('option', {name: 'Graph in Space B'});
+            expect(previousConfig.shouldHandleResponseEffects()).toBe(false);
+            const currentConfig = api.manage.getGraphList.mock.calls
+                .findLast(([space]) => space === 'space_b')[2];
+            expect(currentConfig.shouldHandleResponseEffects()).toBe(true);
+
+            await act(async () => resolvePrevious({status, data: {records: [
+                {name: 'shared', nickname: 'Graph in Space A'},
+            ]}}));
+
+            expect(screen.getByRole('combobox', {name: 'workbench.context.graphspace'}))
+                .toHaveValue('space_b');
+            expect(screen.queryByRole('option', {name: 'Graph in Space A'}))
+                .not.toBeInTheDocument();
+            expect(screen.getByRole('option', {name: 'Graph in Space B'})).toBeInTheDocument();
+            expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+            fireEvent.change(screen.getByRole('combobox', {name: 'workbench.context.graph'}), {
+                target: {value: 'shared'},
+            });
+            expect(await screen.findByText('/graphspace/space_b/graph/shared/detail'))
+                .toBeInTheDocument();
+        }
+    );
+
     test('keeps an authorized GraphSpace beyond the first page with one bounded request', async () => {
         sessionStorage.setItem('hubble_config_', JSON.stringify({pd_enabled: true}));
         const selected = {name: 'space_10000', nickname: 'Late space'};

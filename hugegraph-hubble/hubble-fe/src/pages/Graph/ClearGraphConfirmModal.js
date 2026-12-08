@@ -22,6 +22,7 @@ import {useTranslation} from 'react-i18next';
 
 const ClearGraphConfirmModal = ({
     open,
+    submitDisabled = false,
     graphspace,
     graph,
     onCancel,
@@ -52,7 +53,7 @@ const ClearGraphConfirmModal = ({
     }, [open, graphspace, graph]);
 
     const handleConfirm = useCallback(async () => {
-        if (pendingRef.current || confirmation !== graph) {
+        if (submitDisabled || pendingRef.current || confirmation !== graph) {
             return;
         }
 
@@ -73,6 +74,7 @@ const ClearGraphConfirmModal = ({
             if (!isCurrentRequest()) {
                 return;
             }
+            if (response?.status === 429) return;
             if (response == null || response.status === 200) {
                 onSuccess(response);
                 return;
@@ -92,7 +94,7 @@ const ClearGraphConfirmModal = ({
                 setPending(false);
             }
         }
-    }, [confirmation, graph, onConfirm, onSuccess, selectionKey, t]);
+    }, [confirmation, graph, onConfirm, onSuccess, selectionKey, submitDisabled, t]);
 
     const handleCancel = useCallback(() => {
         if (!pendingRef.current) {
@@ -110,7 +112,7 @@ const ClearGraphConfirmModal = ({
             title={t('graph.clear_confirm.title')}
             okText={t('graph.clear_confirm.confirm')}
             cancelText={t('graph.clear_confirm.cancel')}
-            okButtonProps={{disabled: pending || confirmation !== graph}}
+            okButtonProps={{disabled: submitDisabled || pending || confirmation !== graph}}
             cancelButtonProps={{disabled: pending}}
             confirmLoading={pending}
             closable={!pending}

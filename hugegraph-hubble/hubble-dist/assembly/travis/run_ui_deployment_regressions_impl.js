@@ -92,6 +92,36 @@ function mobileOverviewFixture() {
 const task = { id: 80001, task_name: 'g.V().limit(100002)', task_type: 'gremlin', task_status: 'failed', task_create: now - 49000, task_update: now - 45602 };
 const taskResult = { ...task, task_result: 'org.apache.hugegraph.exception.LimitExceedException: Task result size 77849617 exceeded limit 16777216 bytes' };
 function pageResult(records, selected) { return { records, total: records.length, current: 1, size: 100, pages: 1, selected: records.find(x => x.name === selected) ?? null }; }
+function isGraphManagementList(request, graphspace) {
+    const url = new URL(request.url());
+    return request.method() === 'GET'
+        && url.pathname === `/api/v1.3/graphspaces/${encodeURIComponent(graphspace)}/graphs`
+        && url.searchParams.has('page_no')
+        && url.searchParams.getAll('brief').every(value => value === 'false');
+}
+function graphRequestMatcher(method, pathname, dataset) {
+    return request => {
+        const url = new URL(request.url());
+        if (request.method() !== method || url.pathname !== pathname) return false;
+        if (dataset === undefined) return true;
+        const requested = url.searchParams.getAll('dataset');
+        return requested.length === 1 && requested[0] === dataset;
+    };
+}
+async function waitForFixtureAcceptance(accepted, requestLabel, timeout = 12000) {
+    let timer;
+    try {
+        await Promise.race([
+            accepted,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`Fixture did not accept ${requestLabel}`)), timeout);
+            }),
+        ]);
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
 const partialImportMessage = '导入失败。Server 已确认 2 次顶点写入和 1 次边写入；失败的请求也可能已成功。已有数据可能被覆盖，未自动回滚。请检查图数据和备份后再重试';
 function sessionFixture(state, method) {
     if (method !== 'GET') return {status: 405, message: 'Unexpected fixture session method'};
@@ -340,6 +370,47 @@ async function waitForInputValue(page, input, expected) {
     await page.waitForFunction(([element, value]) => element.value === value,
         [await input.elementHandle(), expected]);
 }
+async function captureNotices(page, selector, action) {
+    const stop = await page.evaluateHandle(selector => {
+        const existing = new Set(document.querySelectorAll(selector));
+        const notices = new Map();
+        const record = element => {
+            const text = element.textContent.trim();
+            if (text && !existing.has(element)) notices.set(element, text);
+        };
+        const collect = mutations => {
+            // Include notices that entered and left the document between observer delivery and the next assertion.
+            for (const mutation of mutations) {
+                for (const node of mutation.addedNodes) {
+                    if (!(node instanceof Element)) continue;
+                    if (node.matches(selector)) record(node);
+                    node.querySelectorAll(selector).forEach(record);
+                }
+            }
+            document.querySelectorAll(selector).forEach(record);
+        };
+        const observer = new MutationObserver(collect);
+        observer.observe(document.body, {childList: true, subtree: true, characterData: true});
+        return () => {
+            collect(observer.takeRecords());
+            observer.disconnect();
+            return [...notices.values()];
+        };
+    }, selector);
+    let notices;
+    try {
+        await action();
+    }
+    finally {
+        try {
+            notices = await stop.evaluate(finish => finish());
+        }
+        finally {
+            await stop.dispose();
+        }
+    }
+    return notices;
+}
 async function check(name, fn) { try {
     await fn();
     checks.push({ name, status: 'passed' });
@@ -378,20 +449,34 @@ async function main() {
             await page.getByRole('button', {name: /记忆图.*更多操作/}).click();
             assert.equal(await page.getByRole('menuitem', {name: '克隆 Schema', exact: true}).getAttribute('aria-disabled'), 'true');
             state.schemaCloneEnabled = true;
+            const detailUrl = '**/api/v1.3/graphspaces/DEFAULT/graphs/hugegraph/get';
+            const detail = Promise.withResolvers();
+            const detailRoute = async route => {
+                await detail.promise;
+                return route.fulfill({status: 200, json: {
+                    status: 200, data: {name: 'hugegraph', backend: 'memory', nickname: 'Legacy alias'},
+                }});
+            };
+            await page.route(detailUrl, detailRoute);
             await page.goto(base + '/graphspace/DEFAULT');
             await page.getByRole('button', {name: /记忆图.*更多操作/}).click();
             await page.getByRole('menuitem', {name: '克隆 Schema', exact: true}).click();
             const dialog = page.getByRole('dialog');
+            const nickname = dialog.getByLabel('克隆图显示名称');
+            await dialog.locator('input[aria-busy="true"]').waitFor();
+            detail.resolve();
+            await dialog.locator('input[aria-busy="false"]').waitFor();
             assert(await dialog.getByText(/不复制顶点或边数据/).isVisible());
             await dialog.getByLabel('克隆图名称').fill('copy');
-            await dialog.getByLabel('克隆图显示名称').fill('Copy');
+            assert.equal(await nickname.inputValue(), '记忆图复制');
             await screenshot(page, 'graph-schema-clone-dialog');
             const posted = page.waitForResponse(response => response.url().endsWith('/graphs/hugegraph/clone')
                 && response.request().method() === 'POST');
             await dialog.getByRole('button', {name: /确\s*定/}).click();
             assert.equal((await posted).status(), 200);
-            assert.deepEqual(state.schemaClones, [{graphspace: 'DEFAULT', name: 'copy', nickname: 'Copy', load_data: 0}]);
+            assert.deepEqual(state.schemaClones, [{graphspace: 'DEFAULT', name: 'copy', nickname: '记忆图复制', load_data: 0}]);
             await screenshot(page, 'graph-schema-cloned');
+            await page.unroute(detailUrl, detailRoute);
         });
         await check('profile displays stored remarks and saves a 30-day session', async () => {
             await page.goto(base + '/profile');
@@ -508,6 +593,927 @@ async function main() {
             await execute.click();
             await page.getByRole('group', {name: '节点：当前结果 2；全图总数未获取', exact: true}).waitFor();
             await screenshot(page, 'graph-context-switch');
+        });
+        await check('a previous GraphSpace option response cannot revalidate current permissions', async () => {
+            const received = Promise.withResolvers();
+            const release = Promise.withResolvers();
+            const graphOptionsUrl = /\/api\/v1\.3\/graphspaces\/DEFAULT\/graphs\?/;
+            const isBrief = url => new URL(url).searchParams.get('brief') === 'true';
+            const graphOptionsRoute = async route => {
+                if (!isBrief(route.request().url())) return route.fallback();
+                received.resolve();
+                await release.promise;
+                return route.fulfill({status: 403, json: {status: 403, message: 'GraphSpace denied'}});
+            };
+            await page.route(graphOptionsUrl, graphOptionsRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                await received.promise;
+                const events = await page.evaluateHandle(() => {
+                    let count = 0;
+                    addEventListener('hubble:auth-revalidate', () => count++);
+                    return () => count;
+                });
+                const selector = page.getByRole('combobox', {name: '当前 GraphSpace', exact: true});
+                await selector.click();
+                await page.getByRole('option', {name: /记忆库/}).waitFor({state: 'attached'});
+                await selector.press('ArrowDown');
+                await selector.press('Enter');
+                await page.waitForURL('**/graphspace/soc_graph');
+                const graph = page.getByRole('combobox', {name: '当前图', exact: true});
+                await graph.click();
+                await page.getByRole('option', {name: /测试图/}).waitFor({state: 'attached'});
+                await graph.press('Escape');
+
+                const denied = page.waitForResponse(response => graphOptionsUrl.test(response.url())
+                    && isBrief(response.url()) && response.status() === 403);
+                release.resolve();
+                await (await denied).finished();
+                await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                assert.equal(await events.evaluate(count => count()), 0);
+                await events.dispose();
+                assert.equal(new URL(page.url()).pathname, '/graphspace/soc_graph');
+            }
+            finally {
+                release.resolve();
+                await page.unroute(graphOptionsUrl, graphOptionsRoute);
+            }
+        });
+        await check('graph alias editing preserves its draft and ignores old graph details', async () => {
+            const graphUrl = /\/api\/v1\.3\/graphspaces\/(?:DEFAULT|soc_graph)\/graphs\/(?:hugegraph|default_only)(?:\/get)?$/;
+            const destinationUrl = /\/api\/v1\.3\/graphspaces\/soc_graph\/graphs(?:\?|$)/;
+            const destinationAlias = '目标空间原有别名';
+            const source = Promise.withResolvers();
+            const current = Promise.withResolvers();
+            const switched = Promise.withResolvers();
+            const destination = Promise.withResolvers();
+            const writes = [];
+            const reads = [];
+            let currentReads = 0;
+            let sourceReads = 0;
+            const graphRoute = async route => {
+                const request = route.request();
+                const segments = new URL(request.url()).pathname.split('/');
+                const graphspace = segments[4];
+                const graph = segments.at(-1) === 'get' ? segments.at(-2) : segments.at(-1);
+                if (request.method() === 'PUT') {
+                    writes.push({graphspace, graph, body: request.postDataJSON()});
+                    return route.fulfill({status: 200, json: {status: 200}});
+                }
+                if (request.method() !== 'GET') return route.fallback();
+                reads.push({graphspace, graph});
+                if (graph === 'default_only' && ++currentReads === 1) {
+                    return route.fulfill({status: 503, json: {status: 503, message: '暂时无法读取图'}});
+                }
+                if (graph === 'default_only') await current.promise;
+                let nickname = graph;
+                if (graphspace === 'DEFAULT' && graph === 'hugegraph') {
+                    const firstRead = ++sourceReads === 1;
+                    await (firstRead ? source.promise : switched.promise);
+                    if (!firstRead) nickname = '原空间已有别名';
+                }
+                if (graphspace === 'soc_graph') nickname = destinationAlias;
+                return route.fulfill({status: 200, json: {
+                    status: 200, data: {name: graph, graphspace, nickname},
+                }});
+            };
+            const edit = async cardName => {
+                await page.getByRole('button', {name: new RegExp(cardName + '.*更多操作')}).click();
+                await page.getByRole('menuitem', {name: '编辑', exact: true}).click();
+            };
+            const isDestinationPage = request => isGraphManagementList(request, 'soc_graph');
+            const destinationRoute = async route => {
+                if (isDestinationPage(route.request())) await destination.promise;
+                return route.fallback();
+            };
+            await page.route(graphUrl, graphRoute);
+            await page.route(destinationUrl, destinationRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                const oldRequest = page.waitForRequest(request => request.url().endsWith('/graphs/hugegraph/get'));
+                await edit('记忆图');
+                await oldRequest;
+                const dialog = page.getByRole('dialog', {name: '编辑图'});
+                const confirm = dialog.getByRole('button', {name: /确\s*定/});
+                const alias = dialog.locator('input#nickname');
+                assert(await confirm.isDisabled());
+                await dialog.getByRole('button', {name: /取\s*消/}).click();
+                await dialog.waitFor({state: 'hidden'});
+
+                await edit('默认空间专属图');
+                const retry = dialog.getByRole('button', {name: '重试图详情'});
+                await retry.waitFor();
+                assert(await confirm.isDisabled());
+                await alias.fill('新的图备注');
+                const retried = page.waitForResponse(response => response.url().endsWith('/graphs/default_only/get')
+                    && response.status() === 200);
+                await retry.click();
+                assert(await confirm.isDisabled());
+                current.resolve();
+                await (await retried).finished();
+
+                const late = page.waitForResponse(response => response.url().endsWith('/graphs/hugegraph/get'));
+                source.resolve();
+                await (await late).finished();
+                await screenshot(page, 'graph-alias-draft-recovered');
+                assert.equal(await alias.inputValue(), '新的图备注');
+                assert.equal(await dialog.locator('input#graph').inputValue(), 'default_only');
+                const saved = page.waitForResponse(response => response.url().endsWith('/graphs/default_only')
+                    && response.request().method() === 'PUT');
+                await confirm.click();
+                assert.equal((await saved).status(), 200);
+                assert.deepEqual(writes, [{graphspace: 'DEFAULT', graph: 'default_only', body: {nickname: '新的图备注'}}]);
+                await dialog.waitFor({state: 'hidden'});
+
+                const switching = page.waitForRequest(request => request.url().endsWith('/DEFAULT/graphs/hugegraph/get'));
+                await edit('记忆图');
+                await switching;
+                await alias.fill('原空间草稿');
+                const destinationRequested = page.waitForRequest(isDestinationPage);
+                // A same-document history change keeps the Graph page mounted.
+                await page.evaluate(() => {
+                    history.pushState(history.state, '', '/graphspace/soc_graph');
+                    dispatchEvent(new PopStateEvent('popstate', {state: history.state}));
+                });
+                await destinationRequested;
+                await dialog.waitFor({state: 'hidden'});
+                assert.equal(await page.getByRole('button', {name: /默认空间专属图.*更多操作/}).count(), 0);
+                destination.resolve();
+                await page.getByRole('button', {name: /测试图.*更多操作/}).waitFor();
+                assert(!reads.some(item => item.graphspace === 'soc_graph'));
+                assert.equal(writes.length, 1);
+                await edit('记忆图');
+                await waitForInputValue(page, alias, destinationAlias);
+                const oldSpace = page.waitForResponse(response => response.url().endsWith('/DEFAULT/graphs/hugegraph/get'));
+                switched.resolve();
+                await (await oldSpace).finished();
+                await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                assert.equal(await alias.inputValue(), destinationAlias, 'A late source alias must not replace the destination alias');
+                await confirm.click();
+                await dialog.waitFor({state: 'hidden'});
+                assert.equal(writes.length, 1, 'Confirming an unchanged profile alias must not write it');
+
+                await edit('记忆图');
+                await waitForInputValue(page, alias, destinationAlias);
+                await alias.fill('目标空间别名');
+                await confirm.click();
+                await dialog.waitFor({state: 'hidden'});
+                assert.deepEqual(writes.at(-1), {graphspace: 'soc_graph', graph: 'hugegraph', body: {nickname: '目标空间别名'}});
+                assert.equal(writes.length, 2);
+            }
+            finally {
+                source.resolve();
+                current.resolve();
+                switched.resolve();
+                destination.resolve();
+                await page.unroute(graphUrl, graphRoute);
+                await page.unroute(destinationUrl, destinationRoute);
+            }
+        });
+        await check('graph alias save survives permission revalidation and refreshes after closure', async () => {
+            const graphUrl = /\/api\/v1\.3\/graphspaces\/DEFAULT\/graphs\/(?:hugegraph|default_only)(?:\/get)?$/;
+            const listUrl = /\/api\/v1\.3\/graphspaces\/DEFAULT\/graphs(?:\?|$)/;
+            const authUrl = '**/api/v1.3/auth/context';
+            const permission = Promise.withResolvers();
+            const refreshPermission = Promise.withResolvers();
+            const revocation = Promise.withResolvers();
+            const inlinePermission = Promise.withResolvers();
+            const saved = Promise.withResolvers();
+            const attempts = [];
+            let storedAlias = '记忆图';
+            let graphListReads = 0;
+            let authGate;
+            let saveWithoutDetail = false;
+            const graphRoute = async route => {
+                const request = route.request();
+                const parts = new URL(request.url()).pathname.split('/');
+                if (request.method() === 'GET' && parts.at(-1) === 'get') {
+                    const name = parts.at(-2);
+                    if (saveWithoutDetail && name === 'hugegraph') {
+                        return route.fulfill({status: 503, json: {status: 503, message: '别名详情暂不可用'}});
+                    }
+                    return route.fulfill({status: 200, json: {status: 200, data: {name, nickname: name}}});
+                }
+                if (request.method() !== 'PUT') return route.fallback();
+                attempts.push({graph: parts.at(-1), ...request.postDataJSON()});
+                if (saveWithoutDetail) {
+                    storedAlias = '服务端已确认的别名';
+                    return route.fulfill({status: 200, json: {status: 200}});
+                }
+                if (attempts.length !== 2) {
+                    return route.fulfill({status: 403, json: {status: 403, message: '权限需要重新确认'}});
+                }
+                await saved.promise;
+                storedAlias = request.postDataJSON().nickname;
+                return route.fulfill({status: 200, json: {status: 200}});
+            };
+            const isGraphList = request => isGraphManagementList(request, 'DEFAULT');
+            const listRoute = route => {
+                if (!isGraphList(route.request())) return route.fallback();
+                graphListReads++;
+                return route.fulfill({status: 200, json: {status: 200, data: pageResult(
+                    graphsBySpace.DEFAULT.map(item => item.name === 'hugegraph' ? {...item, nickname: storedAlias} : item),
+                    new URL(route.request().url()).searchParams.get('selected')
+                )}});
+            };
+            const authRoute = async route => {
+                const gate = authGate;
+                if (!gate) return route.fallback();
+                await gate.promise;
+                if (gate === revocation) {
+                    return route.fulfill({status: 403, json: {status: 403, message: '图管理权限已失效'}});
+                }
+                return route.fallback();
+            };
+            const edit = async cardName => {
+                await page.getByRole('button', {name: new RegExp(cardName + '.*更多操作')}).click();
+                await page.getByRole('menuitem', {name: '编辑', exact: true}).click();
+            };
+            await page.route(graphUrl, graphRoute);
+            await page.route(listUrl, listRoute);
+            await page.route(authUrl, authRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                await edit('记忆图');
+                const dialog = page.getByRole('dialog', {name: '编辑图'});
+                const confirm = dialog.getByRole('button', {name: /确\s*定/});
+                const alias = dialog.locator('input#nickname');
+                const pending = dialog.getByText('图管理权限尚未确认，暂时无法保存。', {exact: true});
+                await waitForInputValue(page, alias, '记忆图');
+                await alias.fill('权限恢复后保存');
+                authGate = permission;
+                const rechecking = page.waitForRequest(authUrl);
+                await confirm.click();
+                await rechecking;
+                await pending.waitFor();
+                assert(await confirm.isDisabled());
+                assert.equal(await alias.inputValue(), '权限恢复后保存');
+                assert.equal(attempts.length, 1);
+                await page.locator('.ant-message-error').first().waitFor({state: 'hidden'});
+                await screenshot(page, 'graph-alias-permission-pending');
+                authGate = null;
+                permission.resolve();
+                await pending.waitFor({state: 'hidden'});
+
+                const retry = page.waitForRequest(request => request.method() === 'PUT' && request.url().endsWith('/graphs/hugegraph'));
+                await confirm.click();
+                await retry;
+                // Ant Design ignores Cancel while confirmLoading is active; changing spaces closes the old editor.
+                const switchSpace = space => page.evaluate(name => {
+                    history.pushState(history.state, '', '/graphspace/' + name);
+                    dispatchEvent(new PopStateEvent('popstate', {state: history.state}));
+                }, space);
+                await switchSpace('soc_graph');
+                await page.getByRole('button', {name: /测试图.*更多操作/}).waitFor();
+                await dialog.waitFor({state: 'hidden'});
+                await switchSpace('DEFAULT');
+                await edit('默认空间专属图');
+                await waitForInputValue(page, alias, '默认空间专属图');
+                await alias.fill('另一张图的草稿');
+
+                authGate = refreshPermission;
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await pending.waitFor();
+                const acknowledged = page.waitForResponse(response => response.request().method() === 'PUT' &&
+                    response.url().endsWith('/graphs/hugegraph'));
+                const readsWhilePending = graphListReads;
+                saved.resolve();
+                assert.equal((await acknowledged).status(), 200);
+                await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                assert.equal(graphListReads, readsWhilePending);
+                assert.equal(await alias.inputValue(), '另一张图的草稿');
+
+                const refreshed = page.waitForResponse(response => isGraphList(response.request()));
+                authGate = null;
+                refreshPermission.resolve();
+                await (await refreshed).finished();
+                assert.equal(graphListReads, readsWhilePending + 1);
+                await page.getByRole('button', {name: /权限恢复后保存.*更多操作/}).waitFor();
+                assert.equal(await alias.inputValue(), '另一张图的草稿');
+                assert.equal(await dialog.locator('input#graph').inputValue(), 'default_only');
+                assert.deepEqual(attempts, [
+                    {graph: 'hugegraph', nickname: '权限恢复后保存'},
+                    {graph: 'hugegraph', nickname: '权限恢复后保存'},
+                ]);
+
+                authGate = revocation;
+                await confirm.click();
+                await pending.waitFor();
+                revocation.resolve();
+                await dialog.waitFor({state: 'hidden'});
+                assert.equal(attempts.length, 3);
+
+                authGate = null;
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await page.getByRole('button', {name: '新建图', exact: true}).waitFor();
+                await page.getByText('列表模式', {exact: true}).click();
+                const row = page.getByRole('row').filter({has: page.getByText('hugegraph', {exact: true})});
+                await row.getByRole('button', {name: '编辑 别名 / 备注名'}).click();
+                const inlineAlias = row.getByRole('textbox', {name: '别名 / 备注名'});
+                const saveInline = row.getByRole('button', {name: '保存', exact: true});
+                await inlineAlias.fill('列表里保留的草稿');
+                authGate = inlinePermission;
+                const inlineRecheck = page.waitForRequest(authUrl);
+                await saveInline.click();
+                await inlineRecheck;
+                await page.waitForFunction(button => button.disabled, await saveInline.elementHandle());
+                await waitForInputValue(page, inlineAlias, '列表里保留的草稿');
+                await inlineAlias.press('Enter');
+                assert.equal(attempts.length, 4);
+                authGate = null;
+                inlinePermission.resolve();
+                await page.waitForFunction(button => !button.disabled, await saveInline.elementHandle());
+                assert.equal(await inlineAlias.inputValue(), '列表里保留的草稿');
+                await inlineAlias.press('Escape');
+
+                await row.getByRole('button', {name: '编辑 别名 / 备注名'}).click();
+                await inlineAlias.fill('保留到取消的草稿');
+                saveWithoutDetail = true;
+                const restoredList = page.waitForResponse(response => isGraphList(response.request()));
+                await saveInline.click();
+                await row.getByRole('alert').filter({hasText: '别名详情暂不可用'}).waitFor();
+                await (await restoredList).finished();
+                await waitForInputValue(page, inlineAlias, '保留到取消的草稿');
+                await inlineAlias.press('Escape');
+                await row.getByRole('link', {name: '服务端已确认的别名'}).waitFor();
+                await row.getByRole('button', {name: '编辑 别名 / 备注名'}).click();
+                await waitForInputValue(page, inlineAlias, '服务端已确认的别名');
+                await inlineAlias.press('Escape');
+                assert.equal(attempts.length, 5);
+            }
+            finally {
+                permission.resolve();
+                refreshPermission.resolve();
+                revocation.resolve();
+                inlinePermission.resolve();
+                saved.resolve();
+                await page.unroute(authUrl, authRoute);
+                await page.unroute(graphUrl, graphRoute);
+                await page.unroute(listUrl, listRoute);
+            }
+        });
+        await check('graph list discards stale records and schema after authorization denial', async () => {
+            const listUrl = /\/api\/v1\.3\/graphspaces\/DEFAULT\/graphs(?:\?|$)/;
+            const authUrl = '**/api/v1.3/auth/context';
+            const schemaUrl = '**/api/v1.3/graphspaces/DEFAULT/graphs/hugegraph/schema/groovy';
+            const oldAlias = '原来可见的图';
+            const readerAlias = '图列表单独授权的图';
+            const freshAlias = '重新授权后的图';
+            const schema = "schema.vertexLabel('authorization_fixture').create()";
+            const listGate = Promise.withResolvers();
+            const retryGate = Promise.withResolvers();
+            let alias = oldAlias;
+            let authPhase = 'allowed';
+            let denyList = false;
+            let authReads = 0;
+            let listReads = 0;
+            const isList = request => isGraphManagementList(request, 'DEFAULT');
+            const listRoute = async route => {
+                if (!isList(route.request())) return route.fallback();
+                listReads++;
+                if (denyList) {
+                    await listGate.promise;
+                    return route.fulfill({status: 403, json: {status: 403, message: '图列表读取权限已失效'}});
+                }
+                const records = graphsBySpace.DEFAULT.map(item => item.name === 'hugegraph'
+                    ? {...item, nickname: alias} : item);
+                return route.fulfill({status: 200, json: {status: 200, data: pageResult(records)}});
+            };
+            const authRoute = async route => {
+                authReads++;
+                if (authPhase === 'denied') {
+                    return route.fulfill({status: 403, json: {status: 403, message: '图列表读取权限已失效'}});
+                }
+                if (authPhase === 'retry') await retryGate.promise;
+                return route.fallback();
+            };
+            const schemaRoute = route => route.fulfill({status: 200, json: {status: 200, data: {schema}}});
+
+            await page.route(listUrl, listRoute);
+            await page.route(authUrl, authRoute);
+            await page.route(schemaUrl, schemaRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                await page.getByRole('button', {name: new RegExp(oldAlias + '.*更多操作')}).waitFor();
+                await page.getByText('列表模式', {exact: true}).click();
+                const oldRow = page.getByRole('row').filter({
+                    has: page.getByRole('link', {name: oldAlias, exact: true}),
+                });
+                await oldRow.getByRole('button', {name: '查看schema', exact: true}).click();
+                const schemaDialog = page.getByRole('dialog', {name: '查看schema'});
+                await schemaDialog.getByText(schema, {exact: true}).waitFor();
+                const readsBeforeDenial = listReads;
+                const authReadsBeforeDenial = authReads;
+
+                authPhase = 'denied';
+                denyList = true;
+                const rejected = page.waitForResponse(response => response.url().endsWith('/auth/context')
+                    && response.status() === 403);
+                const nextList = page.waitForRequest(isList);
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await (await rejected).finished();
+                await nextList;
+                await oldRow.waitFor({state: 'hidden'});
+                await schemaDialog.waitFor({state: 'hidden'});
+                listGate.resolve();
+                const unavailable = page.getByRole('alert').filter({hasText: '图列表暂不可用'});
+                await unavailable.waitFor();
+                assert.equal(await oldRow.isVisible(), false, 'A forbidden list response must not restore the old row');
+                assert.equal(authReads, authReadsBeforeDenial + 1, 'A follow-up 403 must not revalidate auth again');
+
+                denyList = false;
+                alias = readerAlias;
+                const retry = unavailable.getByRole('button', {name: /^重\s*试$/});
+                const readerReload = page.waitForResponse(response => isList(response.request()));
+                await retry.click();
+                assert.equal((await readerReload).status(), 200);
+                const readerRow = page.getByRole('row').filter({
+                    has: page.getByRole('link', {name: readerAlias, exact: true}),
+                });
+                await readerRow.waitFor();
+                assert.equal(await readerRow.getByRole('button', {name: /编辑.*别名/}).count(), 0);
+                assert.equal(await oldRow.count(), 0);
+
+                authPhase = 'retry';
+                alias = freshAlias;
+                const authorized = page.waitForRequest(authUrl);
+                const refreshed = page.waitForResponse(response => isList(response.request()));
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await authorized;
+                assert.equal(listReads, readsBeforeDenial + 2);
+                retryGate.resolve();
+                const response = await refreshed;
+                assert.equal(response.status(), 200);
+                await response.finished();
+                await page.getByRole('link', {name: freshAlias, exact: true}).waitFor();
+                assert.equal(await oldRow.count(), 0);
+                assert.equal(await schemaDialog.count(), 0);
+                await unavailable.waitFor({state: 'hidden'});
+                assert.equal(listReads, readsBeforeDenial + 3);
+            }
+            finally {
+                listGate.resolve();
+                retryGate.resolve();
+                await page.unroute(schemaUrl, schemaRoute);
+                await page.unroute(authUrl, authRoute);
+                await page.unroute(listUrl, listRoute);
+            }
+        });
+        await check('graph clone refreshes for readers and deletion has a single failure notice', async () => {
+            const deleteUrl = '**/api/v1.3/graphspaces/DEFAULT/graphs/default_only';
+            const cloneUrl = '**/api/v1.3/graphspaces/DEFAULT/graphs/hugegraph/clone';
+            const sampleUrl = '**/api/v1.3/graphspaces/DEFAULT/graphs/hugegraph/sample?dataset=hlm';
+            const listUrl = /\/api\/v1\.3\/graphspaces\/DEFAULT\/graphs(?:\?|$)/;
+            const authUrl = '**/api/v1.3/auth/context';
+            const accepted = Promise.withResolvers();
+            const writeGranted = Promise.withResolvers();
+            const readerGranted = Promise.withResolvers();
+            const sampleAccepted = Promise.withResolvers();
+            const attempts = [];
+            let clone;
+            let deleteStatus = 409;
+            let bareThrottle = false;
+            let listReads = 0;
+            let sampleWrites = 0;
+            const deleteRoute = route => {
+                if (route.request().method() !== 'DELETE') return route.fallback();
+                attempts.push(deleteStatus);
+                if (bareThrottle) return route.fulfill({status: 429, body: ''});
+                return route.fulfill({status: deleteStatus, json: {status: deleteStatus, message: deleteStatus === 409
+                    ? '图上还有运行中的任务' : '请求频率过高，请稍后重试。'}});
+            };
+            const cloneRoute = async route => {
+                if (route.request().method() !== 'POST') return route.fallback();
+                const body = route.request().postDataJSON();
+                await accepted.promise;
+                clone = {...graph('DEFAULT', body.name, body.nickname), schemaview: {vertices: [], edges: []},
+                    statistic: {vertex: 0, edge: 0}};
+                return route.fulfill({status: 200, json: {status: 200, data: {name: clone.name}}});
+            };
+            const isGraphList = request => isGraphManagementList(request, 'DEFAULT');
+            const listRoute = route => {
+                if (!isGraphList(route.request())) return route.fallback();
+                listReads++;
+                const records = clone ? [...graphsBySpace.DEFAULT, clone] : graphsBySpace.DEFAULT;
+                return route.fulfill({status: 200, json: {status: 200, data: pageResult(records)}});
+            };
+            const limited = (route, writable) => route.fulfill({status: 200, json: {status: 200, data: {
+                mode: 'AUTH', role: 'USER', username: 'smoke_admin', capabilities: ['graphspaces_read'],
+                actions: {graphspaces: ['read']}, scopes: {all_graphspaces: false, write_graphspaces: writable ? ['DEFAULT'] : []},
+            }}});
+            const readOnly = route => limited(route, false);
+            const pendingReader = async route => {
+                await readerGranted.promise;
+                return limited(route, false);
+            };
+            const writeOnly = async route => {
+                await writeGranted.promise;
+                return limited(route, true);
+            };
+            const sampleRoute = async route => {
+                if (route.request().method() !== 'POST') return route.fallback();
+                sampleWrites++;
+                if (sampleWrites === 2) await sampleAccepted.promise;
+                return route.fulfill({status: 200, json: {status: 200, data: {vertices: 14, edges: 15}}});
+            };
+            const menu = async (card, action) => {
+                await page.getByRole('button', {name: new RegExp(card + '.*更多操作')}).click();
+                await page.getByRole('menuitem', {name: action, exact: true}).click();
+            };
+            await page.route(deleteUrl, deleteRoute);
+            await page.route(cloneUrl, cloneRoute);
+            await page.route(listUrl, listRoute);
+            await page.route(sampleUrl, sampleRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                const confirm = page.getByRole('dialog').filter({hasText: '确定删除图吗?'});
+                await menu('默认空间专属图', '删除');
+                const notices = await captureNotices(page, '.ant-message-error', async () => {
+                    const expectedError = page.locator('.ant-message-error')
+                        .getByText('图上还有运行中的任务', {exact: true});
+                    await confirm.getByRole('button', {name: /确\s*定/}).click();
+                    await expectedError.first().waitFor();
+                    await confirm.waitFor({state: 'hidden'});
+                    await expectedError.first().waitFor({state: 'hidden'});
+                });
+                assert.deepEqual(notices, ['图上还有运行中的任务'], 'DELETE 409 must produce exactly one failure toast');
+                deleteStatus = 429;
+                for (const copy of ['请求频率过高，请稍后重试。', '请求过于频繁，请稍后重试。']) {
+                    await menu('默认空间专属图', '删除');
+                    await confirm.getByRole('button', {name: /确\s*定/}).click();
+                    const warning = page.locator('.ant-modal-confirm-warning').filter({hasText: copy});
+                    await warning.waitFor();
+                    await confirm.waitFor({state: 'hidden'});
+                    assert.equal(await page.locator('.ant-modal-confirm-warning:visible').count(), 1);
+                    assert.equal(await page.getByText('删除失败', {exact: true}).count(), 0);
+                    if (bareThrottle) await screenshot(page, 'graph-delete-rate-limit');
+                    await warning.getByRole('button', {name: '知道了'}).click();
+                    await warning.waitFor({state: 'hidden'});
+                    bareThrottle = true;
+                }
+                assert.deepEqual(attempts, [409, 429, 429]);
+
+                const create = page.getByRole('button', {name: '新建图', exact: true});
+                assert(await create.isVisible());
+                await menu('记忆图', '克隆 Schema');
+                const dialog = page.getByRole('dialog', {name: '克隆图 Schema'});
+                await dialog.getByLabel('克隆图名称').fill('late_copy');
+                await dialog.getByLabel('克隆图显示名称').fill('延迟完成的克隆图');
+                const requested = page.waitForRequest(request => request.method() === 'POST' &&
+                    request.url().endsWith('/graphs/hugegraph/clone'));
+                await dialog.getByRole('button', {name: /确\s*定/}).click();
+                const request = await requested;
+                assert.deepEqual(request.postDataJSON(), {graphspace: 'DEFAULT', name: 'late_copy',
+                    nickname: '延迟完成的克隆图', load_data: 0});
+                await page.route(authUrl, readOnly);
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await dialog.waitFor({state: 'hidden'});
+                const before = listReads;
+                const refreshed = page.waitForResponse(response => isGraphList(response.request()));
+                accepted.resolve();
+                await (await refreshed).finished();
+                assert.equal(listReads, before + 1);
+                await page.getByTitle('默认图空间-延迟完成的克隆图').waitFor();
+                assert.equal(await create.count(), 0);
+                await screenshot(page, 'graph-clone-after-close');
+
+                await page.unroute(authUrl, readOnly);
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await create.waitFor();
+                await menu('记忆图', '红楼梦 Demo 图');
+                const sampleDialog = page.getByRole('dialog').filter({hasText: '构建红楼梦 Demo 图？'});
+                const submitSample = sampleDialog.getByRole('button', {name: '导入示例'});
+                await submitSample.waitFor();
+                await page.route(authUrl, writeOnly);
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await page.waitForFunction(button => button.disabled, await submitSample.elementHandle());
+                assert.equal(sampleWrites, 0);
+                writeGranted.resolve();
+                await submitSample.click();
+                await page.getByText('示例图已就绪：14 个顶点、15 条边', {exact: true}).waitFor();
+                await sampleDialog.waitFor({state: 'hidden'});
+                assert.equal(sampleWrites, 1);
+                assert.equal(await create.count(), 0);
+
+                await menu('记忆图', '红楼梦 Demo 图');
+                const secondSample = page.waitForRequest(request => request.method() === 'POST'
+                    && request.url().endsWith('/graphs/hugegraph/sample?dataset=hlm'));
+                await submitSample.click({noWaitAfter: true});
+                await secondSample;
+                await page.route(authUrl, pendingReader);
+                const readerCheck = page.waitForRequest(authUrl);
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                await readerCheck;
+                const readsWhilePending = listReads;
+                const sampleResult = page.waitForResponse(response => response.request().method() === 'POST'
+                    && response.url().endsWith('/graphs/hugegraph/sample?dataset=hlm'));
+                sampleAccepted.resolve();
+                assert.equal((await sampleResult).status(), 200);
+                await sampleDialog.waitFor({state: 'hidden'});
+                assert.equal(listReads, readsWhilePending);
+                const readerRefresh = page.waitForResponse(response => isGraphList(response.request()));
+                readerGranted.resolve();
+                await (await readerRefresh).finished();
+                assert.equal(listReads, readsWhilePending + 1);
+                assert.equal(sampleWrites, 2);
+            }
+            finally {
+                accepted.resolve();
+                writeGranted.resolve();
+                readerGranted.resolve();
+                sampleAccepted.resolve();
+                await page.unroute(authUrl, readOnly);
+                await page.unroute(authUrl, writeOnly);
+                await page.unroute(authUrl, pendingReader);
+                await page.unroute(deleteUrl, deleteRoute);
+                await page.unroute(cloneUrl, cloneRoute);
+                await page.unroute(listUrl, listRoute);
+                await page.unroute(sampleUrl, sampleRoute);
+            }
+        });
+        await check('confirmed graph writes settle after scope changes and default lookup requires retry', async () => {
+            const authUrl = '**/api/v1.3/auth/context';
+            const graphUrl = /\/api\/v1\.3\/graphspaces\/(?:DEFAULT|soc_graph)\/graphs(?:[/?]|$)/;
+            const records = {DEFAULT: [...graphsBySpace.DEFAULT], soc_graph: [...graphsBySpace.soc_graph]};
+            const listReads = {DEFAULT: 0, soc_graph: 0};
+            const list = space => request => isGraphManagementList(request, space);
+            const response = (route, data) => route.fulfill({status: 200, json: {status: 200, data}});
+            const pending = {
+                deleteDefault: Promise.withResolvers(), deleteSoc: Promise.withResolvers(),
+                sample: Promise.withResolvers(), lookup: Promise.withResolvers(),
+                manager: Promise.withResolvers(), setDefault: Promise.withResolvers(),
+                clear: Promise.withResolvers(),
+                nickname: Promise.withResolvers(), nicknameAfterDenial: Promise.withResolvers(),
+            };
+            const graphPath = (space, resource) => `/api/v1.3/graphspaces/${space}/graphs/${resource}`;
+            const defaultDelete = graphPath('DEFAULT', 'default_only');
+            const socDelete = graphPath('soc_graph', 'second');
+            const samplePath = graphPath('DEFAULT', 'hugegraph/sample');
+            const clearPath = graphPath('DEFAULT', 'hugegraph/clear');
+            const lookupPath = graphPath('DEFAULT', 'default');
+            const defaultPath = graphPath('DEFAULT', 'hugegraph/default');
+            const nicknamePath = graphPath('DEFAULT', 'hugegraph');
+            const savedNickname = '降权后确认的别名';
+            let auth = {reader: false};
+            let preflights = 0;
+            let defaultWrites = 0;
+            let nicknameDetailReads = 0;
+            const remove = (space, name) => {
+                records[space] = records[space].filter(item => item.name !== name);
+            };
+            const updateMemoryGraph = change => {
+                records.DEFAULT = records.DEFAULT.map(item => item.name === 'hugegraph' ? {...item, ...change} : item);
+            };
+            const writes = new Map();
+            const registerWrite = (method, pathname, {dataset, ...write}) => {
+                writes.set(`${method} ${pathname}`, {
+                    ...write, matches: graphRequestMatcher(method, pathname, dataset),
+                    accepted: Promise.withResolvers(),
+                });
+            };
+            registerWrite('DELETE', defaultDelete, {
+                gate: pending.deleteDefault, apply: () => remove('DEFAULT', 'default_only'),
+            });
+            registerWrite('DELETE', socDelete, {
+                gate: pending.deleteSoc, apply: () => remove('soc_graph', 'second'),
+            });
+            registerWrite('POST', samplePath, {gate: pending.sample, dataset: 'hlm',
+                apply: () => updateMemoryGraph({statistic: {vertex: 14, edge: 15}}),
+                data: {vertices: 14, edges: 15},
+            });
+            registerWrite('POST', clearPath, {gate: pending.clear,
+                apply: () => updateMemoryGraph({statistic: {vertex: 0, edge: 0}}),
+            });
+            registerWrite('POST', defaultPath, {
+                gate: pending.setDefault,
+                apply: () => {
+                    defaultWrites++;
+                    updateMemoryGraph({default: true});
+                },
+            });
+            registerWrite('PUT', nicknamePath, {
+                gate: pending.nickname,
+                apply: request => {
+                    assert.deepEqual(request.postDataJSON(), {nickname: savedNickname});
+                    updateMemoryGraph({nickname: savedNickname});
+                },
+            });
+            const graphRoute = async route => {
+                const request = route.request();
+                const url = new URL(request.url());
+                for (const space of Object.keys(records)) {
+                    if (list(space)(request)) {
+                        listReads[space]++;
+                        return response(route, pageResult(records[space]));
+                    }
+                }
+                if (request.method() === 'GET' && url.pathname === lookupPath) {
+                    if (++preflights === 1) await pending.lookup.promise;
+                    return response(route, {default_graph: []});
+                }
+                if (request.method() === 'GET' && url.pathname === nicknamePath + '/get') {
+                    nicknameDetailReads++;
+                }
+                const write = writes.get(`${request.method()} ${url.pathname}`);
+                if (!write?.matches(request)) {
+                    return route.fallback();
+                }
+                // Change the isolated server fixture on receipt, then hold the client's acknowledgment.
+                write.apply(request);
+                write.accepted.resolve();
+                await write.gate.promise;
+                return response(route, write.data ?? {});
+            };
+            const authRoute = async route => {
+                const {reader, gate} = auth;
+                if (gate) await gate.promise;
+                if (reader === 'denied') {
+                    return route.fulfill({status: 403, json: {status: 403, message: '图管理权限已失效'}});
+                }
+                if (!reader) return route.fallback();
+                return response(route, {mode: 'AUTH', role: 'USER', username: 'smoke_admin',
+                    capabilities: ['graphspaces_read'], actions: {graphspaces: ['read']},
+                    scopes: {all_graphspaces: false, write_graphspaces: []}});
+            };
+            const painted = () => page.evaluate(() =>
+                new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            const confirmedResponse = async request => {
+                const reply = await request.response();
+                assert.ok(reply, `The client canceled ${request.method()} ${new URL(request.url()).pathname}`);
+                assert.equal(reply.status(), 200);
+                await reply.finished();
+            };
+            const startAuthRecheck = async (reader, gate) => {
+                auth = {reader, gate};
+                const requested = page.waitForRequest(authUrl);
+                await page.evaluate(() => dispatchEvent(new CustomEvent('hubble:auth-revalidate')));
+                return requested;
+            };
+            const create = page.getByRole('button', {name: '新建图', exact: true});
+            const changeAuth = async reader => {
+                await confirmedResponse(await startAuthRecheck(reader));
+                await painted();
+                await create.waitFor({state: reader ? 'hidden' : 'visible'});
+            };
+            const actions = name => page.getByRole('button', {name: new RegExp(name + '.*更多操作')});
+            const menu = async (name, action) => {
+                await actions(name).click();
+                await page.getByRole('menuitem', {name: action, exact: true}).click();
+            };
+            const requestDuring = async (method, pathname, action) => {
+                const write = writes.get(`${method} ${pathname}`);
+                const requested = page.waitForRequest(write?.matches ?? graphRequestMatcher(method, pathname));
+                requested.catch(() => {});
+                await action();
+                const request = await requested;
+                if (write) await waitForFixtureAcceptance(write.accepted.promise, `${method} ${request.url()}`);
+                return request;
+            };
+            const openDelete = async (name, pathname) => {
+                await menu(name, '删除');
+                const dialog = page.getByRole('dialog').filter({hasText: '确定删除图吗?'});
+                return requestDuring('DELETE', pathname, () => dialog.getByRole('button', {name: /确\s*定/}).click());
+            };
+            const settleWithoutSuccess = async (request, gate, observe) => {
+                const notices = await captureNotices(page, '.ant-message-success', async () => {
+                    gate.resolve();
+                    await confirmedResponse(request);
+                    await observe?.();
+                    await painted();
+                });
+                assert.deepEqual(notices, [], 'A retired write scope must not show a success notice');
+            };
+            const refreshForReader = async (request, gate, rendered) => {
+                const before = listReads.DEFAULT;
+                await changeAuth(true);
+                assert.equal(listReads.DEFAULT, before);
+                const refreshed = page.waitForResponse(reply => list('DEFAULT')(reply.request()));
+                refreshed.catch(() => {});
+                await settleWithoutSuccess(request, gate, async () => {
+                    await (await refreshed).finished();
+                    await rendered();
+                });
+                assert.equal(listReads.DEFAULT, before + 1, 'Refresh the original readable list exactly once');
+            };
+            const switchSpace = async (space, visibleGraph) => {
+                const opened = page.waitForResponse(reply => list(space)(reply.request()));
+                await page.evaluate(name => {
+                    history.pushState(history.state, '', '/graphspace/' + name);
+                    dispatchEvent(new PopStateEvent('popstate', {state: history.state}));
+                }, space);
+                await (await opened).finished();
+                await actions(visibleGraph).waitFor();
+            };
+
+            await page.route(graphUrl, graphRoute);
+            await page.route(authUrl, authRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                await create.waitFor();
+                const deleting = await openDelete('默认空间专属图', defaultDelete);
+                await refreshForReader(deleting, pending.deleteDefault,
+                    () => actions('默认空间专属图').waitFor({state: 'hidden'}));
+
+                await changeAuth(false);
+                await menu('记忆图', '红楼梦 Demo 图');
+                const sampleDialog = page.getByRole('dialog').filter({hasText: '构建红楼梦 Demo 图？'});
+                const sample = await requestDuring('POST', samplePath,
+                    () => sampleDialog.getByRole('button', {name: '导入示例'}).click());
+                const memoryCard = page.locator('.ant-card').filter({has: actions('记忆图')});
+                await refreshForReader(sample, pending.sample,
+                    () => memoryCard.getByTitle('点：14 / 边：15', {exact: true}).waitFor());
+
+                await changeAuth(false);
+                await menu('记忆图', '清空 Schema 与数据');
+                const clearDialog = page.getByRole('dialog', {name: '确认清空图'});
+                await clearDialog.getByPlaceholder('图名', {exact: true}).fill('hugegraph');
+                const clear = await requestDuring('POST', clearPath,
+                    () => clearDialog.getByRole('button', {name: '清空图', exact: true}).click());
+                await refreshForReader(clear, pending.clear,
+                    () => memoryCard.getByTitle('点：0 / 边：0', {exact: true}).waitFor());
+                await clearDialog.waitFor({state: 'hidden'});
+
+                await changeAuth(false);
+                const lookup = await requestDuring('GET', lookupPath, () => menu('记忆图', '设为默认'));
+                const manager = await startAuthRecheck(false, pending.manager);
+                await create.waitFor({state: 'hidden'});
+                pending.lookup.resolve();
+                await confirmedResponse(lookup);
+                await painted();
+                assert.equal(defaultWrites, 0, 'A pending authorization check must prevent automatic default writes');
+                pending.manager.resolve();
+                await confirmedResponse(manager);
+                await create.waitFor();
+                await page.getByText('权限确认完成，请重新设置默认图', {exact: true}).waitFor();
+                assert.equal(defaultWrites, 0, 'Restoring authorization must not silently redo the write');
+                const setting = await requestDuring('POST', defaultPath, () => menu('记忆图', '设为默认'));
+                await refreshForReader(setting, pending.setDefault,
+                    () => memoryCard.getByText('默认', {exact: true}).waitFor());
+                assert.equal(preflights, 2);
+                assert.equal(defaultWrites, 1);
+
+                await changeAuth(false);
+                await switchSpace('soc_graph', '测试图');
+                const crossSpaceNotices = await captureNotices(page, '.ant-message-success', async () => {
+                    const switchingDelete = await openDelete('测试图', socDelete);
+                    await switchSpace('DEFAULT', '记忆图');
+                    await painted();
+                    const before = listReads.DEFAULT;
+                    pending.deleteSoc.resolve();
+                    await confirmedResponse(switchingDelete);
+                    await painted();
+                    assert.equal(listReads.DEFAULT, before, 'A confirmed old-space DELETE must not reload DEFAULT');
+                    assert(await actions('记忆图').isVisible());
+                });
+                assert.deepEqual(crossSpaceNotices, [], 'An old-space DELETE must not show a success notice');
+
+                await page.getByText('列表模式', {exact: true}).click();
+                const row = page.getByRole('row').filter({has: page.getByText('hugegraph', {exact: true})});
+                const editNickname = row.getByRole('button', {name: '编辑 别名 / 备注名'});
+                const rename = async nickname => {
+                    await editNickname.click();
+                    await row.getByRole('textbox', {name: '别名 / 备注名'}).fill(nickname);
+                    return requestDuring('PUT', nicknamePath,
+                        () => row.getByRole('button', {name: '保存', exact: true}).click());
+                };
+                const nickname = await rename(savedNickname);
+                const detailReadsBefore = nicknameDetailReads;
+                await refreshForReader(nickname, pending.nickname, async () => {
+                    await editNickname.waitFor({state: 'hidden'});
+                    await row.getByRole('link', {name: savedNickname}).waitFor();
+                });
+                assert.equal(nicknameDetailReads, detailReadsBefore, 'A retired alias editor must not fetch detail');
+
+                await changeAuth(false);
+                const nicknameAfterDenial = '授权列表重新读取的别名';
+                registerWrite('PUT', nicknamePath, {
+                    gate: pending.nicknameAfterDenial,
+                    apply: request => assert.deepEqual(request.postDataJSON(), {nickname: nicknameAfterDenial}),
+                });
+                const deniedNicknameWrite = await rename(nicknameAfterDenial);
+                const authorizedList = page.waitForResponse(reply => list('DEFAULT')(reply.request()));
+                const deniedContext = await (await startAuthRecheck('denied')).response();
+                assert.equal(deniedContext.status(), 403);
+                await (await authorizedList).finished();
+                await row.getByRole('link', {name: savedNickname}).waitFor();
+                await editNickname.waitFor({state: 'hidden'});
+
+                const readsAfterDenial = listReads.DEFAULT;
+                const reloaded = page.waitForResponse(reply => list('DEFAULT')(reply.request()));
+                reloaded.catch(() => {});
+                updateMemoryGraph({nickname: nicknameAfterDenial});
+                await settleWithoutSuccess(deniedNicknameWrite, pending.nicknameAfterDenial, async () => {
+                    await (await reloaded).finished();
+                    await row.getByRole('link', {name: nicknameAfterDenial}).waitFor();
+                });
+                assert.equal(listReads.DEFAULT, readsAfterDenial + 1);
+                assert.equal(nicknameDetailReads, detailReadsBefore);
+            }
+            finally {
+                for (const gate of Object.values(pending)) gate.resolve();
+                await page.unroute(authUrl, authRoute);
+                await page.unroute(graphUrl, graphRoute);
+            }
         });
         await check('partial import failure shows acknowledged writes and recovery guidance', async () => {
             await page.goto(base + '/gremlin/DEFAULT/hugegraph');
@@ -936,4 +1942,5 @@ async function main() {
 if (require.main === module) {
     main().catch(error => { console.error(error.stack); process.exitCode = 1; });
 }
-module.exports = {sessionFixture, queryFixture, graphViewFixture, graphsBySpace};
+module.exports = {sessionFixture, queryFixture, graphViewFixture, graphsBySpace, isGraphManagementList,
+    captureNotices, graphRequestMatcher, waitForFixtureAcceptance};

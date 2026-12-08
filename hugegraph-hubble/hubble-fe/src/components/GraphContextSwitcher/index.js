@@ -119,12 +119,13 @@ const GraphContextSwitcher = () => {
 
         const request = Symbol('graphspace-options');
         graphspaceRequest.current = request;
+        const requestConfig = {...INLINE_ERROR_CONFIG, shouldHandleResponseEffects: () => !cancelled};
         setLoading(value => ({...value, graphspaces: true}));
         const fetchPage = () => loadGraphspaceOptions({
             pageNo: graphspacePageNo,
             query: graphspaceQuery,
             selected: context.graphspace,
-        }, INLINE_ERROR_CONFIG).then(options => {
+        }, requestConfig).then(options => {
             if (!cancelled) {
                 setGraphspaces(current => mergeGraphOptions(
                     graphspacePageNo > 1 ? [...current, ...options.records] : options.records,
@@ -171,13 +172,14 @@ const GraphContextSwitcher = () => {
 
         const request = Symbol('graph-options');
         graphRequest.current = request;
+        const requestConfig = {...INLINE_ERROR_CONFIG, shouldHandleResponseEffects: () => !cancelled};
         setLoading(value => ({...value, graphs: true}));
         setErrors(value => ({...value, graphs: false}));
         const fetchPage = () => loadGraphOptions(context.graphspace, {
             pageNo: graphPageNo,
             query: graphQuery,
             selected: context.graph,
-        }, INLINE_ERROR_CONFIG).then(options => {
+        }, requestConfig).then(options => {
             if (!cancelled) {
                 setGraphs(current => mergeGraphOptions(
                     graphPageNo > 1 ? [...current, ...options.records] : options.records,

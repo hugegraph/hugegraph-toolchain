@@ -91,17 +91,34 @@ const isUnauthorizedError = error => {
 };
 
 const isLoginRequest = config => config?.url?.endsWith('/auth/login');
+const shouldHandleResponseEffects = config => config?.shouldHandleResponseEffects?.() !== false;
 // Bootstrap retries own inline feedback; other requests retain rate-limit warnings.
 const isSilentConfigRequest = config => config?.url === '/config'
     && config?.suppressBusinessErrorToast === true;
+
+// A caller handling partial success can report the throttled step in context.
+const shouldWarnOnThrottle = config => !config?.suppressThrottleWarning && !isSilentConfigRequest(config);
 
 const showLoginAuthError = response => {
     const errorMessage = response?.data?.message;
     message.error(!_.isEmpty(errorMessage) ? errorMessage : i18n.t('request.failed'));
 };
 
+const handleUnauthorizedResponse = (response, config) => {
+    if (!shouldHandleResponseEffects(config)) return;
+    if (isLoginRequest(config)) {
+        showLoginAuthError(response);
+    }
+    else if (isAuthEnabled()) {
+        redirectToLogin();
+    }
+    else {
+        showRequestError(response?.data);
+    }
+};
+
 const notifyForbidden = config => {
-    if (!config?.url?.includes('/auth/context')) {
+    if (!config?.suppressAuthRevalidation && !config?.url?.includes('/auth/context')) {
         window.dispatchEvent(new CustomEvent(AUTH_REVALIDATE_EVENT));
     }
 };
@@ -163,31 +180,24 @@ instance.interceptors.request.use(
 instance.interceptors.response.use(
     response => {
         sanitizeResponseError(response);
+        const handleEffects = shouldHandleResponseEffects(response.config);
         if (response.status === 401 || response.data?.status === 401) {
-            if (isLoginRequest(response.config)) {
-                showLoginAuthError(response);
-            }
-            else if (isAuthEnabled()) {
-                redirectToLogin();
-            }
-            else {
-                showRequestError(response.data);
-            }
+            handleUnauthorizedResponse(response, response.config);
             return Promise.reject(response);
         }
         else if (response.data?.status === 429) {
-            if (!isSilentConfigRequest(response.config)) {
+            if (handleEffects && shouldWarnOnThrottle(response.config)) {
                 showThrottleWarning(response.data.message);
             }
         }
         else if (response.status === 403 || response.data?.status === 403) {
             if (isLoginRequest(response.config)) {
-                showLoginAuthError(response);
+                if (handleEffects) showLoginAuthError(response);
                 return Promise.reject(response);
             }
-            notifyForbidden(response.config);
+            if (handleEffects) notifyForbidden(response.config);
         }
-        else if (response.data?.status !== 200
+        else if (handleEffects && response.data?.status !== 200
                  && !response.config?.suppressBusinessErrorToast) {
             if (!_.isEmpty(response.data.message)) {
                 message.error(response.data.message);
@@ -203,21 +213,14 @@ instance.interceptors.response.use(
         if (typeof error.message === 'string') {
             error.message = sanitizePublicError(error.message);
         }
+        const handleEffects = shouldHandleResponseEffects(error.config);
         if (isUnauthorizedError(error)) {
-            if (isLoginRequest(error.config)) {
-                showLoginAuthError(error.response);
-            }
-            else if (isAuthEnabled()) {
-                redirectToLogin();
-            }
-            else {
-                showRequestError(error.response?.data);
-            }
+            handleUnauthorizedResponse(error.response, error.config);
             return Promise.reject(error);
         }
         if (error.response?.status === 429
             || error.response?.data?.status === 429) {
-            if (!isSilentConfigRequest(error.config)) {
+            if (handleEffects && shouldWarnOnThrottle(error.config)) {
                 showThrottleWarning(error.response?.data?.message);
             }
             return error.response;
@@ -225,13 +228,13 @@ instance.interceptors.response.use(
         if (error.response?.status === 403
             || error.response?.data?.status === 403) {
             if (isLoginRequest(error.config)) {
-                showLoginAuthError(error.response);
+                if (handleEffects) showLoginAuthError(error.response);
                 return Promise.reject(error);
             }
-            notifyForbidden(error.config);
+            if (handleEffects) notifyForbidden(error.config);
             return Promise.reject(error);
         }
-        if (!error.config?.suppressBusinessErrorToast) {
+        if (handleEffects && !error.config?.suppressBusinessErrorToast) {
             const res = error.response?.data;
             showRequestError(res);
         }
@@ -245,17 +248,18 @@ instance.interceptors.response.use(
 
 const request = {};
 
-const responseData = response => {
+const responseData = (response, preserveThrottleStatus = false) => {
     const data = response?.data;
-    if (data?.status === 401 && isAuthEnabled()) {
+    if (data?.status === 401 && shouldHandleResponseEffects(response?.config) && isAuthEnabled()) {
         redirectToLogin();
     }
-    return data;
+    // The interceptor owns the warning, even when the server returned no JSON body.
+    return preserveThrottleStatus && response?.status === 429 && data?.status !== 429 ? {status: 429} : data;
 };
 
 request.get = async (url, params) => {
     const resposne = await instance.get(`${url}`, params);
-    return responseData(resposne);
+    return responseData(resposne, params?.preserveThrottleStatus);
 };
 
 request.post = async (url, params, config) => {
@@ -265,7 +269,7 @@ request.post = async (url, params, config) => {
         config
     );
 
-    return responseData(resposne);
+    return responseData(resposne, config?.preserveThrottleStatus);
 };
 
 request.put = async (url, params, config) => {
@@ -275,16 +279,16 @@ request.put = async (url, params, config) => {
         config
     );
 
-    return responseData(resposne);
+    return responseData(resposne, config?.preserveThrottleStatus);
 };
 
 request.delete = async (url, params, config) => {
-    const resposne = await instance.delete(
+    const response = await instance.delete(
         `${url}`,
         {...config, params}
     );
 
-    return responseData(resposne);
+    return responseData(response, true);
 };
 
 export default request;

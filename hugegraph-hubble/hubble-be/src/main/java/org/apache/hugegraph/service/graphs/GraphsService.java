@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import lombok.extern.log4j.Log4j2;
 import org.apache.commons.lang.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.time.StopWatch;
 import org.apache.hugegraph.client.RestClient;
 import org.apache.hugegraph.api.graph.GraphMetricsAPI;
@@ -43,6 +44,7 @@ import org.apache.hugegraph.entity.graphs.GraphStatisticsEntity;
 import org.apache.hugegraph.entity.query.ExecuteHistory;
 import org.apache.hugegraph.entity.query.GremlinQuery;
 import org.apache.hugegraph.entity.space.BuiltInEntity;
+import org.apache.hugegraph.exception.ExternalException;
 import org.apache.hugegraph.exception.ServerException;
 import org.apache.hugegraph.loader.util.JsonUtil;
 import org.apache.hugegraph.service.algorithm.AsyncTaskService;
@@ -59,8 +61,10 @@ import org.apache.hugegraph.util.Ex;
 import org.apache.hugegraph.util.HubbleUtil;
 import org.apache.hugegraph.util.PageUtil;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -86,6 +90,10 @@ public class GraphsService {
     private static final Pattern GRAPH_NAME_PATTERN = Pattern.compile(
             "[A-Za-z][A-Za-z0-9_]{0,47}"
     );
+    private static final String SERVER_NOT_FOUND =
+            "class org.apache.hugegraph.exception.NotFoundException";
+    private static final String BAIDU_SERVER_NOT_FOUND =
+            "class com.baidu.hugegraph.exception.NotFoundException";
 
     @Autowired
     private SchemaService schemaService;
@@ -130,7 +138,17 @@ public class GraphsService {
                                    Map<String, String> vermeerInfo) {
         // long storage = getStorage(pdClient, graphSpace, graph);
         Map<String, Object> info = new HashMap<>();
-        info.putAll(client.graphs().getGraph(graph));
+        try {
+            info.putAll(client.graphs().getGraph(graph));
+        } catch (ServerException e) {
+            // Only the Server's named lookup exception establishes graph absence.
+            String exception = e.exception();
+            if (e.status() == Constant.STATUS_NOT_FOUND &&
+                (SERVER_NOT_FOUND.equals(exception) || BAIDU_SERVER_NOT_FOUND.equals(exception))) {
+                throw new NamedGraphAbsentException(e);
+            }
+            throw e;
+        }
         // info.put("storage", storage);
         // Ensure nickname/graphspace fields exist for frontend display
         info.putIfAbsent("nickname", graph);
@@ -434,8 +452,22 @@ public class GraphsService {
     }
 
     public void delete(HugeClient client, String graph, String confirmMessage) {
-        // TODO check if frontend support passing confirm message.
-        client.graphs().dropGraph(graph,confirmMessage);
+        try {
+            client.graphs().dropGraph(graph, confirmMessage);
+        } catch (ServerException e) {
+            if (e.status() >= 500 && e.status() < 600) {
+                throw new ExternalException(e.status(),
+                                            "Graph deletion could not be confirmed", e);
+            }
+            throw e;
+        } catch (Exception e) {
+            // Transport failures can leave the DELETE outcome unknown, even when wrapped.
+            if (ExceptionUtils.indexOfType(e, IOException.class) >= 0) {
+                throw new ExternalException(HttpStatus.BAD_GATEWAY.value(),
+                                            "Graph deletion could not be confirmed", e);
+            }
+            throw e;
+        }
     }
 
     public GraphReadMode graphReadMode(HugeClient client, String graph) {
@@ -855,5 +887,12 @@ public class GraphsService {
         res.put("edge", edgeCount);
         res.put("approximate", true);
         return res;
+    }
+
+    public static final class NamedGraphAbsentException extends ExternalException {
+
+        private NamedGraphAbsentException(ServerException cause) {
+            super(Constant.STATUS_NOT_FOUND, "Graph not found", cause);
+        }
     }
 }

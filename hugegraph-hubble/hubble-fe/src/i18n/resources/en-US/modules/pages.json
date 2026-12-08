@@ -197,14 +197,17 @@
     "set_default_confirm": "Confirm changing the default graph?",
     "set_default": {
       "setting": "Setting default graph...",
-      "success": "Default graph updated"
+      "success": "Default graph updated",
+      "retry_after_recheck": "Permissions confirmed. Select Set Default again."
     },
     "delete_confirm": {
       "title": "Delete this graph?",
       "irreversible": "This operation cannot be undone.",
       "deleting": "Deleting graph...",
+      "in_progress": "A deletion for this graph is already in progress.",
       "success": "Graph deleted",
-      "failed": "Failed to delete graph"
+      "failed": "Failed to delete graph",
+      "unconfirmed": "Deletion was not confirmed. Check the graph list before trying again."
     },
     "clear_confirm": {
       "title": "Confirm graph clear",
@@ -261,13 +264,18 @@
     },
     "form": {
       "title_create": "New Graph",
+      "wait_for_previous_deletion": "The previous graph deletion is unconfirmed. Check its status before reusing the name.",
       "title_edit": "Edit Graph",
       "name": "Graph Name",
       "name_placeholder": "For example: movie_graph",
       "name_help": "The graph name must be unique only within the current GraphSpace; graphs in different GraphSpaces can use the same name. It is used in URLs / APIs / authorization and cannot be changed after creation. Use lowercase letters, digits, and underscores, up to 48 characters",
       "nickname": "Alias / Note",
-      "nickname_placeholder": "Optional, for example: Movie Recommendations",
+      "nickname_placeholder": "Optional, for example: Movie_Recommendations",
       "nickname_help": "An optional display alias or note. It is not used for URL or authorization matching; when empty, the graph name is shown. Use letters, digits, or underscores, up to 48 characters",
+      "detail_loading": "Loading the current graph details.",
+      "detail_load_failed": "Graph details could not be loaded. Retry before saving changes.",
+      "detail_retry": "Retry graph details",
+      "permission_pending": "Graph management permissions have not been confirmed. Saving is temporarily unavailable.",
       "schema": "Graph Schema",
       "sample_hlm": "Red Chamber Demo Graph",
       "sample_rank": "Tiny Movie Rank Demo",
@@ -301,7 +309,7 @@
       "name": "Cloned Graph Name",
       "name_duplicate": "Use a graph name not already present in the destination GraphSpace",
       "nickname_label": "Cloned Graph Display Name",
-      "nickname": "{{nickname}} Copy",
+      "nickname_suffix": "_Copy",
       "nickname_duplicate": "Enter a name different from the source graph",
       "graphspace": "Destination Graph Space",
       "content": "Clone Content",
