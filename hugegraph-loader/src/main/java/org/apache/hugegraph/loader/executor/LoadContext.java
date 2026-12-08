@@ -79,11 +79,11 @@ public final class LoadContext implements Cloneable {
     private final ElementParseGroup parseGroup;
 
     public LoadContext(LoadOptions options) {
-        this(options, false);
+        this(options, null);
     }
 
-    public LoadContext(LoadOptions options, boolean guardedIncremental) {
-        this(options, null, guardedIncremental);
+    public LoadContext(LoadOptions options, String guardedBinding) {
+        this(options, null, guardedBinding);
     }
 
     /**
@@ -93,12 +93,12 @@ public final class LoadContext implements Cloneable {
      */
     public static LoadContext forOffline(LoadOptions options, SchemaCache schemaCache) {
         return new LoadContext(Objects.requireNonNull(options, "options"),
-                               Objects.requireNonNull(schemaCache, "schemaCache"), false);
+                               Objects.requireNonNull(schemaCache, "schemaCache"), null);
     }
 
     @SneakyThrows
-    private LoadContext(LoadOptions options, SchemaCache schemaCache,
-                        boolean guardedIncremental) {
+    private LoadContext(LoadOptions options, SchemaCache schemaCache, String guardedBinding) {
+        boolean guardedIncremental = guardedBinding != null;
         this.timestamp = DateUtil.now("yyyyMMdd-HHmmss");
         this.closed = false;
         this.stopReason = null;
@@ -106,7 +106,7 @@ public final class LoadContext implements Cloneable {
         this.options = options;
         this.guardedIncremental = guardedIncremental;
         this.summary = new LoadSummary();
-        this.oldProgress = schemaCache == null ? LoadProgress.parseForLoad(options, guardedIncremental) :
+        this.oldProgress = schemaCache == null ? LoadProgress.parseForLoad(options, guardedBinding) :
                            LoadProgress.parse(options);
         this.newProgress = guardedIncremental ? this.oldProgress.nextGuardedCheckpoint() : new LoadProgress();
         this.loggers = new ConcurrentHashMap<>();

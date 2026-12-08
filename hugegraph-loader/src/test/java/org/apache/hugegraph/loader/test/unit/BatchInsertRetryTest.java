@@ -37,6 +37,7 @@ import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.mapping.EdgeMapping;
 import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.metrics.LoadMetrics;
+import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.source.file.FileSource;
 import org.apache.hugegraph.loader.task.BatchInsertTask;
 import org.apache.hugegraph.loader.task.TaskManager;
@@ -226,7 +227,8 @@ public class BatchInsertRetryTest {
         if (guardedIncremental) {
             Files.createDirectories(Path.of(LoadUtil.getStructDirPrefix(options)));
         }
-        this.context = new LoadContext(options, guardedIncremental);
+        String binding = guardedIncremental ? LoadProgress.binding(List.of("batch-retry-test")) : null;
+        this.context = new LoadContext(options, binding);
         return this.context;
     }
 

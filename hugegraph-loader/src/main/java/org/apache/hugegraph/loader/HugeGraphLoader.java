@@ -155,11 +155,13 @@ public final class HugeGraphLoader {
         IncrementalRunGuard.requireClear(progressDirectory);
         LoadMapping mapping = LoadMapping.of(options.file);
         IncrementalRunGuard run = null;
+        String guardedBinding = null;
         if (guardIncrementalRun(options, mapping)) {
-            LoadProgress.validateGuardedCheckpoint(options);
+            guardedBinding = guardedCheckpointBinding(options, mapping);
+            LoadProgress.validateGuardedCheckpoint(options, guardedBinding);
             run = IncrementalRunGuard.begin(progressDirectory);
         }
-        HugeGraphLoader loader = new HugeGraphLoader(options, mapping, true, run != null);
+        HugeGraphLoader loader = new HugeGraphLoader(options, mapping, true, guardedBinding);
         configureExecutorThreads(options);
 
         boolean success;
@@ -211,6 +213,16 @@ public final class HugeGraphLoader {
                FileUtils.getFile(source.path()).isFile();
     }
 
+    private static String guardedCheckpointBinding(LoadOptions options, LoadMapping mapping)
+                                                  throws IOException {
+        if (options.usePrefilter || options.vertexEdgeLimit > 0 || !options.shorterIDConfigs.isEmpty()) {
+            throw new LoadException("Protected incremental CSV import does not support --use-prefilter, " +
+                                    "--vertex-edge-limit or --short-id because their state cannot be resumed");
+        }
+        FileSource source = (FileSource) mapping.structs().get(0).input();
+        return LoadProgress.binding(List.of(Path.of(source.path()).toRealPath().toString(), mapping));
+    }
+
     public HugeGraphLoader(String[] args) {
         this(LoadOptions.parseOptions(args));
     }
@@ -235,10 +247,11 @@ public final class HugeGraphLoader {
     }
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
-        this(options, mapping, saveProgress, false);
+        this(options, mapping, saveProgress, null);
     }
 
-    private HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress, boolean guardedIncremental) {
+    private HugeGraphLoader(LoadOptions options, LoadMapping mapping,
+                            boolean saveProgress, String guardedBinding) {
         if (!options.failureMode && options.startFile <= 0 && options.endFile == -1) {
             requireJdbcTableImports(mapping.structs().stream().filter(struct -> !skipInput(struct))
                                            .map(InputStruct::input));
@@ -246,7 +259,7 @@ public final class HugeGraphLoader {
         this.saveProgress = saveProgress;
         this.progressDirectory = options.file != null && options.file.endsWith(Constants.JSON_SUFFIX) ?
                                  Path.of(LoadUtil.getStructDirPrefix(options)) : null;
-        this.context = new LoadContext(options, guardedIncremental);
+        this.context = new LoadContext(options, guardedBinding);
         this.options = options;
         this.mapping = mapping;
         this.manager = new TaskManager(this.context);

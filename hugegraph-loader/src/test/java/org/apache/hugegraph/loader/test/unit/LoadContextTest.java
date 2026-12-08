@@ -1501,7 +1501,7 @@ public class LoadContextTest {
         try {
             Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("-wx------"));
             Assume.assumeFalse(Files.isReadable(directory));
-            Assert.assertThrows(LoadException.class, () -> LoadProgress.parse(options, true),
+            Assert.assertThrows(LoadException.class, () -> LoadProgress.parseForLoad(options, "directory-test"),
                                 error -> Assert.assertTrue(error.getCause() instanceof AccessDeniedException));
         } finally {
             Files.setPosixFilePermissions(directory, original);

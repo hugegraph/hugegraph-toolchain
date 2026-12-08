@@ -29,6 +29,8 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -113,6 +115,18 @@ public final class LoadProgress {
 
     public Map<String, InputProgress> inputProgress() {
         return this.inputProgress;
+    }
+
+    public static String binding(List<?> configuration) {
+        try {
+            return Hashing.sha256().hashBytes(BINDING_MAPPER.writeValueAsBytes(configuration)).toString();
+        } catch (IOException e) {
+            throw new LoadException("Failed to identify checkpoint import configuration", e);
+        }
+    }
+
+    public boolean restored() {
+        return this.restored;
     }
 
     public long totalInputRead() {
@@ -211,17 +225,13 @@ public final class LoadProgress {
         }
     }
 
-    public static LoadProgress parse(LoadOptions options, boolean guardedIncremental) {
-        return guardedIncremental && options.incrementalMode ? readGuardedCheckpoint(options, false) : parse(options);
+    public static void validateGuardedCheckpoint(LoadOptions options, String guardedBinding) {
+        readGuardedCheckpoint(options, guardedBinding, true);
     }
 
-    public static void validateGuardedCheckpoint(LoadOptions options) {
-        readGuardedCheckpoint(options, true);
-    }
-
-    public static LoadProgress parseForLoad(LoadOptions options, boolean guardedIncremental) {
-        if (guardedIncremental) {
-            return readGuardedCheckpoint(options, false);
+    public static LoadProgress parseForLoad(LoadOptions options, String guardedBinding) {
+        if (guardedBinding != null) {
+            return readGuardedCheckpoint(options, guardedBinding, false);
         }
         LoadProgress progress = parse(options);
         if (progress.checkpointTarget != null) {
@@ -237,7 +247,8 @@ public final class LoadProgress {
         return progress;
     }
 
-    private static LoadProgress readGuardedCheckpoint(LoadOptions options, boolean allowMissingDirectory) {
+    private static LoadProgress readGuardedCheckpoint(LoadOptions options, String guardedBinding,
+                                                      boolean allowMissingDirectory) {
         if (!options.incrementalMode || options.direct || (options.pdPeers != null && !options.pdPeers.isEmpty())) {
             throw new LoadException("Protected incremental import requires incremental mode " +
                                     "and a configured HTTP endpoint");
@@ -254,7 +265,7 @@ public final class LoadProgress {
                 latest = null;
             }
 
-            CheckpointTarget expected = CheckpointTarget.configured(options);
+            CheckpointTarget expected = CheckpointTarget.configured(options, guardedBinding);
             if (latest == null) {
                 return new LoadProgress(expected);
             }
@@ -271,9 +282,16 @@ public final class LoadProgress {
             throw new LoadException("Checkpoint has no guarded target binding. " +
                                     "Reconcile the target before starting protected incremental import.");
         }
-        if (!this.checkpointTarget.equals(expected)) {
+        if (!Objects.equals(this.checkpointTarget.endpoint(), expected.endpoint()) ||
+            !Objects.equals(this.checkpointTarget.graphSpace(), expected.graphSpace()) ||
+            !Objects.equals(this.checkpointTarget.graph(), expected.graph())) {
             throw new LoadException("Checkpoint target does not match the configured endpoint, graph space, " +
                                     "or graph. Reconcile the target before starting protected incremental import.");
+        }
+        if (!Objects.equals(this.checkpointTarget.format(), expected.format()) ||
+            !Objects.equals(this.checkpointTarget.configuration(), expected.configuration())) {
+            throw new LoadException("Checkpoint import mapping or Loader options do not match. " +
+                                    "Reconcile the target before starting protected incremental import.");
         }
     }
 
@@ -322,9 +340,10 @@ public final class LoadProgress {
     private record CheckpointTarget(@JsonProperty("format") String format,
                                     @JsonProperty("endpoint") String endpoint,
                                     @JsonProperty("graph_space") String graphSpace,
-                                    @JsonProperty("graph") String graph) {
+                                    @JsonProperty("graph") String graph,
+                                    @JsonProperty("configuration") String configuration) {
 
-        private static CheckpointTarget configured(LoadOptions options) {
+        private static CheckpointTarget configured(LoadOptions options, String guardedBinding) {
             if (options.host == null || options.host.isBlank() || options.graph == null || options.graph.isEmpty()) {
                 throw new LoadException("Protected incremental import requires a direct endpoint and a graph name");
             }
@@ -337,7 +356,8 @@ public final class LoadProgress {
                                         "with only scheme, host and port");
             }
             String graphSpace = HugeClient.builder(address, options.graphSpace, options.graph).graphSpace();
-            return new CheckpointTarget("guarded-endpoint-v1", endpoint.toString(), graphSpace, options.graph);
+            return new CheckpointTarget("guarded-endpoint-v2", endpoint.toString(), graphSpace,
+                                        options.graph, guardedBinding);
         }
     }
 
