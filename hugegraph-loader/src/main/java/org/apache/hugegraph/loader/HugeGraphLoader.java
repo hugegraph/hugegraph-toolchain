@@ -44,6 +44,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hugegraph.loader.progress.IncrementalRunGuard;
 import org.apache.hugegraph.loader.progress.InputProgress;
+import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.task.GlobalExecutorManager;
 import org.apache.hugegraph.loader.task.ParseTaskBuilder;
 import org.apache.hugegraph.loader.task.ParseTaskBuilder.ParseTask;
@@ -141,6 +142,7 @@ public final class HugeGraphLoader {
             IncrementalRunGuard.requireClear(progressDirectory);
             LoadMapping mapping = LoadMapping.of(options.file);
             if (guardIncrementalRun(options, mapping)) {
+                LoadProgress.validateGuardedCheckpoint(options);
                 run = IncrementalRunGuard.begin(progressDirectory);
             }
             loader = new HugeGraphLoader(options, mapping, true, run != null);

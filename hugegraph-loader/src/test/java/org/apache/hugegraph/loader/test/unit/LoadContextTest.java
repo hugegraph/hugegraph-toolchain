@@ -1892,6 +1892,21 @@ public class LoadContextTest {
             Assert.assertArrayEquals(priorCheckpoint, Files.readAllBytes(checkpoint));
             Assert.assertTrue(rejected, rejected.contains("Checkpoint target does not match"));
 
+            int firstRequests = first.requests;
+            String unguarded = this.runIncrementalCli(first, mapping, 1, "--incremental-mode", "false");
+            Assert.assertTrue(unguarded, unguarded.contains("Checkpoint has a guarded target binding"));
+            Assert.assertEquals(firstRequests, first.requests);
+            Assert.assertArrayEquals(priorCheckpoint, Files.readAllBytes(checkpoint));
+
+            LoadOptions offline = new LoadOptions();
+            offline.file = mapping.toString();
+            SchemaCache schema = new SchemaCache(List.of(), List.of(), List.of());
+            LoadContext offlineContext = LoadContext.forOffline(offline, schema);
+            Assert.assertNull(offlineContext.client());
+            offlineContext.close();
+            Assert.assertEquals(firstRequests, first.requests);
+            Assert.assertArrayEquals(priorCheckpoint, Files.readAllBytes(checkpoint));
+
             this.runIncrementalCli(first, mapping, 0, "--incremental-mode", "true");
             Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(first.submittedVertexIds));
         }
