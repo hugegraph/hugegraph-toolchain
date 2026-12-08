@@ -407,6 +407,41 @@ public class GraphSpaceUserServiceTest {
     }
 
     @Test
+    public void testReconciliationRestoresAdminBeforeCustomRole() {
+        User user = user("u-1", "alice");
+        BelongEntity custom = BelongEntity.builder()
+                                          .id("belong-1")
+                                          .userId("u-1")
+                                          .roleId("role-1")
+                                          .build();
+        Mockito.when(this.client.findUserByName("alice")).thenReturn(user);
+        Mockito.when(this.auth.getUser("u-1")).thenReturn(user);
+        Mockito.when(this.graphSpace.listGraphSpace()).thenReturn(List.of("first", "second"));
+        Mockito.when(this.auth.listSpaceAdmin("first"))
+               .thenReturn(List.of("alice"), List.of("alice"), Collections.emptyList());
+        Mockito.when(this.belongService.capturePresetAssignments(this.client, "first", "u-1"))
+               .thenReturn(List.of(custom));
+        Mockito.when(this.auth.listSpaceMember("second")).thenReturn(List.of("alice"));
+        RuntimeException failure = new RuntimeException("second space failed");
+        Mockito.when(this.graphSpace.setDefaultRole("second", "alice", "observer"))
+               .thenThrow(failure);
+
+        Throwable error = Assert.assertThrows(
+                RuntimeException.class,
+                () -> this.service.applyPermissionPresets(
+                        this.client, "alice", List.of(permission("second", "GS_READ_ONLY")),
+                        "GS_READ_ONLY"));
+
+        Assert.assertSame(failure, error);
+        InOrder rollback = Mockito.inOrder(this.auth, this.belongService);
+        rollback.verify(this.auth).delSpaceAdmin("alice", "first");
+        rollback.verify(this.auth).addSpaceAdmin("alice", "first");
+        rollback.verify(this.belongService)
+                .restorePresetAssignment(this.client, "first", "u-1", "role-1");
+        Mockito.verify(this.auth, Mockito.never()).addSpaceMember("alice", "first");
+    }
+
+    @Test
     public void testNewMemberResolvesIdAfterUsernameMembership() {
         User user = user("u-1", "alice");
         Mockito.when(this.auth.listSpaceMember("team"))

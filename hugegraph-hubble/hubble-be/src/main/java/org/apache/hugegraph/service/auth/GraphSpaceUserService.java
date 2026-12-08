@@ -425,15 +425,7 @@ public class GraphSpaceUserService extends AuthService {
         if (previous.member) {
             this.rollbackNewMember(client, graphSpace, username, true, failure);
         }
-        previous.customRoles.forEach(belong -> this.tryRestore(() ->
-                this.belongService.restorePresetAssignment(client, graphSpace, userId, belong.getRoleId()),
-                graphSpace, userId, "custom role " + belong.getRoleId(), failure));
-        this.tryRestore(() -> this.restoreDefaultRole(
-                client, graphSpace, username, "analyst", previous.analyst),
-                        graphSpace, userId, "analyst role", failure);
-        this.tryRestore(() -> this.restoreDefaultRole(
-                client, graphSpace, username, "observer", previous.observer),
-                        graphSpace, userId, "observer role", failure);
+        // Restore the account's previous space access before recreating custom roles.
         this.tryRestore(() -> {
             boolean current = client.auth().listSpaceAdmin(graphSpace)
                                     .contains(username);
@@ -443,6 +435,15 @@ public class GraphSpaceUserService extends AuthService {
                 client.auth().delSpaceAdmin(username, graphSpace);
             }
         }, graphSpace, userId, "administrator", failure);
+        previous.customRoles.forEach(belong -> this.tryRestore(() ->
+                this.belongService.restorePresetAssignment(client, graphSpace, userId, belong.getRoleId()),
+                graphSpace, userId, "custom role " + belong.getRoleId(), failure));
+        this.tryRestore(() -> this.restoreDefaultRole(
+                client, graphSpace, username, "analyst", previous.analyst),
+                        graphSpace, userId, "analyst role", failure);
+        this.tryRestore(() -> this.restoreDefaultRole(
+                client, graphSpace, username, "observer", previous.observer),
+                        graphSpace, userId, "observer role", failure);
         if (!previous.member) {
             this.rollbackNewMember(client, graphSpace, username, false, failure);
         }
