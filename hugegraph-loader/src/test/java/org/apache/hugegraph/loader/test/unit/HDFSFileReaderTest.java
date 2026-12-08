@@ -21,11 +21,13 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -42,6 +44,7 @@ import org.apache.hugegraph.loader.source.InputSource;
 import org.apache.hugegraph.loader.source.hdfs.HDFSSource;
 import org.apache.hugegraph.loader.util.JsonUtil;
 import org.apache.hugegraph.testutil.Assert;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -130,6 +133,61 @@ public class HDFSFileReaderTest {
             Assert.assertSame(external, UserGroupInformation.getLoginUser());
         } finally {
             UserGroupInformation.setLoginUser(original);
+        }
+    }
+
+    @Test
+    public void testSharedReadersKeepCredentialPathAndAcceptEquivalentSites() throws Exception {
+        Assume.assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        Path root = this.folder.newFolder().toPath();
+        Path real = Files.createDirectory(root.resolve("real"));
+        Path nested = Files.createDirectory(real.resolve("nested"));
+        Path link = Files.createSymbolicLink(root.resolve("link"), nested);
+        Path krb5 = Files.writeString(real.resolve("krb5.conf"), "selected");
+        Files.writeString(root.resolve("krb5.conf"), "other");
+        Files.createFile(real.resolve("user.keytab"));
+        Path data = Files.writeString(root.resolve("person.csv"), "name\nmarko\n");
+        Map<String, Object> kerberos = Map.of("enable", true, "principal", "fixture",
+                                             "krb5_conf", link.resolve("../krb5.conf").toString(),
+                                             "keytab", link.resolve("../user.keytab").toString());
+        Path output = root.resolve("reader.log");
+        List<String> command = new java.util.ArrayList<>(List.of(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), CompatibleReaders.class.getName(),
+                krb5.toString()));
+        for (String name : List.of("first", "copy")) {
+            Path site = Files.writeString(root.resolve(name + ".xml"), """
+                    <configuration>
+                      <property><name>fs.defaultFS</name><value>file:///</value></property>
+                      <property><name>hadoop.security.authentication</name><value>simple</value></property>
+                    </configuration>
+                    """);
+            Path mapping = Files.writeString(root.resolve(name + ".json"), JsonUtil.toJson(Map.of(
+                    "type", "HDFS", "path", data.toString(), "core_site_path", site.toString(),
+                    "kerberos_config", kerberos)));
+            command.add(mapping.toString());
+        }
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        try {
+            Assert.assertTrue("HDFS reader fixture timed out", process.waitFor(20, TimeUnit.SECONDS));
+            Assert.assertEquals(Files.readString(output), 0, process.exitValue());
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
+        }
+    }
+
+    public static final class CompatibleReaders {
+
+        public static void main(String[] args) throws Exception {
+            for (String path : List.of(args[1], args[2])) {
+                HDFSSource source = (HDFSSource) JsonUtil.fromJson(Files.readString(Path.of(path)), InputSource.class);
+                HDFSFileReader reader = new HDFSFileReader(source);
+                Assert.assertTrue(reader.fileSystem().exists(new org.apache.hadoop.fs.Path(source.path())));
+            }
+            Path configured = Path.of(System.getProperty("java.security.krb5.conf"));
+            Assert.assertTrue(Files.isSameFile(Path.of(args[0]), configured));
         }
     }
 

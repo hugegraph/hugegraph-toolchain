@@ -142,8 +142,8 @@ Loader checks which slots a file range selects before writing to the graph if a 
 exclude shared Kafka inputs or includes secured HDFS inputs. Kerberos-enabled HDFS mappings are
 listed in a separate JVM using the configured `core_site_path`, `hdfs_site_path`, and
 `kerberos_config`. Use `JAVA_TOOL_OPTIONS` for any additional Java security properties both JVMs
-need. A run uses one Kerberos principal, keytab, krb5 configuration, and set of Hadoop site files.
-Run separate Loader processes for different settings.
+need. A run uses one Kerberos principal, keytab, krb5 configuration, and compatible Hadoop
+security settings. Run separate Loader processes for different security settings.
 Hadoop applies its security configuration JVM-wide. If HDFS listing succeeds but the Loader
 process fails to activate the selected keytab, restart Loader before trying Kerberos again.
 

@@ -134,7 +134,7 @@ public final class HugeGraphLoader {
 
         boolean success = false;
         try {
-            success = loader.load();
+            success = loader.load(true);
         } finally {
             try {
                 loader.shutdown();
@@ -225,10 +225,14 @@ public final class HugeGraphLoader {
     }
 
     public boolean load() {
+        return this.load(false);
+    }
+
+    private boolean load(boolean standalone) {
         PreparedPhases prepared = this.prepareSelectedInputs();
         if (prepared != null) {
             try {
-                HDFSFileReader.activateKerberosInputs(prepared.inputs());
+                HDFSFileReader.activateKerberosInputs(prepared.inputs(), standalone);
             } catch (RuntimeException | Error failure) {
                 prepared.close(failure);
                 throw failure;
