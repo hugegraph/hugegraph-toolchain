@@ -26,7 +26,9 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.List;
 
+import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.flink.HugeGraphFlinkCDCLoader;
 import org.apache.hugegraph.loader.flink.HugeGraphOutputFormat;
@@ -87,6 +89,28 @@ public class FlinkSinkSerializationTest {
             Throwable failure = Assert.assertThrows(IllegalArgumentException.class,
                     () -> new HugeGraphFlinkCDCLoader(args));
             Assert.assertTrue(failure.getMessage().contains("--migrate-legacy-csv-checkpoint"));
+        } finally {
+            Files.deleteIfExists(mapping);
+        }
+    }
+
+    @Test
+    public void testJdbcFiltersRejectedBeforeStartingCdc() throws Exception {
+        String config = """
+                {"vertices":[{"label":"person","id":"id","input":{
+                  "type":"jdbc","vendor":"mysql","url":"jdbc:mysql://127.0.0.1:1",
+                  "database":"fixture","table":"person","username":"fixture","password":"","%s":"%s"}}]}
+                """;
+        Path mapping = Files.createTempFile("flink-jdbc-preflight-", ".json");
+        try {
+            String[] args = {"--file", mapping.toString(), "--graph", "fixture"};
+            HugeGraphFlinkCDCLoader loader = new HugeGraphFlinkCDCLoader(args);
+            for (String field : List.of("custom_sql", "where")) {
+                String value = field.equals("where") ? "id > 10" : "SELECT id FROM person";
+                Files.writeString(mapping, config.formatted(field, value));
+                Throwable failure = Assert.assertThrows(LoadException.class, loader::load);
+                Assert.assertTrue(failure.getMessage().contains("Flink CDC JDBC"));
+            }
         } finally {
             Files.deleteIfExists(mapping);
         }

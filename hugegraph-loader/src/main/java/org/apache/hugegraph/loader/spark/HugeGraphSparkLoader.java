@@ -141,7 +141,7 @@ public class HugeGraphSparkLoader implements Serializable {
         checkLoadOptions(this.loadOptions);
         LoadMapping mapping = LoadMapping.of(this.loadOptions.file);
         List<InputStruct> structs = mapping.structs();
-        checkHeaders(structs);
+        checkInputs(structs);
         SparkConf conf = new SparkConf();
         boolean sinkType = this.loadOptions.sinkType;
         //if (!sinkType) {
@@ -209,7 +209,7 @@ public class HugeGraphSparkLoader implements Serializable {
         }
     }
 
-    static void checkHeaders(List<InputStruct> structs) {
+    static void checkInputs(List<InputStruct> structs) {
         for (InputStruct struct : structs) {
             switch (struct.input().type()) {
                 case FILE:
@@ -233,6 +233,9 @@ public class HugeGraphSparkLoader implements Serializable {
                                                 "be true); see docs/spark-java17.md",
                                                 source.format(), source.path());
                     }
+                    break;
+                case JDBC:
+                    ((JDBCSource) struct.input()).requireUnfilteredTable("Spark");
                     break;
                 default:
                     break;

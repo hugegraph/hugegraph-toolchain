@@ -90,6 +90,13 @@ public class JDBCSource extends AbstractSource {
         return this;
     }
 
+    public void requireUnfilteredTable(String engine) {
+        if (StringUtils.isBlank(this.table) || StringUtils.isNotBlank(this.customSQL) ||
+            StringUtils.isNotBlank(this.where)) {
+            throw new LoadException("%s JDBC input requires table without custom_sql or where.", engine);
+        }
+    }
+
     public JDBCVendor vendor() {
         return this.vendor;
     }

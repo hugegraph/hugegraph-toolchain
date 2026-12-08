@@ -249,7 +249,8 @@ With `bin/hugegraph-loader.sh`, JDBC imports read the configured `table` and app
 present. The importer rejects a nonblank `custom_sql` on selected JDBC inputs before opening the
 source or writing to the graph. Remove that field and express the filter in `where` when possible.
 
-On the Spark JDBC path, `table` alone controls the query.
+Spark JDBC and Flink CDC require a `table` and reject nonblank `custom_sql` and `where` before
+starting the job. For a JDBC import filtered by `where`, use `bin/hugegraph-loader.sh`.
 
 #### Graph mode during startup and cleanup
 

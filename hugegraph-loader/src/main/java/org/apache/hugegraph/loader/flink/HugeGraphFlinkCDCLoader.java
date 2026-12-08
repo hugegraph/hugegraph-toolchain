@@ -65,6 +65,12 @@ public class HugeGraphFlinkCDCLoader {
     public void load() {
         LoadMapping mapping = LoadMapping.of(this.loadOptions.file);
         List<InputStruct> structs = mapping.structs();
+        for (InputStruct struct : structs) {
+            if (!(struct.input() instanceof JDBCSource input)) {
+                throw new LoadException("Flink CDC requires a JDBC table input.");
+            }
+            input.requireUnfilteredTable("Flink CDC");
+        }
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
 
         for (InputStruct struct : structs) {
