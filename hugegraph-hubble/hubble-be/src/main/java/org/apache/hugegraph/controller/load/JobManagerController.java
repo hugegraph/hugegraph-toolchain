@@ -97,6 +97,8 @@ public class JobManagerController extends BaseController {
             if (this.service.getTask(entity.getJobName(), graphSpace, graph) != null) {
                 throw new InternalException("job.manager.job-name.repeated");
             }
+            // Allocate a new identity so creation cannot reattach deleted jobs' tasks.
+            entity.setId(null);
             entity.setGraphSpace(graphSpace);
             entity.setGraph(graph);
             entity.setJobStatus(JobStatus.DEFAULT);
@@ -184,7 +186,7 @@ public class JobManagerController extends BaseController {
         }
         entity.setJobName(newEntity.getJobName());
         entity.setJobRemarks(newEntity.getJobRemarks());
-        this.service.update(entity);
+        this.service.updateDetails(entity);
         return entity;
     }
 
@@ -210,7 +212,7 @@ public class JobManagerController extends BaseController {
                     // still references its file id
                     reason = LoadTaskService.NO_ERROR_FILE_REASON;
                 } else {
-                    reason = this.taskService.readLoadFailedReason(mapping);
+                    reason = this.taskService.readLoadFailedReason(task, mapping);
                 }
             }
             reasonResult.setTaskId(task.getId());

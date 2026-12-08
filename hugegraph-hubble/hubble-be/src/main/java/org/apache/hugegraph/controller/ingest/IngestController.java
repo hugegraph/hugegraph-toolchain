@@ -311,7 +311,8 @@ public class IngestController extends BaseController {
             vo.ingestionOption = option;
 
             // Build ingestion_mapping with structs from file mappings
-            List<LoadTask> tasks = loadTaskService.taskListByJob(job.getId());
+            List<LoadTask> tasks = loadTaskService.taskMetadataByJob(job.getId());
+            tasks.forEach(loadTaskService::presentDispatchStatus);
             List<Map<String, Object>> structs = tasks.stream().map(t -> {
                 Map<String, Object> struct = new HashMap<>();
                 Map<String, Object> input = new HashMap<>();
@@ -377,28 +378,25 @@ public class IngestController extends BaseController {
 
     @PutMapping("/tasks/{id}/enable")
     public Response enableTask(@PathVariable("id") int id) {
-        JobManager job = jobManagerService.get(id);
-        if (job == null) {
-            return Response.builder().status(Constant.STATUS_NOT_FOUND)
-                           .message("Task not found: " + id).build();
-        }
-        this.requireJobWrite(job);
-        job.setJobStatus(JobStatus.DEFAULT);
-        jobManagerService.update(job);
-        return Response.builder().status(Constant.STATUS_OK).build();
+        return this.changeTaskScheduleStatus(id, JobStatus.DEFAULT);
     }
 
     @PutMapping("/tasks/{id}/disable")
     public Response disableTask(@PathVariable("id") int id) {
-        JobManager job = jobManagerService.get(id);
-        if (job == null) {
-            return Response.builder().status(Constant.STATUS_NOT_FOUND)
-                           .message("Task not found: " + id).build();
+        return this.changeTaskScheduleStatus(id, JobStatus.FAILED);
+    }
+
+    private Response changeTaskScheduleStatus(int id, JobStatus status) {
+        try (LoadTaskService.TaskReservation reservation = this.jobManagerService.reserveJob(id)) {
+            JobManager job = this.jobManagerService.get(id);
+            if (job == null) {
+                return Response.builder().status(Constant.STATUS_NOT_FOUND)
+                               .message("Task not found: " + id).build();
+            }
+            this.requireJobWrite(job);
+            this.jobManagerService.changeScheduleStatus(job, status);
+            return Response.builder().status(Constant.STATUS_OK).build();
         }
-        this.requireJobWrite(job);
-        job.setJobStatus(JobStatus.FAILED);
-        jobManagerService.update(job);
-        return Response.builder().status(Constant.STATUS_OK).build();
     }
 
     // ===== Job endpoints (load_task table) =====
@@ -415,7 +413,7 @@ public class IngestController extends BaseController {
                            .message("Task not found: " + taskId).build();
         }
         this.requireJobAccess(job);
-        List<LoadTask> tasks = loadTaskService.taskListByJob(taskId);
+        List<LoadTask> tasks = loadTaskService.taskMetadataByJob(taskId);
 
         // Manual pagination
         int total = tasks.size();
@@ -427,6 +425,7 @@ public class IngestController extends BaseController {
             JobVO vo = new JobVO();
             vo.jobId = t.getId();
             vo.taskId = t.getJobId();
+            loadTaskService.presentDispatchStatus(t);
             vo.jobStatus = t.getStatus().name();
             vo.jobMessage = "";
             vo.createTime = t.getCreateTime();
@@ -463,6 +462,7 @@ public class IngestController extends BaseController {
                            .message("Job not found: " + id).build();
         }
         this.requireLoadTaskAccess(task);
+        loadTaskService.presentDispatchStatus(task);
         return Response.builder().status(Constant.STATUS_OK).data(task).build();
     }
 

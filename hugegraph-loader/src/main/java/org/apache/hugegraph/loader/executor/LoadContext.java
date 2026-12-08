@@ -21,6 +21,8 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.progress.LoadProgress;
@@ -77,7 +79,11 @@ public final class LoadContext implements Cloneable {
     private final ElementParseGroup parseGroup;
 
     public LoadContext(LoadOptions options) {
-        this(options, null);
+        this(options, null, null);
+    }
+
+    public LoadContext(LoadOptions options, Consumer<Throwable> onClosedInitializationFailure) {
+        this(options, null, onClosedInitializationFailure);
     }
 
     /**
@@ -87,11 +93,12 @@ public final class LoadContext implements Cloneable {
      */
     public static LoadContext forOffline(LoadOptions options, SchemaCache schemaCache) {
         return new LoadContext(Objects.requireNonNull(options, "options"),
-                               Objects.requireNonNull(schemaCache, "schemaCache"));
+                               Objects.requireNonNull(schemaCache, "schemaCache"), null);
     }
 
     @SneakyThrows
-    private LoadContext(LoadOptions options, SchemaCache schemaCache) {
+    private LoadContext(LoadOptions options, SchemaCache schemaCache,
+                        Consumer<Throwable> onClosedInitializationFailure) {
         this.timestamp = DateUtil.now("yyyyMMdd-HHmmss");
         this.closed = false;
         this.stopReason = null;
@@ -101,17 +108,50 @@ public final class LoadContext implements Cloneable {
         this.oldProgress = LoadProgress.parse(options);
         this.newProgress = new LoadProgress();
         this.loggers = new ConcurrentHashMap<>();
-        this.client = schemaCache == null ? HugeClientHolder.create(options) : null;
-        if (this.client != null && this.options.direct) {
-            // options implements ShallowClone
-            LoadOptions indirectOptions = (LoadOptions) options.clone();
-            indirectOptions.direct = false;
-            this.indirectClient = HugeClientHolder.create(indirectOptions);
-        } else {
-            this.indirectClient = this.client;
-        }
+        this.client = schemaCache == null ? openClient(options, onClosedInitializationFailure) : null;
+        this.indirectClient = this.client != null && this.options.direct ?
+                              this.openIndirectClient(options, onClosedInitializationFailure) : this.client;
         this.schemaCache = schemaCache == null ? new SchemaCache(this.client) : schemaCache;
         this.parseGroup = ElementParseGroup.create(options);
+    }
+
+    private static HugeClient openClient(LoadOptions options, Consumer<Throwable> onClosedInitializationFailure) {
+        return onClosedInitializationFailure == null ? HugeClientHolder.create(options) :
+               HugeClientHolder.create(options, onClosedInitializationFailure);
+    }
+
+    private HugeClient openIndirectClient(LoadOptions options, Consumer<Throwable> onClosedInitializationFailure)
+                                          throws CloneNotSupportedException {
+        AtomicBoolean indirectClientClosed = new AtomicBoolean();
+        try {
+            LoadOptions indirectOptions = (LoadOptions) options.clone();
+            indirectOptions.direct = false;
+            return openClient(indirectOptions, onClosedInitializationFailure == null ? null :
+                                               failure -> indirectClientClosed.set(true));
+        } catch (Throwable failure) {
+            try {
+                this.client.close();
+            } catch (Throwable cleanupFailure) {
+                if (cleanupFailure instanceof Error && !(failure instanceof Error)) {
+                    cleanupFailure.addSuppressed(failure);
+                    throw (Error) cleanupFailure;
+                }
+                if (failure != cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+                throw failure;
+            }
+            if (indirectClientClosed.get()) {
+                try {
+                    onClosedInitializationFailure.accept(failure);
+                } catch (Throwable observerFailure) {
+                    if (failure != observerFailure) {
+                        failure.addSuppressed(observerFailure);
+                    }
+                }
+            }
+            throw failure;
+        }
     }
 
     public String timestamp() {

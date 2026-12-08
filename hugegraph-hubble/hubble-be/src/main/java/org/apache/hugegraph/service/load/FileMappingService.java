@@ -128,6 +128,10 @@ public class FileMappingService {
         return this.mapper.selectList(null);
     }
 
+    boolean hasMappingsForJob(int jobId) {
+        return this.mapper.exists(Wrappers.<FileMapping>query().eq("job_id", jobId));
+    }
+
     public List<FileMapping> listByJob(int jobId) {
         QueryWrapper<FileMapping> query = Wrappers.query();
         query.eq("job_id", jobId);
@@ -390,7 +394,9 @@ public class FileMappingService {
                          "parent directory", mapping.getId(), mapping.getPath());
                 return;
             }
-            this.deletePathIfExists(parentDir, mapping.getId());
+            // A direct upload has no private directory to remove.
+            File target = parentDir.toPath().equals(this.uploadRootPath()) ? file : parentDir;
+            this.deletePathIfExists(target, mapping.getId());
         }
     }
 
@@ -403,6 +409,7 @@ public class FileMappingService {
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
     public void deleteOrphanedJobFiles() {
         this.cleanupMappings(this.listOrphanedJobFiles());
+        this.taskService.cleanupDetachedTaskArtifacts();
     }
 
     @Scheduled(fixedRate = 10 * 60 * 1000, scheduler = "maintenanceScheduler")
@@ -429,17 +436,21 @@ public class FileMappingService {
 
     private void deletePathIfExists(File path, int mappingId) {
         File safePath = this.requirePathUnderUploadRoot(path);
+        Path uploadRoot = this.uploadRootPath();
+        if (safePath.toPath().equals(uploadRoot)) {
+            throw new InternalException("load.upload.file.path.outside-root", safePath, uploadRoot);
+        }
         if (!safePath.exists()) {
             log.info("Skip deleting path {} for mapping {} because it no " +
                      "longer exists", safePath, mappingId);
             return;
         }
 
-        log.info("Prepare to delete directory {}", safePath);
+        log.info("Prepare to delete path {}", safePath);
         try {
             FileUtils.forceDelete(safePath);
         } catch (IOException e) {
-            throw new InternalException("Failed to delete directory " +
+            throw new InternalException("Failed to delete path " +
                                         "corresponded to the file id %s, " +
                                         "please delete it manually",
                                         e, mappingId);
@@ -499,14 +510,18 @@ public class FileMappingService {
     }
 
     private File requirePathUnderUploadRoot(File file) {
-        Path uploadRootPath = this.normalizePath(new File(
-                this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
+        Path uploadRootPath = this.uploadRootPath();
         Path targetPath = this.normalizePath(file);
-        if (!targetPath.startsWith(uploadRootPath)) {
+        if (!targetPath.startsWith(uploadRootPath) ||
+            LoadTaskArtifacts.isReservedSource(uploadRootPath, targetPath)) {
             throw new InternalException("load.upload.file.path.outside-root",
                                         targetPath, uploadRootPath);
         }
         return targetPath.toFile();
+    }
+
+    private Path uploadRootPath() {
+        return this.normalizePath(new File(this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION)));
     }
 
     private Path normalizePath(File file) {

@@ -409,7 +409,7 @@ public class IngestControllerTest {
                                 .lastDuration(63L)
                                 .currDuration(0L)
                                 .build();
-        Mockito.when(loadTaskService.taskListByJob(7))
+        Mockito.when(loadTaskService.taskMetadataByJob(7))
                .thenReturn(Collections.singletonList(task));
 
         Response response = controller.jobList(7, 1, 10);
@@ -476,7 +476,7 @@ public class IngestControllerTest {
         Map<String, Object> option = (Map<String, Object>)
                                      page.getRecords().get(0).ingestionOption;
         Assert.assertEquals("public", option.get("graphspace"));
-        Mockito.verify(loadTasks).taskListByJob(1);
+        Mockito.verify(loadTasks).taskMetadataByJob(1);
         Mockito.verify(jobs).listByGraphSpaces(
                 Collections.singleton("public"), 1, 10, "");
     }

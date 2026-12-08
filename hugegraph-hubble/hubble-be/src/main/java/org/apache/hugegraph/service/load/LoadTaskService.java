@@ -18,7 +18,19 @@
 
 package org.apache.hugegraph.service.load;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+
+import javax.sql.DataSource;
+
+import jakarta.annotation.PreDestroy;
+
+import com.zaxxer.hikari.HikariDataSource;
+
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -56,6 +68,7 @@ import org.apache.hugegraph.loader.util.Printer;
 import org.apache.hugegraph.mapper.load.JobManagerMapper;
 import org.apache.hugegraph.mapper.load.FileMappingMapper;
 import org.apache.hugegraph.mapper.load.LoadTaskMapper;
+import org.apache.hugegraph.options.HubbleOptions;
 import org.apache.hugegraph.service.schema.EdgeLabelService;
 import org.apache.hugegraph.service.schema.VertexLabelService;
 import org.apache.hugegraph.util.Ex;
@@ -75,25 +88,34 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
-import java.nio.file.Paths;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Collections;
 import java.util.Objects;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import com.google.common.util.concurrent.Striped;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -123,21 +145,85 @@ public class LoadTaskService {
     private PlatformTransactionManager transactionManager;
 
 
+    private static final String SYNC_DISPATCH_PREFIX = "h2-";
+    private static final String DISPATCH_OWNER_PREFIX =
+            SYNC_DISPATCH_PREFIX + UUID.randomUUID().toString().replace("-", "") + ":";
+    private static final int H2_ADMIN_RIGHTS_REQUIRED = 90040;
+    private static final String CLEANUP_CONFIRMED_SUFFIX = ":closed";
+    private static final String PAUSED_AFTER_CLEANUP_SUFFIX = ":paused";
+
+    @Autowired
+    private DataSource dataSource;
+    private volatile boolean previousDispatchesReconciled;
+    private Connection dispatchMetadataConnection;
+    private final ExecutorService dispatchCheckpointExecutor = Executors.newSingleThreadExecutor(
+            task -> new Thread(task, "hubble-import-checkpoint"));
+    private boolean dispatchMetadataClosed;
+    private boolean dispatchCheckpointUnavailable;
+
     private Map<Integer, LoadTask> runningTaskContainer;
     private final Object admissionLock = new Object();
     private final Set<AcceptedRun> acceptedRuns = new HashSet<>();
+    // A process-local view while a legacy dispatch failure is awaiting publication.
+    private final Map<Integer, AcceptedRun> pendingDispatchFailures =
+            Collections.synchronizedMap(new LinkedHashMap<>());
+    private final Map<Integer, RetryRestoration> pendingRetryRestorations =
+            Collections.synchronizedMap(new LinkedHashMap<>());
     private boolean closing;
     private final Striped<Lock> taskControls = Striped.lock(Runtime.getRuntime().availableProcessors() << 2);
 
-    private final Striped<ReadWriteLock> jobControls =
-            Striped.readWriteLock(Runtime.getRuntime().availableProcessors() << 2);
+    private final Map<Integer, JobControl> jobControls = new ConcurrentHashMap<>();
 
     TaskReservation reserveJob(int id) {
-        return this.reserve(Collections.singletonList(this.jobControls.get(id).writeLock()));
+        return this.reserveJobControl(id, true, true);
+    }
+
+    TaskReservation tryReserveJob(int id) {
+        return this.reserveJobControl(id, true, false);
     }
 
     TaskReservation reserveUpload(int id) {
-        return this.reserve(Collections.singletonList(this.jobControls.get(id).readLock()));
+        return this.reserveJobControl(id, false, true);
+    }
+
+    private TaskReservation reserveJobControl(int id, boolean exclusive, boolean wait) {
+        JobControl control = this.jobControls.compute(id, (key, existing) -> {
+            JobControl current = existing == null ? new JobControl() : existing;
+            // Count waiters too, so the lock cannot be replaced while they queue.
+            current.references++;
+            return current;
+        });
+        Lock lock = exclusive ? control.lock.writeLock() : control.lock.readLock();
+        Runnable release = () -> this.releaseJobControl(id);
+        TaskReservation reservation;
+        boolean acquired;
+        try {
+            reservation = new TaskReservation(Collections.singletonList(lock), release);
+            if (wait) {
+                lock.lock();
+                acquired = true;
+            } else {
+                acquired = lock.tryLock();
+            }
+        } catch (RuntimeException | Error failure) {
+            release.run();
+            throw failure;
+        }
+        if (!acquired) {
+            release.run();
+            return null;
+        }
+        return reservation;
+    }
+
+    private void releaseJobControl(int id) {
+        this.jobControls.computeIfPresent(id, (key, control) -> --control.references == 0 ? null : control);
+    }
+
+    private static final class JobControl {
+
+        private final ReadWriteLock lock = new ReentrantReadWriteLock();
+        private int references;
     }
 
     TaskReservation reserveTasks(List<Integer> ids) {
@@ -158,7 +244,7 @@ public class LoadTaskService {
                 lock.lock();
                 acquired++;
             }
-            return new TaskReservation(locks);
+            return new TaskReservation(locks, null);
         } catch (RuntimeException | Error failure) {
             for (int i = acquired - 1; i >= 0; i--) {
                 locks.get(i).unlock();
@@ -170,15 +256,20 @@ public class LoadTaskService {
     public final class TaskReservation implements AutoCloseable {
 
         private final List<Lock> locks;
+        private final Runnable release;
         private boolean closed;
 
-        private TaskReservation(List<Lock> locks) {
+        private TaskReservation(List<Lock> locks, Runnable release) {
             this.locks = locks;
+            this.release = release;
         }
 
         private void unlock() {
             for (int i = this.locks.size() - 1; i >= 0; i--) {
                 this.locks.get(i).unlock();
+            }
+            if (this.release != null) {
+                this.release.run();
             }
         }
 
@@ -220,26 +311,45 @@ public class LoadTaskService {
                 public void afterCommit() {
                     forget.run();
                 }
+
+                @Override
+                public void afterCompletion(int status) {
+                    if (status == STATUS_COMMITTED) {
+                        pendingRetryRestorations.remove(taskId);
+                    }
+                }
             });
         } else {
             forget.run();
+            this.pendingRetryRestorations.remove(taskId);
         }
     }
 
     void ensureJobCleanupComplete(int jobId) {
-        List<LoadTask> failures = new ArrayList<>();
+        List<AcceptedRun> runs;
         synchronized (this.admissionLock) {
-            for (AcceptedRun run : this.acceptedRuns) {
-                failures.add(run.task);
+            runs = this.acceptedRuns.stream().filter(run -> Objects.equals(run.task.getJobId(), jobId)).toList();
+        }
+        for (AcceptedRun run : runs) {
+            ensureJobTaskCleanupComplete(jobId, run.task);
+        }
+        for (LoadTask task : this.runningTaskContainer.values()) {
+            ensureJobTaskCleanupComplete(jobId, task);
+        }
+        for (AcceptedRun run : runs) {
+            if (run.completed.isCompletedExceptionally()) {
+                try {
+                    run.completed.join();
+                } catch (CompletionException e) {
+                    throwFailure(e.getCause() == null ? e : e.getCause());
+                }
             }
         }
-        failures.addAll(this.runningTaskContainer.values());
-        for (LoadTask task : failures) {
-            if (Objects.equals(task.getJobId(), jobId)) {
-                Ex.check(!task.isCleanupFailed(),
-                         "Task cleanup is incomplete; inspect graph mode and recover before deleting the job");
-            }
-        }
+    }
+
+    private static void ensureJobTaskCleanupComplete(int jobId, LoadTask task) {
+        Ex.check(!Objects.equals(task.getJobId(), jobId) || !task.isCleanupFailed(),
+                 "Task cleanup is incomplete; inspect graph mode and recover before deleting the job");
     }
 
     void ensureRuntimeCleanupComplete(int taskId) {
@@ -273,13 +383,21 @@ public class LoadTaskService {
         return this.mapper.selectOne(query);
     }
 
+    public void presentDispatchStatus(LoadTask task) {
+        // Only presentation callers use the overlay, after reading an authorized row.
+        AcceptedRun pending = this.pendingDispatchFailures.get(task.getId());
+        if (task.getStatus().inRunning() && pending != null) {
+            task.setStatus(pending.task.getStatus());
+        }
+    }
+
     public List<LoadTask> listAll() {
         return this.mapper.selectList(null);
     }
 
     public IPage<LoadTask> list(String graphSpace, String graph, int jobId,
                                 int pageNo, int pageSize) {
-        QueryWrapper<LoadTask> query = Wrappers.query();
+        QueryWrapper<LoadTask> query = metadataQuery();
         query.eq("graphspace", graphSpace);
         query.eq("graph", graph);
         query.eq("job_id", jobId);
@@ -291,12 +409,17 @@ public class LoadTaskService {
 
     public List<LoadTask> list(String graphSpace, String graph, int jobId,
                                List<Integer> taskIds) {
-        QueryWrapper<LoadTask> query = Wrappers.query();
+        QueryWrapper<LoadTask> query = metadataQuery();
         query.eq("graphspace", graphSpace)
              .eq("graph", graph)
              .eq("job_id", jobId)
              .in("id", taskIds);
         return this.mapper.selectList(query);
+    }
+
+    private static QueryWrapper<LoadTask> metadataQuery() {
+        // Options are write-only on the API and may contain malformed legacy data.
+        return Wrappers.<LoadTask>query().select(LoadTask.class, field -> !"options".equals(field.getProperty()));
     }
 
     public int count() {
@@ -315,10 +438,22 @@ public class LoadTaskService {
         return this.mapper.selectList(query);
     }
 
+    public List<LoadTask> taskMetadataByJob(int jobId) {
+        return this.mapper.selectList(metadataQuery().eq("job_id", jobId));
+    }
+
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void save(LoadTask entity) {
         Integer jobId = entity.getJobId();
         Ex.check(jobId != null, "Load task has no job id");
+        if (entity.getOptions() != null && entity.getOptions().file != null) {
+            try {
+                Ex.check(!LoadTaskArtifacts.isReservedMapping(this.uploadLocation(), entity.getOptions().file),
+                         "Load task mapping location is reserved");
+            } catch (IOException failure) {
+                throw new InternalException("Failed to validate load task mapping location", failure);
+            }
+        }
         try (TaskReservation reservation = this.reserveJob(jobId)) {
             this.ensureParentExists(jobId, entity.getGraphSpace(), entity.getGraph());
             this.insertTask(entity);
@@ -345,10 +480,24 @@ public class LoadTaskService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void update(LoadTask entity) {
+        this.update(entity, null);
+    }
+
+    private void update(LoadTask entity, UpdateWrapper<LoadTask> condition) {
+        UpdateWrapper<LoadTask> write = condition;
+        boolean retireQueue = entity.getQueuedDispatchOwner() != null && !entity.getStatus().inRunning();
+        if (entity.isCleanupFailed() || retireQueue) {
+            if (write == null) {
+                write = Wrappers.<LoadTask>update().eq("id", entity.getId());
+            }
+            write.set(entity.isCleanupFailed(), "dispatch_cleanup_unconfirmed", true)
+                 .set(retireQueue, "queued_dispatch_owner", null);
+        }
         LoadOptions runtimeOptions = entity.getOptions();
         entity.setOptions(withoutCredentials(runtimeOptions));
         try {
-            if (this.mapper.updateById(entity) != 1) {
+            int updated = write == null ? this.mapper.updateById(entity) : this.mapper.update(entity, write);
+            if (updated != 1) {
                 throw new InternalException("entity.update.failed");
             }
         } finally {
@@ -384,14 +533,98 @@ public class LoadTaskService {
             this.ensureRuntimeCleanupComplete(id);
             this.inDeleteTransaction(() -> {
                 LoadTask task = this.get(id);
+                ensureDispatchCleanupConfirmed(task);
                 if (task != null && (task.getStatus().inRunning() || task.getStatus() == LoadStatus.PAUSED)) {
                     this.stopForDelete(id);
                 }
                 if (this.mapper.deleteById(id) != 1) {
                     throw new InternalException("entity.delete.failed", id);
                 }
+                this.deleteTaskArtifactsAfterCommit(task);
                 this.forgetRuntimeAfterCommit(id, retained);
             });
+        }
+    }
+
+    void cleanupDetachedTaskArtifacts() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            return;
+        }
+        Set<LoadStatus> terminal = Set.of(LoadStatus.SUCCEED, LoadStatus.FAILED, LoadStatus.STOPPED);
+        List<LoadTask> candidates = this.mapper.selectList(Wrappers.<LoadTask>query()
+                .select("id", "job_id", "load_status")
+                .isNotNull("job_id")
+                .in("load_status", LoadStatus.SUCCEED.getValue(),
+                    LoadStatus.FAILED.getValue(), LoadStatus.STOPPED.getValue())
+                .like("options", LoadTaskArtifacts.ROOT_DIRECTORY)
+                .notExists("SELECT 1 FROM job_manager WHERE job_manager.id = load_task.job_id")
+                .orderByAsc("id"));
+        for (LoadTask candidate : candidates) {
+            try {
+                if (this.canCleanDetachedArtifacts(candidate)) {
+                    this.cleanDetachedTaskArtifacts(candidate, terminal);
+                }
+            } catch (RuntimeException failure) {
+                // A malformed options payload must not prevent cleaning later tasks.
+                log.warn("Could not sweep detached load task {} ({})",
+                         candidate.getId(), failure.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private void cleanDetachedTaskArtifacts(LoadTask candidate, Set<LoadStatus> terminal) {
+        try (TaskReservation job = this.tryReserveJob(candidate.getJobId())) {
+            if (job == null) {
+                return;
+            }
+            Lock task = this.taskControls.get(candidate.getId());
+            if (!task.tryLock()) {
+                return;
+            }
+            try {
+                LoadTask current = this.get(candidate.getId());
+                if (current == null || !Objects.equals(current.getJobId(), candidate.getJobId()) ||
+                    !terminal.contains(current.getStatus()) ||
+                    this.jobManagerMapper.selectById(current.getJobId()) != null ||
+                    !this.canCleanDetachedArtifacts(current)) {
+                    return;
+                }
+                Path directory = this.ownedMappingDirectory(current);
+                if (directory == null || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    return;
+                }
+                try {
+                    LoadTaskArtifacts.deletePresentDirectory(directory);
+                } catch (IOException failure) {
+                    log.warn("Could not remove detached artifacts for load task {}", current.getId(), failure);
+                    return;
+                }
+                if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    // Keep the row for job ID allocation, but stop retrying the removed path.
+                    current.getOptions().file = null;
+                    this.update(current);
+                }
+            } finally {
+                task.unlock();
+            }
+        }
+    }
+
+    private boolean canCleanDetachedArtifacts(LoadTask task) {
+        if (Boolean.TRUE.equals(task.getDispatchCleanupUnconfirmed())) {
+            return false;
+        }
+        synchronized (this.admissionLock) {
+            if (this.closing || this.acceptedRuns.stream().anyMatch(run ->
+                    Objects.equals(run.task.getId(), task.getId()))) {
+                return false;
+            }
+            LoadTask retained = this.runningTaskContainer.get(task.getId());
+            if (retained != null) {
+                return retained.isFinished() && !retained.isCleanupFailed();
+            }
+            // A failed or stopped row alone does not certify native cleanup after a restart.
+            return task.getStatus() == LoadStatus.SUCCEED;
         }
     }
 
@@ -399,6 +632,10 @@ public class LoadTaskService {
         TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         transaction.executeWithoutResult(status -> action.run());
+    }
+
+    boolean hasTasksForJob(int jobId) {
+        return this.mapper.exists(Wrappers.<LoadTask>query().eq("job_id", jobId));
     }
 
     public List<LoadTask> batchTasks(int jobId) {
@@ -409,6 +646,11 @@ public class LoadTaskService {
 
     public LoadTask start(GraphConnection connection, FileMapping fileMapping,
                           HugeClient client) {
+        return this.start(connection, fileMapping, client, null);
+    }
+
+    LoadTask start(GraphConnection connection, FileMapping fileMapping,
+                   HugeClient client, List<Runnable> committedDispatches) {
         synchronized (this.admissionLock) {
             this.checkAcceptingLoads();
         }
@@ -426,13 +668,17 @@ public class LoadTaskService {
                      "File mapping does not belong to the load task job");
             synchronized (this.admissionLock) {
                 this.checkAcceptingLoads();
-                LoadTask task = this.buildLoadTask(connection, current, client);
+                boolean ownMapping = committedDispatches != null;
+                LoadTask task = this.buildLoadTask(connection, current, client, ownMapping);
                 try {
                     this.insertTask(task);
-                    this.executeAfterCommit(task);
+                    this.executeAfterCommit(task, committedDispatches);
                     return task;
                 } catch (RuntimeException | Error failure) {
                     this.closeUnscheduled(task, failure);
+                    if (ownMapping && !task.isCleanupFailed()) {
+                        this.deleteTaskArtifacts(task, failure);
+                    }
                     throw failure;
                 }
             }
@@ -440,24 +686,37 @@ public class LoadTaskService {
     }
 
     protected void executeAfterCommit(LoadTask task) {
+        this.executeAfterCommit(task, null);
+    }
+
+    protected void executeAfterCommit(LoadTask task, List<Runnable> committedDispatches) {
         if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            Ex.check(committedDispatches == null, "Legacy batch admission requires a transaction");
             this.executeSafely(task);
             return;
         }
         synchronized (this.admissionLock) {
             AcceptedRun run = this.accept(task);
             try {
+                if (committedDispatches != null) {
+                    if (this.retainExclusiveFileMetadata()) {
+                        this.recordQueuedDispatch(task);
+                    }
+                    committedDispatches.add(() -> this.dispatchCommitted(run, true));
+                }
                 TransactionSynchronizationManager.registerSynchronization(
                         new TransactionSynchronization() {
                             @Override
                             public void afterCommit() {
-                                dispatchCommitted(run);
+                                if (committedDispatches == null) {
+                                    dispatchCommitted(run, false);
+                                }
                             }
 
                             @Override
                             public void afterCompletion(int status) {
                                 if (status != STATUS_COMMITTED) {
-                                    discardRolledBack(run);
+                                    discardRolledBack(run, committedDispatches != null && status == STATUS_ROLLED_BACK);
                                 }
                             }
                         });
@@ -469,6 +728,178 @@ public class LoadTaskService {
         }
     }
 
+    private synchronized boolean retainExclusiveFileMetadata() {
+        if (this.dispatchMetadataClosed || this.dispatchCheckpointUnavailable) {
+            return false;
+        }
+        if (this.dispatchMetadataConnection != null) {
+            return true;
+        }
+        if (!(this.dataSource instanceof HikariDataSource pool)) {
+            return false;
+        }
+        String url = pool.getJdbcUrl();
+        // Reject server/lock overrides. Native H2 file locking must exclude other JVMs.
+        if (url == null || !url.matches("(?i)jdbc:h2:(?:file:|(?=(?:[./~]|[a-z]:)))" +
+                                       "(?:[a-z]:)?[^:;]+" +
+                                       "(?:;DB_CLOSE_ON_EXIT=(?:TRUE|FALSE)|;WRITE_DELAY=[0-9]+|;CIPHER=[a-z0-9]+)*")) {
+            return false;
+        }
+        try {
+            // A pool configured with minimumIdle=0 can release the database lock while this JVM is alive.
+            // Hold a native connection outside the pool until task shutdown has finished.
+            Connection connection = DriverManager.getConnection(url, pool.getUsername(), pool.getPassword());
+            try {
+                checkpointDispatchMetadata(connection);
+                this.dispatchMetadataConnection = connection;
+                return true;
+            } catch (SQLException failure) {
+                try {
+                    connection.close();
+                } catch (SQLException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                    throw failure;
+                }
+                if (failure.getErrorCode() == H2_ADMIN_RIGHTS_REQUIRED) {
+                    this.dispatchCheckpointUnavailable = true;
+                    log.warn("H2 administrator rights are required for automatic import recovery");
+                    return false;
+                }
+                throw failure;
+            }
+        } catch (SQLException e) {
+            throw new InternalException("Could not retain the embedded metadata connection (H2 error %s)",
+                                        e.getErrorCode());
+        }
+    }
+
+    private boolean requiresFileDispatchCheckpoint() {
+        if (!(this.dataSource instanceof HikariDataSource pool)) {
+            return false;
+        }
+        String url = pool.getJdbcUrl();
+        if (url == null || !url.startsWith("jdbc:h2:") || url.startsWith("jdbc:h2:mem:")) {
+            return false;
+        }
+        Ex.check(this.retainExclusiveFileMetadata(),
+                 "H2 import recovery cannot checkpoint retry eligibility; check the metadata configuration");
+        return true;
+    }
+
+    private static void checkpointDispatchMetadata(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CHECKPOINT SYNC");
+        }
+    }
+
+    private synchronized void syncDispatchMetadata() {
+        Connection connection = this.dispatchMetadataConnection;
+        Ex.check(connection != null, "H2 dispatch metadata checkpoint is unavailable");
+        // H2's internal writer can consume an interrupt without reporting failure.
+        // Run the checkpoint separately and wait for its outcome without interrupting it.
+        CompletableFuture.runAsync(() -> {
+            try {
+                checkpointDispatchMetadata(connection);
+            } catch (SQLException e) {
+                throw new InternalException("Could not checkpoint import metadata (H2 error %s)", e.getErrorCode());
+            }
+        }, this.dispatchCheckpointExecutor).join();
+    }
+
+    @PreDestroy
+    synchronized void closeDispatchMetadataConnection() throws SQLException {
+        this.dispatchMetadataClosed = true;
+        try {
+            if (this.dispatchMetadataConnection != null) {
+                this.dispatchMetadataConnection.close();
+            }
+        } finally {
+            this.dispatchMetadataConnection = null;
+            this.dispatchCheckpointExecutor.shutdown();
+        }
+    }
+
+    private void recordQueuedDispatch(LoadTask task) {
+        String attempt = DISPATCH_OWNER_PREFIX + UUID.randomUUID();
+        int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                 .eq("id", task.getId())
+                                 .isNull("queued_dispatch_owner")
+                                 .set("queued_dispatch_owner", attempt));
+        Ex.check(updated == 1, "Could not record queued load task %s", task.getId());
+        this.attachQueuedDispatch(task, attempt);
+    }
+
+    private void attachQueuedDispatch(LoadTask task, String attempt) {
+        task.setQueuedDispatchOwner(attempt);
+        task.setClaimQueuedDispatch(() -> {
+            int claimed = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                     .eq("id", task.getId())
+                                     .eq("queued_dispatch_owner", attempt)
+                                     .eq("load_status", LoadStatus.RUNNING.getValue())
+                                     .set("queued_dispatch_owner", null));
+            Ex.check(claimed == 1, "Could not claim queued load task %s", task.getId());
+            this.syncDispatchMetadata();
+            task.setQueuedDispatchOwner(null);
+        });
+    }
+
+    private void reconcilePreviousDispatches() {
+        if (this.previousDispatchesReconciled || !this.retainExclusiveFileMetadata()) {
+            return;
+        }
+        List<LoadTask> queued = this.mapper.selectList(metadataQuery()
+                                     .eq("load_status", LoadStatus.RUNNING.getValue())
+                                     .notLikeRight("queued_dispatch_owner", DISPATCH_OWNER_PREFIX));
+        boolean finished = true;
+        for (LoadTask task : queued) {
+            try (TaskReservation job = this.tryReserveJob(task.getJobId())) {
+                if (job == null) {
+                    finished = false;
+                    continue;
+                }
+                Lock taskControl = this.taskControls.get(task.getId());
+                if (!taskControl.tryLock()) {
+                    finished = false;
+                    continue;
+                }
+                try {
+                    finished &= this.reconcileQueuedDispatch(task);
+                } finally {
+                    taskControl.unlock();
+                }
+            }
+        }
+        this.previousDispatchesReconciled = finished;
+    }
+
+    private boolean reconcileQueuedDispatch(LoadTask task) {
+        TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+        return Boolean.TRUE.equals(transaction.execute(status -> {
+            JobManager job = this.jobManagerMapper.selectById(task.getJobId());
+            String attempt = task.getQueuedDispatchOwner();
+            boolean synchronous = attempt.startsWith(SYNC_DISPATCH_PREFIX);
+            boolean paused = synchronous && attempt.endsWith(PAUSED_AFTER_CLEANUP_SUFFIX);
+            boolean closed = paused || (synchronous && attempt.endsWith(CLEANUP_CONFIRMED_SUFFIX));
+            boolean permitted = Boolean.TRUE.equals(task.getDispatchRetryable());
+            boolean retry = closed && permitted && job != null && job.getJobStatus() == JobStatus.LOADING;
+            LoadStatus recovered = retry && paused ? LoadStatus.PAUSED : LoadStatus.FAILED;
+            int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                     .eq("id", task.getId())
+                                     .eq("job_id", task.getJobId())
+                                     .eq("queued_dispatch_owner", attempt)
+                                     .eq("load_status", LoadStatus.RUNNING.getValue())
+                                     .eq("dispatch_retryable", permitted)
+                                     .set("queued_dispatch_owner", null)
+                                     .set("dispatch_retryable", retry && !paused)
+                                     .set("dispatch_cleanup_unconfirmed", !closed)
+                                     .set("load_status", recovered.getValue()));
+            if (updated == 1) {
+                this.refreshJobAfterDispatchFailure(job, true);
+            }
+            return updated == 1;
+        }));
+    }
+
     private void executeSafely(LoadTask task) {
         try {
             this.execute(task);
@@ -478,9 +909,8 @@ public class LoadTaskService {
         }
     }
 
-    private boolean markDispatchFailed(LoadTask task, Throwable cause) {
-        log.error("Failed to dispatch load task {}, marking task and job " +
-                  "as FAILED", task.getId(), cause);
+    private void markDispatchFailed(LoadTask task, Throwable cause) {
+        log.error("Failed to dispatch load task {}", task.getId(), cause);
         try {
             this.cleanupUnstarted(task);
         } catch (RuntimeException | Error cleanupFailure) {
@@ -496,58 +926,73 @@ public class LoadTaskService {
         } else {
             this.forgetRuntime(task.getId(), task);
         }
+    }
 
-        try {
-            TransactionTemplate transaction =
-                    new TransactionTemplate(this.transactionManager);
-            transaction.setPropagationBehavior(
-                    TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-            transaction.execute(status -> {
-                int updated = this.mapper.update(
-                        null, Wrappers.<LoadTask>update()
-                                      .eq("id", task.getId())
-                                      .set("load_status",
-                                           LoadStatus.FAILED.getValue()));
-                if (updated != 1) {
-                    throw new InternalException("entity.update.failed", task);
+    private void persistDispatchFailure(AcceptedRun run, boolean onlyRunning) {
+        LoadTask task = run.task;
+        TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+        transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        transaction.executeWithoutResult(status -> {
+            JobManager job = task.getJobId() == null ? null : this.jobManagerMapper.selectById(task.getJobId());
+            boolean retryable = task.getStatus() == LoadStatus.FAILED &&
+                                !run.dispatchRetryRevoked && !task.isCleanupFailed() &&
+                                (run.retryUndispatched || (onlyRunning && job != null &&
+                                 job.getJobStatus() == JobStatus.LOADING));
+            int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                     .eq("id", task.getId())
+                                     .eq(onlyRunning, "load_status", LoadStatus.RUNNING.getValue())
+                                     .eq(task.getQueuedDispatchOwner() != null, "queued_dispatch_owner",
+                                         task.getQueuedDispatchOwner())
+                                     .set("dispatch_retryable", retryable)
+                                     .set(task.getQueuedDispatchOwner() != null, "queued_dispatch_owner", null)
+                                     .set(task.isCleanupFailed(), "dispatch_cleanup_unconfirmed", true)
+                                     .set("load_status", task.getStatus().getValue()));
+            if (updated != 1) {
+                if (onlyRunning) {
+                    LoadTask current = this.mapper.selectById(task.getId());
+                    if (current == null || !current.getStatus().inRunning()) {
+                        return;
+                    }
                 }
-                if (task.getJobId() == null) {
-                    return null;
-                }
-                JobManager job = this.jobManagerMapper.selectById(
-                        task.getJobId());
-                if (job == null) {
-                    return null;
-                }
-                job.setJobStatus(JobStatus.FAILED);
-                job.setUpdateTime(HubbleUtil.nowDate());
-                if (this.jobManagerMapper.updateById(job) != 1) {
-                    throw new InternalException("entity.update.failed", job);
-                }
-                return null;
-            });
-            // TransactionTemplate returns only after REQUIRES_NEW actually commits.
-            return !task.isCleanupFailed();
-        } catch (RuntimeException | Error e) {
-            // The ingest transaction is already committed. Never turn a
-            // dispatch failure into a retryable request failure.
-            if (cause != e) {
-                cause.addSuppressed(e);
+                throw new InternalException("entity.update.failed", task);
             }
-            log.error("Failed to persist dispatch failure for load task {}",
-                      task.getId(), e);
-            return false;
+            this.refreshJobAfterDispatchFailure(job, onlyRunning);
+        });
+    }
+
+    private void refreshJobAfterDispatchFailure(JobManager job, boolean onlyRunning) {
+        if (job == null || (onlyRunning && job.getJobStatus() != JobStatus.LOADING)) {
+            return;
+        }
+        JobStatus jobStatus = JobManagerService.statusFromChildren(this.taskMetadataByJob(job.getId()));
+        if (job.getJobStatus() == jobStatus) {
+            return;
+        }
+        int jobUpdated = this.jobManagerMapper.update(null, Wrappers.<JobManager>update()
+                             .eq("id", job.getId())
+                             .eq(onlyRunning, "job_status", job.getJobStatus().getValue())
+                             .set("job_status", jobStatus.getValue())
+                             .set("update_time", HubbleUtil.nowDate()));
+        // Let the child marker commit if another transition changed the parent first.
+        if (jobUpdated != 1 && !(onlyRunning && jobUpdated == 0)) {
+            throw new InternalException("entity.update.failed", job);
         }
     }
 
     private void execute(LoadTask task) {
+        this.execute(task, false, RetryMode.STANDARD);
+    }
+
+    private void execute(LoadTask task, boolean retryUndispatched, RetryMode mode) {
         synchronized (this.admissionLock) {
             AcceptedRun run = this.accept(task);
             this.runningTaskContainer.put(task.getId(), task);
             try {
                 this.taskExecutor.execute(task, () -> this.complete(run));
             } catch (RuntimeException | Error failure) {
-                this.failDispatch(run, failure);
+                boolean rejected = failure instanceof RejectedExecutionException;
+                this.failDispatch(run, failure, rejected && mode == RetryMode.LEGACY,
+                                  retryUndispatched, rejected && mode == RetryMode.RESUME_PAUSED);
                 throw failure;
             }
         }
@@ -584,15 +1029,124 @@ public class LoadTaskService {
         }
     }
 
-    private void updateAndExecute(LoadTask task) {
+    private void updateAndExecute(LoadTask task, boolean retryUndispatched, RetryMode mode) {
         try {
-            this.update(task);
+            boolean legacy = retryUndispatched || mode == RetryMode.LEGACY || mode == RetryMode.RESUME_PAUSED;
+            String attempt = legacy && this.retainExclusiveFileMetadata() ?
+                             DISPATCH_OWNER_PREFIX + UUID.randomUUID() : null;
+            if (mode == RetryMode.FAILED_BATCH) {
+                this.persistFailedBatchRetry(task, attempt);
+            } else if (retryUndispatched) {
+                this.writeRetryAdmission(task, attempt);
+            } else if (attempt != null) {
+                this.update(task, Wrappers.<LoadTask>update().eq("id", task.getId())
+                            .set("queued_dispatch_owner", attempt));
+            } else {
+                this.update(task);
+            }
+            if (attempt != null) {
+                this.attachQueuedDispatch(task, attempt);
+            }
         } catch (RuntimeException | Error failure) {
             this.closeUnscheduled(task, failure);
+            if (retryUndispatched && !task.isCleanupFailed() && task.getLoader() == null) {
+                this.restoreDispatchRetry(task, failure);
+            }
             throw failure;
         }
         // Frontend resume/retry must preserve a synchronous dispatch failure.
-        this.execute(task);
+        this.execute(task, retryUndispatched, mode);
+    }
+
+    private void persistFailedBatchRetry(LoadTask task, String attempt) {
+        TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+        transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        transaction.executeWithoutResult(status -> {
+            int updated = this.jobManagerMapper.update(null, Wrappers.<JobManager>update()
+                              .eq("id", task.getJobId())
+                              .eq("job_status", JobStatus.FAILED.getValue())
+                              .set("job_status", JobStatus.LOADING.getValue())
+                              .set("update_time", HubbleUtil.nowDate()));
+            Ex.check(updated == 1, "load.task.retry.no-permission");
+            this.writeRetryAdmission(task, attempt);
+        });
+    }
+
+    private void writeRetryAdmission(LoadTask task, String attempt) {
+        this.update(task, Wrappers.<LoadTask>update()
+                    .eq("id", task.getId())
+                    .eq("load_status", LoadStatus.FAILED.getValue())
+                    .eq("dispatch_cleanup_unconfirmed", true)
+                    .set("dispatch_cleanup_unconfirmed", false)
+                    .set(attempt != null, "queued_dispatch_owner", attempt));
+        task.setDispatchCleanupUnconfirmed(false);
+    }
+
+    private void restoreDispatchRetry(LoadTask task, Throwable originalFailure) {
+        try {
+            this.writeRetryEligibility(task.getId(), task.getJobId());
+        } catch (RuntimeException | Error restoreFailure) {
+            if (restoreFailure instanceof RuntimeException && task.getJobId() != null) {
+                this.pendingRetryRestorations.put(task.getId(),
+                                                  new RetryRestoration(task.getId(), task.getJobId()));
+            }
+            if (originalFailure != restoreFailure) {
+                originalFailure.addSuppressed(restoreFailure);
+            }
+        }
+    }
+
+    private void writeRetryEligibility(int taskId, Integer jobId) {
+        // Do not alter a row whose RUNNING write may already have committed.
+        this.mapper.update(null, Wrappers.<LoadTask>update()
+                        .eq("id", taskId)
+                        .eq(jobId != null, "job_id", jobId)
+                        .eq("load_status", LoadStatus.FAILED.getValue())
+                        .eq("dispatch_retryable", false)
+                        .eq("dispatch_cleanup_unconfirmed", true)
+                        .set("dispatch_retryable", true)
+                        .set("dispatch_cleanup_unconfirmed", false));
+    }
+
+    void retryPendingRestoration() {
+        RetryRestoration pending;
+        synchronized (this.pendingRetryRestorations) {
+            if (this.pendingRetryRestorations.isEmpty()) {
+                return;
+            }
+            pending = this.pendingRetryRestorations.values().iterator().next();
+            this.pendingRetryRestorations.remove(pending.taskId());
+            this.pendingRetryRestorations.put(pending.taskId(), pending);
+        }
+        try (TaskReservation job = this.tryReserveJob(pending.jobId())) {
+            if (job == null) {
+                return;
+            }
+            Lock task = this.taskControls.get(pending.taskId());
+            if (!task.tryLock()) {
+                return;
+            }
+            try {
+                synchronized (this.admissionLock) {
+                    if (this.closing || this.pendingRetryRestorations.get(pending.taskId()) != pending) {
+                        return;
+                    }
+                }
+                JobManager current = this.jobManagerMapper.selectById(pending.jobId());
+                if (current != null && (current.getJobStatus() == JobStatus.LOADING ||
+                                        current.getJobStatus() == JobStatus.FAILED)) {
+                    this.writeRetryEligibility(pending.taskId(), pending.jobId());
+                }
+                this.pendingRetryRestorations.remove(pending.taskId(), pending);
+            } finally {
+                task.unlock();
+            }
+        } catch (RuntimeException failure) {
+            log.debug("Could not restore eligibility for load task {}", pending.taskId(), failure);
+        }
+    }
+
+    private record RetryRestoration(int taskId, int jobId) {
     }
 
     private void closeUnscheduled(LoadTask task, Throwable failure) {
@@ -610,6 +1164,10 @@ public class LoadTaskService {
             // native resources are closed, no shutdown responsibility remains.
             return;
         }
+        this.retainUnconfirmedCleanup(task, failure);
+    }
+
+    private void retainUnconfirmedCleanup(LoadTask task, Throwable failure) {
         task.setStatus(LoadStatus.FAILED);
         if (task.getId() != null) {
             this.runningTaskContainer.compute(task.getId(), (id, current) ->
@@ -633,9 +1191,12 @@ public class LoadTaskService {
         }
     }
 
-    private void discardRolledBack(AcceptedRun run) {
+    private void discardRolledBack(AcceptedRun run, boolean deleteArtifacts) {
         try {
             this.cleanupUnstarted(run.task);
+            if (deleteArtifacts) {
+                this.deleteTaskArtifacts(run.task, null);
+            }
             run.task.setFinished(true);
             run.completed.complete(null);
         } catch (RuntimeException | Error failure) {
@@ -648,33 +1209,127 @@ public class LoadTaskService {
         }
     }
 
-    private void dispatchCommitted(AcceptedRun run) {
+    private void dispatchCommitted(AcceptedRun run, boolean returnAcceptedTask) {
         try {
             // This run was admitted before close. The pause hook keeps the
             // executor and metadata dependencies alive until its ticket ends.
             this.runningTaskContainer.put(run.task.getId(), run.task);
             this.taskExecutor.execute(run.task, () -> this.complete(run));
         } catch (RuntimeException | Error failure) {
-            this.failDispatch(run, failure);
-            if (failure instanceof Error) {
+            this.failDispatch(run, failure, returnAcceptedTask, false, false);
+            // A legacy batch is committed. One failure must not skip the later
+            // dispatch callbacks or hide the accepted task IDs from the caller.
+            if (!returnAcceptedTask && failure instanceof Error) {
                 throw (Error) failure;
             }
         }
     }
 
-    private void failDispatch(AcceptedRun run, Throwable failure) {
-        boolean resolved = false;
+    private void failDispatch(AcceptedRun run, Throwable failure, boolean legacyBatch,
+                              boolean retryUndispatched, boolean restorePaused) {
+        boolean persisted = false;
+        boolean repairable = legacyBatch || retryUndispatched || restorePaused;
+        run.retryUndispatched = retryUndispatched;
+        LoadTask task = run.task;
         try {
-            resolved = this.markDispatchFailed(run.task, failure);
-        } finally {
-            if (resolved) {
-                // The request still receives its dispatch error, but native
-                // cleanup and its committed FAILED marker need no recovery.
-                run.completed.complete(null);
-            } else {
-                run.completed.completeExceptionally(failure);
+            this.markDispatchFailed(task, failure);
+            if (restorePaused && !task.isCleanupFailed()) {
+                task.setStatus(LoadStatus.PAUSED);
             }
-            this.release(run);
+            if (task.getQueuedDispatchOwner() != null && !task.isCleanupFailed()) {
+                this.confirmQueuedCleanup(task, failure, repairable && !run.dispatchRetryRevoked);
+            }
+            if (repairable) {
+                synchronized (this.admissionLock) {
+                    this.pendingDispatchFailures.put(task.getId(), run);
+                }
+            }
+            try {
+                this.persistDispatchFailure(run, repairable);
+                persisted = true;
+            } catch (RuntimeException | Error e) {
+                // Dispatch failed after admission committed. Do not make the batch retryable.
+                if (failure != e) {
+                    failure.addSuppressed(e);
+                }
+                log.error("Failed to persist dispatch failure for load task {}", task.getId(), e);
+            }
+        } finally {
+            synchronized (this.admissionLock) {
+                if (persisted && repairable) {
+                    this.pendingDispatchFailures.remove(task.getId(), run);
+                }
+                if (persisted && !task.isCleanupFailed()) {
+                    run.completed.complete(null);
+                } else {
+                    run.completed.completeExceptionally(failure);
+                }
+                this.release(run);
+            }
+        }
+    }
+
+    private void confirmQueuedCleanup(LoadTask task, Throwable dispatchFailure, boolean permitRecovery) {
+        String attempt = task.getQueuedDispatchOwner();
+        String closed = attempt + (task.getStatus() == LoadStatus.PAUSED ?
+                                   PAUSED_AFTER_CLEANUP_SUFFIX : CLEANUP_CONFIRMED_SUFFIX);
+        TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+        transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        try {
+            transaction.executeWithoutResult(status -> {
+                int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                         .eq("id", task.getId())
+                                         .eq("queued_dispatch_owner", attempt)
+                                         .eq("load_status", LoadStatus.RUNNING.getValue())
+                                         .set("queued_dispatch_owner", closed)
+                                         .set("dispatch_retryable", permitRecovery));
+                Ex.check(updated == 1, "Could not record cleanup for load task %s", task.getId());
+            });
+            task.setQueuedDispatchOwner(closed);
+            this.syncDispatchMetadata();
+        } catch (RuntimeException | Error e) {
+            // Still publish the outcome if the metadata store recovers on the next write.
+            if (dispatchFailure != e) {
+                dispatchFailure.addSuppressed(e);
+            }
+        }
+    }
+
+    void retryDispatchFailure() {
+        AcceptedRun run;
+        synchronized (this.admissionLock) {
+            if (this.closing) {
+                return;
+            }
+        }
+        synchronized (this.pendingDispatchFailures) {
+            if (this.pendingDispatchFailures.isEmpty()) {
+                return;
+            }
+            // Rotate one candidate per tick so a persistent error cannot starve other jobs.
+            run = this.pendingDispatchFailures.values().iterator().next();
+            this.pendingDispatchFailures.remove(run.task.getId());
+            this.pendingDispatchFailures.put(run.task.getId(), run);
+        }
+        try (TaskReservation reservation = this.tryReserveJob(run.task.getJobId())) {
+            if (reservation == null) {
+                return;
+            }
+            synchronized (this.admissionLock) {
+                if (this.closing || this.pendingDispatchFailures.get(run.task.getId()) != run ||
+                    !run.completed.isCompletedExceptionally()) {
+                    return;
+                }
+            }
+            this.persistDispatchFailure(run, true);
+            synchronized (this.admissionLock) {
+                this.pendingDispatchFailures.remove(run.task.getId(), run);
+                if (!run.task.isCleanupFailed()) {
+                    this.acceptedRuns.remove(run);
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("Dispatch failure for load task {} is still pending", run.task.getId(), e);
         }
     }
 
@@ -688,6 +1343,7 @@ public class LoadTaskService {
             boolean loading = task != null;
             if (!loading) {
                 task = this.get(taskId);
+                ensureDispatchCleanupConfirmed(task);
             }
             Ex.check(task != null, "load.task.not-exist.id", taskId);
             Ex.check(task.getStatus() == LoadStatus.RUNNING,
@@ -713,6 +1369,14 @@ public class LoadTaskService {
     }
 
     public LoadTask resume(int taskId, String token) {
+        return this.resume(taskId, token, false);
+    }
+
+    public LoadTask resumeLegacyTask(int taskId, String token) {
+        return this.resume(taskId, token, true);
+    }
+
+    private LoadTask resume(int taskId, String token, boolean legacyResume) {
         try (TaskReservation reservation = this.reserveTasks(Collections.singletonList(taskId))) {
             synchronized (this.admissionLock) {
                 this.checkAcceptingLoads();
@@ -732,11 +1396,14 @@ public class LoadTaskService {
                          "Can only resume the PAUSED or FAILED task");
                 task.lock();
                 try {
-                    // Set work mode in incrental mode, load from last breakpoint
+                    // Resume loading from the last breakpoint.
                     task.getOptions().incrementalMode = true;
-                    task.reconnect(token);
+                    RetryMode mode = legacyResume && task.getStatus() == LoadStatus.PAUSED ?
+                                     RetryMode.RESUME_PAUSED : RetryMode.STANDARD;
+                    boolean retryUndispatched = this.reconnectForRetry(task, token, false,
+                                                                         "load.task.resume.no-permission");
                     task.setStatus(LoadStatus.RUNNING);
-                    this.updateAndExecute(task);
+                    this.updateAndExecute(task, retryUndispatched, mode);
                 } finally {
                     task.unlock();
                 }
@@ -862,6 +1529,7 @@ public class LoadTaskService {
         boolean loading = task != null;
         if (!loading) {
             task = this.get(taskId);
+            ensureDispatchCleanupConfirmed(task);
         }
         Ex.check(task != null, "load.task.not-exist.id", taskId);
         LoadStatus status;
@@ -923,7 +1591,63 @@ public class LoadTaskService {
         return task;
     }
 
+    void revokeDispatchRetries(int jobId) {
+        List<Integer> confirmed;
+        synchronized (this.pendingRetryRestorations) {
+            confirmed = this.pendingRetryRestorations.values().stream()
+                            .filter(pending -> pending.jobId() == jobId)
+                            .map(RetryRestoration::taskId)
+                            .toList();
+        }
+        if (!confirmed.isEmpty()) {
+            // Disable revokes eligibility, but this process already proved cleanup for these attempts.
+            this.mapper.update(null, Wrappers.<LoadTask>update()
+                            .eq("job_id", jobId)
+                            .in("id", confirmed)
+                            .eq("load_status", LoadStatus.FAILED.getValue())
+                            .eq("dispatch_cleanup_unconfirmed", true)
+                            .set("dispatch_cleanup_unconfirmed", false));
+        }
+        int revoked = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                      .eq("job_id", jobId)
+                                      .eq("dispatch_retryable", true)
+                                      .set("dispatch_retryable", false));
+        // A previous post-commit checkpoint can fail even though the eligible rows already changed.
+        boolean checkpoint = revoked > 0 ? this.requiresFileDispatchCheckpoint() : this.retainExclusiveFileMetadata();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                synchronized (LoadTaskService.this.pendingDispatchFailures) {
+                    for (AcceptedRun run : LoadTaskService.this.pendingDispatchFailures.values()) {
+                        if (Objects.equals(run.task.getJobId(), jobId)) {
+                            run.dispatchRetryRevoked = true;
+                        }
+                    }
+                }
+                LoadTaskService.this.pendingRetryRestorations.values().removeIf(pending -> pending.jobId() == jobId);
+                if (checkpoint) {
+                    LoadTaskService.this.syncDispatchMetadata();
+                }
+            }
+        });
+    }
+
+    private enum RetryMode { STANDARD, LEGACY, FAILED_BATCH, RESUME_PAUSED }
+
     public LoadTask retry(int taskId, String token) {
+        return this.retry(taskId, token, RetryMode.STANDARD);
+    }
+
+    // The legacy controller holds the job reservation through admission.
+    public LoadTask retryLegacyTask(int taskId, String token) {
+        return this.retry(taskId, token, RetryMode.LEGACY);
+    }
+
+    public LoadTask retryFailedBatch(int taskId, String token) {
+        return this.retry(taskId, token, RetryMode.FAILED_BATCH);
+    }
+
+    private LoadTask retry(int taskId, String token, RetryMode mode) {
         try (TaskReservation reservation = this.reserveTasks(Collections.singletonList(taskId))) {
             synchronized (this.admissionLock) {
                 this.checkAcceptingLoads();
@@ -945,11 +1669,12 @@ public class LoadTaskService {
                 try {
                     // Set work mode in normal mode, load from begin
                     task.getOptions().incrementalMode = false;
-                    task.reconnect(token);
+                    boolean retryUndispatched = this.reconnectForRetry(task, token, mode == RetryMode.FAILED_BATCH,
+                                                                         "load.task.retry.no-permission");
                     task.setStatus(LoadStatus.RUNNING);
                     task.setLastDuration(0L);
                     task.setCurrDuration(0L);
-                    this.updateAndExecute(task);
+                    this.updateAndExecute(task, retryUndispatched, mode);
                 } finally {
                     task.unlock();
                 }
@@ -958,17 +1683,93 @@ public class LoadTaskService {
         }
     }
 
-    public String readLoadFailedReason(FileMapping mapping) {
+    void ensureDispatchCleanupConfirmed(LoadTask task) {
+        if (task == null) {
+            return;
+        }
+        LoadTask runtime = this.runningTaskContainer.get(task.getId());
+        Ex.check(!Boolean.TRUE.equals(task.getDispatchCleanupUnconfirmed()) &&
+                 (task.getQueuedDispatchOwner() == null ||
+                  (runtime != null && task.getQueuedDispatchOwner().equals(runtime.getQueuedDispatchOwner()))),
+                 "Task cleanup is incomplete; stop imports, inspect graph mode and recover before continuing");
+    }
+
+    private boolean reconnectForRetry(LoadTask task, String token, boolean requireRetryEligibility, String denied) {
+        // Preserve the cleanup proof for this attempt until maintenance can publish it.
+        Ex.check(!this.pendingRetryRestorations.containsKey(task.getId()), denied);
+        ensureDispatchCleanupConfirmed(task);
+        if (!Boolean.TRUE.equals(task.getDispatchRetryable())) {
+            Ex.check(!requireRetryEligibility, denied);
+            task.reconnect(token);
+            return false;
+        }
+        Ex.check(token != null && !token.isEmpty(),
+                 "A current authentication token is required to resume loading");
+        // Reading the mapping does not allocate native resources. Preserve eligibility if it fails.
+        LoadMapping mapping = LoadMapping.of(task.getOptions().file);
+        // Invalidate the prior cleanup proof before constructing a new native Loader.
+        boolean checkpoint = this.requiresFileDispatchCheckpoint();
+        int updated = this.mapper.update(null, Wrappers.<LoadTask>update()
+                                 .eq("id", task.getId())
+                                 .eq("load_status", LoadStatus.FAILED.getValue())
+                                 .eq("dispatch_retryable", true)
+                                 .eq("dispatch_cleanup_unconfirmed", false)
+                                 .set("dispatch_retryable", false)
+                                 .set("dispatch_cleanup_unconfirmed", true));
+        Ex.check(updated == 1, denied);
+        task.setDispatchRetryable(false);
+        task.setDispatchCleanupUnconfirmed(true);
+        if (checkpoint) {
+            try {
+                this.syncDispatchMetadata();
+            } catch (RuntimeException | Error failure) {
+                // The failed checkpoint preceded construction, so there is no new Loader to close.
+                this.restoreDispatchRetry(task, failure);
+                throw failure;
+            }
+        }
+        AtomicBoolean cleanupConfirmed = new AtomicBoolean();
+        try {
+            task.reconnect(token, mapping, failure -> {
+                cleanupConfirmed.set(true);
+                if (!(failure instanceof Error)) {
+                    this.restoreDispatchRetry(task, failure);
+                }
+            });
+        } catch (Throwable failure) {
+            if (!cleanupConfirmed.get()) {
+                // A constructor can fail before publishing the Loader reference.
+                task.setCleanupFailed(true);
+                task.setCleanupFailure(failure);
+                task.setFinished(true);
+                this.retainUnconfirmedCleanup(task, failure);
+            }
+            throw failure;
+        }
+        return true;
+    }
+
+    public String readLoadFailedReason(LoadTask task, FileMapping mapping) {
         if (mapping == null) {
             return NO_ERROR_FILE_REASON;
         }
         String path = mapping.getPath();
         File parentDir = FileUtils.getFile(path).getParentFile();
-        File failureDataDir = FileUtils.getFile(parentDir, "mapping",
-                                                "failure-data");
+        Path owned = this.ownedMappingDirectory(task);
+        if (owned != null) {
+            parentDir = owned.toFile();
+        }
+        File mappingResults = new File(parentDir, "mapping");
+        File failureDataDir = new File(mappingResults, "failure-data");
+        if (owned != null && (Files.isSymbolicLink(mappingResults.toPath()) ||
+                             Files.isSymbolicLink(failureDataDir.toPath()))) {
+            return NO_ERROR_FILE_REASON;
+        }
         // list error data file
         File[] errorFiles = failureDataDir.listFiles((dir, name) -> {
-            return name.endsWith("error");
+            File candidate = new File(dir, name);
+            return name.endsWith("error") && candidate.isFile() &&
+                   (owned == null || !Files.isSymbolicLink(candidate.toPath()));
         });
         if (errorFiles == null || errorFiles.length == 0) {
             return NO_ERROR_FILE_REASON;
@@ -1064,7 +1865,7 @@ public class LoadTaskService {
             // Rows surviving a restart have no accepted runtime or Loader.
             for (LoadTask task : this.listAll()) {
                 if (task.getStatus().inRunning() &&
-                    !runtimeIds.contains(task.getId())) {
+                    task.getQueuedDispatchOwner() == null && !runtimeIds.contains(task.getId())) {
                     try {
                         task.setStatus(LoadStatus.PAUSED);
                         this.update(task);
@@ -1097,8 +1898,6 @@ public class LoadTaskService {
         Throwable failure = run.task.getCleanupFailure();
         run.task.lock();
         try {
-            // Native cleanup has already run in LoadTask.run(). Still attempt
-            // metadata persistence when cleanup failed, retaining both causes.
             this.update(run.task);
         } catch (RuntimeException | Error metadataFailure) {
             if (failure == null) {
@@ -1164,6 +1963,8 @@ public class LoadTaskService {
 
         private final LoadTask task;
         private final CompletableFuture<Void> completed = new CompletableFuture<>();
+        private boolean retryUndispatched;
+        private volatile boolean dispatchRetryRevoked;
 
         private AcceptedRun(LoadTask task) {
             this.task = task;
@@ -1174,8 +1975,17 @@ public class LoadTaskService {
      * Update progress periodically
      */
     @Scheduled(fixedDelay = 1 * 1000, scheduler = "maintenanceScheduler")
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void updateLoadTaskProgress() {
+        // Retry takes the job reservation before borrowing a database connection.
+        this.retryDispatchFailure();
+        this.retryPendingRestoration();
+        this.reconcilePreviousDispatches();
+        TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+        transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        transaction.executeWithoutResult(status -> this.persistLoadTaskProgress());
+    }
+
+    private void persistLoadTaskProgress() {
         for (LoadTask task : this.runningTaskContainer.values()) {
             if (!task.getStatus().inRunning()) {
                 continue;
@@ -1199,31 +2009,95 @@ public class LoadTaskService {
         }
     }
 
-    private LoadTask buildLoadTask(GraphConnection connection,
-                                   FileMapping fileMapping, HugeClient client) {
+    private LoadTask buildLoadTask(GraphConnection connection, FileMapping fileMapping,
+                                   HugeClient client, boolean ownMapping) {
+        Path directory = null;
         try {
             LoadOptions options = this.buildLoadOptions(connection, fileMapping);
             // NOTE: For simplicity, one file corresponds to one import task
             LoadMapping mapping = this.buildLoadMapping(connection, fileMapping,
                                                         client);
-            this.bindMappingToOptions(options, mapping, fileMapping.getPath());
+            if (ownMapping) {
+                directory = LoadTaskArtifacts.create(this.uploadLocation(), fileMapping.getJobId(),
+                                                     fileMapping.getId());
+            }
+            this.bindMappingToOptions(options, mapping, directory == null ?
+                                      Path.of(fileMapping.getPath()).toAbsolutePath().getParent() : directory);
             return new LoadTask(options, connection, fileMapping);
-        } catch (Exception e) {
-            Throwable rootCause = Ex.rootCause(e);
-            throw new ExternalException("load.build-task.failed", rootCause);
+        } catch (Exception | Error failure) {
+            if (directory != null) {
+                try {
+                    LoadTaskArtifacts.delete(directory);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            if (failure instanceof Error) {
+                throw (Error) failure;
+            }
+            throw new ExternalException("load.build-task.failed", Ex.rootCause(failure));
         }
     }
 
     private void bindMappingToOptions(LoadOptions options, LoadMapping mapping,
-                                      String fileMappingPath) {
-        String parentDir = new File(fileMappingPath).getParentFile()
-                                                    .getAbsolutePath();
-        String mappingPath = Paths.get(parentDir, Constant.MAPPING_FILE_NAME)
-                                  .toString();
+                                      Path directory) {
+        String mappingPath = directory.resolve(Constant.MAPPING_FILE_NAME).toString();
         MappingUtil.write(mapping, mappingPath);
         log.info("Convert mapping file successfuly, stored at {}", mappingPath);
         // NOTE: HugeGraphLoader need specified mapping file(on disk)
         options.file = mappingPath;
+    }
+
+    private String uploadLocation() {
+        return this.config.get(HubbleOptions.UPLOAD_FILE_LOCATION);
+    }
+
+    private Path ownedMappingDirectory(LoadTask task) {
+        try {
+            return LoadTaskArtifacts.ownedDirectory(this::uploadLocation, task);
+        } catch (IOException | InvalidPathException failure) {
+            log.warn("Could not identify artifacts for load task {}", task.getId(), failure);
+            return null;
+        }
+    }
+
+    private void deleteTaskArtifacts(LoadTask task, Throwable originalFailure) {
+        Path directory = this.ownedMappingDirectory(task);
+        if (directory == null) {
+            return;
+        }
+        this.deleteTaskArtifacts(directory, task.getId(), originalFailure);
+    }
+
+    private void deleteTaskArtifacts(Path directory, Integer taskId, Throwable originalFailure) {
+        try {
+            LoadTaskArtifacts.delete(directory);
+        } catch (IOException failure) {
+            if (originalFailure != null) {
+                originalFailure.addSuppressed(failure);
+            }
+            log.warn("Could not remove artifacts for load task {}", taskId, failure);
+        }
+    }
+
+    private void deleteTaskArtifactsAfterCommit(LoadTask task) {
+        if (task == null) {
+            return;
+        }
+        Path directory = this.ownedMappingDirectory(task);
+        if (directory == null) {
+            return;
+        }
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            this.deleteTaskArtifacts(directory, task.getId(), null);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                deleteTaskArtifacts(directory, task.getId(), null);
+            }
+        });
     }
 
     private LoadOptions buildLoadOptions(GraphConnection connection,

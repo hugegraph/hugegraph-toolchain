@@ -26,6 +26,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -33,6 +34,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import org.apache.hugegraph.driver.factory.PDHugeClientFactory;
 import org.apache.hugegraph.entity.GraphConnection;
 import org.apache.hugegraph.entity.enums.LoadStatus;
 import org.apache.hugegraph.entity.load.FileMapping;
@@ -45,6 +47,7 @@ import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
+import org.apache.hugegraph.loader.util.HugeClientHolder;
 import org.apache.hugegraph.loader.util.LoadUtil;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.source.file.FileSource;
@@ -60,13 +63,53 @@ import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import com.sun.net.httpserver.HttpServer;
 
 public class LoadTaskServiceTest {
 
     @Rule
     public TemporaryFolder folder = new TemporaryFolder();
+
+    @Test
+    public void testFailedPdDiscoveryClosesFactory() {
+        LoadOptions options = new LoadOptions();
+        options.pdPeers = "127.0.0.1:8686";
+        options.cluster = "pd-test";
+        options.graphSpace = "space";
+
+        try (MockedConstruction<PDHugeClientFactory> factories = Mockito.mockConstruction(
+                PDHugeClientFactory.class, (factory, context) ->
+                        Mockito.when(factory.getAutoURLs("pd-test", "space", null)).thenReturn(List.of()))) {
+            Assert.assertThrows(IllegalStateException.class, () -> HugeClientHolder.create(options));
+            Mockito.verify(factories.constructed().get(0)).close();
+        }
+    }
+
+    @Test
+    public void testPdDiscoveryKeepsOriginalFailureWhenCloseThrows() {
+        LoadOptions options = new LoadOptions();
+        options.pdPeers = "127.0.0.1:8686";
+        options.cluster = "pd-test";
+        options.graphSpace = "space";
+        IllegalStateException discovery = new IllegalStateException("discovery failed");
+        IllegalStateException close = new IllegalStateException("close failed");
+
+        try (MockedConstruction<PDHugeClientFactory> factories = Mockito.mockConstruction(
+                PDHugeClientFactory.class, (factory, context) -> {
+                    Mockito.when(factory.getAutoURLs("pd-test", "space", null)).thenThrow(discovery);
+                    Mockito.doThrow(close).when(factory).close();
+                })) {
+            Assert.assertThrows(IllegalStateException.class, () -> HugeClientHolder.create(options), failure -> {
+                Assert.assertSame(discovery, failure);
+                Assert.assertArrayEquals(new Throwable[]{close}, failure.getSuppressed());
+            });
+            Mockito.verify(factories.constructed().get(0)).close();
+        }
+    }
 
     @Test
     public void testRunnerClosesBeforePublishingCompletion() {
@@ -386,6 +429,7 @@ public class LoadTaskServiceTest {
 
     @Test
     public void testListByIdsAppliesGraphScope() throws Exception {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), LoadTask.class);
         LoadTaskService service = new LoadTaskService();
         LoadTaskMapper mapper = Mockito.mock(LoadTaskMapper.class);
         Field field = LoadTaskService.class.getDeclaredField("mapper");
@@ -398,6 +442,7 @@ public class LoadTaskServiceTest {
                 ArgumentCaptor.forClass(QueryWrapper.class);
         Mockito.verify(mapper).selectList(query.capture());
         Assert.assertContains("job_id", query.getValue().getSqlSegment());
+        Assert.assertFalse(query.getValue().getSqlSelect().contains("options"));
         Mockito.verify(mapper, Mockito.never()).selectBatchIds(Mockito.any());
     }
 
@@ -592,7 +637,11 @@ public class LoadTaskServiceTest {
                 task.setFinished(true);
                 return null;
             }).when(context).stopLoading();
-            Mockito.when(mapper.updateById(task)).thenReturn(1);
+            Mockito.when(mapper.update(Mockito.same(task), Mockito.any())).thenAnswer(invocation -> {
+                com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<?> write = invocation.getArgument(1);
+                Assert.assertTrue(write.getSqlSet().contains("dispatch_cleanup_unconfirmed"));
+                return 1;
+            });
             ConcurrentHashMap<Integer, LoadTask> running = new ConcurrentHashMap<>();
             running.put(9, task);
             this.setField(service, "mapper", mapper);

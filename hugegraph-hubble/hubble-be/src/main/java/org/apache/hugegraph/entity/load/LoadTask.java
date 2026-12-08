@@ -22,18 +22,23 @@ import java.util.Date;
 import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import org.apache.hugegraph.annotation.MergeProperty;
 import org.apache.hugegraph.entity.GraphConnection;
 import org.apache.hugegraph.entity.enums.LoadStatus;
 import org.apache.hugegraph.exception.InternalException;
+import org.apache.hugegraph.handler.LoadTaskOptionsTypeHandler;
 import org.apache.hugegraph.loader.HugeGraphLoader;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
+import org.apache.hugegraph.loader.mapping.LoadMapping;
+import org.apache.hugegraph.loader.task.GlobalExecutorManager;
 import org.apache.hugegraph.util.Ex;
 import org.apache.hugegraph.util.HubbleUtil;
 import org.apache.hugegraph.util.SerializeUtil;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
@@ -112,7 +117,7 @@ public class LoadTask implements Runnable {
     @JsonProperty("file_name")
     private String fileName;
 
-    @TableField(value = "options", typeHandler = JacksonTypeHandler.class)
+    @TableField(value = "options", typeHandler = LoadTaskOptionsTypeHandler.class)
     @MergeProperty
     @JsonProperty(value = "options", access = JsonProperty.Access.WRITE_ONLY)
     private LoadOptions options;
@@ -136,6 +141,25 @@ public class LoadTask implements Runnable {
     @MergeProperty
     @JsonProperty("status")
     private volatile LoadStatus status;
+
+    @TableField(value = "dispatch_retryable", insertStrategy = FieldStrategy.NEVER,
+                updateStrategy = FieldStrategy.NEVER)
+    @JsonIgnore
+    private Boolean dispatchRetryable;
+
+    @TableField(value = "dispatch_cleanup_unconfirmed", insertStrategy = FieldStrategy.NEVER,
+                updateStrategy = FieldStrategy.NEVER)
+    @JsonIgnore
+    private Boolean dispatchCleanupUnconfirmed;
+
+    @TableField(value = "queued_dispatch_owner", insertStrategy = FieldStrategy.NEVER,
+                updateStrategy = FieldStrategy.NEVER)
+    @JsonIgnore
+    private volatile String queuedDispatchOwner;
+
+    @TableField(exist = false)
+    @JsonIgnore
+    private transient Runnable claimQueuedDispatch;
 
     @TableField("file_read_lines")
     @MergeProperty
@@ -203,6 +227,9 @@ public class LoadTask implements Runnable {
         this.cleanupFailed = false;
         Throwable failure = null;
         try {
+            if (this.claimQueuedDispatch != null) {
+                this.claimQueuedDispatch.run();
+            }
             // A queued task can be paused before its worker starts.
             noError = this.context().stopped() ? this.context().noError() : this.loader.load();
         } catch (Throwable e) {
@@ -323,6 +350,11 @@ public class LoadTask implements Runnable {
     }
 
     public void reconnect(String token) {
+        this.reconnect(token, null, null);
+    }
+
+    public void reconnect(String token, LoadMapping mapping,
+                          Consumer<Throwable> onClosedInitializationFailure) {
         Ex.check(token != null && !token.isEmpty(),
                  "A current authentication token is required to resume loading");
         Ex.check(this.options != null, "Load options shouldn't be null");
@@ -332,7 +364,16 @@ public class LoadTask implements Runnable {
             runtimeOptions.token = token;
             runtimeOptions.pdToken = null;
             runtimeOptions.trustStoreToken = null;
-            this.loader = new HugeGraphLoader(runtimeOptions, false);
+            if (mapping == null) {
+                this.loader = new HugeGraphLoader(runtimeOptions, false);
+            } else {
+                HugeGraphLoader prepared = new HugeGraphLoader(runtimeOptions, mapping, false,
+                                                                onClosedInitializationFailure);
+                // Match the Loader overload that reads its own mapping.
+                GlobalExecutorManager.setBatchThreadCount(runtimeOptions.batchInsertThreads);
+                GlobalExecutorManager.setSingleThreadCount(runtimeOptions.singleInsertThreads);
+                this.loader = prepared;
+            }
             // Resume and retry each start a new Loader summary. Keeping the
             // previous snapshot would incorrectly present it as this attempt.
             this.confirmedVertexWrites = 0L;

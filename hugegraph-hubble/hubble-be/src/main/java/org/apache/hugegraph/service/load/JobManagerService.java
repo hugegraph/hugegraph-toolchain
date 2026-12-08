@@ -176,32 +176,62 @@ public class JobManagerService {
             return;
         }
 
-        List<LoadTask> tasks = this.taskService.taskListByJob(task.getId());
-        JobStatus status = JobStatus.SUCCESS;
-        for (LoadTask loadTask : tasks) {
-            if (loadTask.getStatus().inRunning() ||
-                loadTask.getStatus() == LoadStatus.PAUSED ||
-                loadTask.getStatus() == LoadStatus.STOPPED) {
-                status = JobStatus.LOADING;
-                break;
+        try (LoadTaskService.TaskReservation reservation = this.taskService.tryReserveJob(task.getId())) {
+            // List requests can show their last read while a loader is stopping.
+            if (reservation == null) {
+                return;
             }
-            if (loadTask.getStatus() == LoadStatus.FAILED) {
-                status = JobStatus.FAILED;
-                break;
+            JobManager current = this.get(task.getId());
+            if (current == null) {
+                return;
             }
+            if (current.getJobStatus() == JobStatus.LOADING) {
+                JobStatus status = statusFromChildren(this.taskService.taskMetadataByJob(task.getId()));
+                if (status == JobStatus.SUCCESS || status == JobStatus.FAILED) {
+                    this.transitionStatus(current, status);
+                }
+            }
+            task.setJobStatus(current.getJobStatus());
+            task.setUpdateTime(current.getUpdateTime());
         }
+    }
 
-        if (status == JobStatus.SUCCESS || status == JobStatus.FAILED) {
-            task.setJobStatus(status);
-            task.setUpdateTime(HubbleUtil.nowDate());
-            this.update(task);
+    static JobStatus statusFromChildren(List<LoadTask> tasks) {
+        JobStatus status = JobStatus.SUCCESS;
+        for (LoadTask task : tasks) {
+            LoadStatus childStatus = task.getStatus();
+            if (childStatus.inRunning() || childStatus == LoadStatus.PAUSED ||
+                childStatus == LoadStatus.STOPPED) {
+                // Preserve the stop, resume and retry actions for unfinished work.
+                return JobStatus.LOADING;
+            }
+            if (childStatus == LoadStatus.FAILED) {
+                status = JobStatus.FAILED;
+            }
         }
+        return status;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void save(JobManager entity) {
-        if (this.mapper.insert(entity) != 1) {
-            throw new InternalException("entity.insert.failed", entity);
+        boolean generatedId = entity.getId() == null;
+        while (true) {
+            if (this.mapper.insert(entity) != 1) {
+                throw new InternalException("entity.insert.failed", entity);
+            }
+            if (!generatedId) {
+                return;
+            }
+            int jobId = entity.getId();
+            // A deleted job may still have children, or a writer holding its reservation.
+            try (LoadTaskService.TaskReservation reservation = this.taskService.tryReserveJob(jobId)) {
+                if (reservation != null && !this.taskService.hasTasksForJob(jobId) &&
+                    !this.fileMappingService.hasMappingsForJob(jobId)) {
+                    return;
+                }
+            }
+            this.remove(jobId);
+            entity.setId(null);
         }
     }
 
@@ -215,10 +245,94 @@ public class JobManagerService {
         return this.taskService.start(connection, mapping, client);
     }
 
+    public List<LoadTask> startLegacyBatch(GraphConnection connection, int jobId,
+                                          List<Integer> fileIds, HugeClient client) {
+        try (LoadTaskService.TaskReservation reservation = this.reserveJob(jobId)) {
+            List<Runnable> committedDispatches = new ArrayList<>(fileIds.size());
+            TransactionTemplate transaction = new TransactionTemplate(this.transactionManager);
+            transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+            transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            List<LoadTask> tasks = transaction.execute(status ->
+                    this.admitLegacyBatch(connection, jobId, fileIds, client, committedDispatches));
+            // A rejected dispatch needs a fresh connection for its failure marker.
+            committedDispatches.forEach(Runnable::run);
+            return tasks;
+        }
+    }
+
+    private List<LoadTask> admitLegacyBatch(GraphConnection connection, int jobId,
+                                           List<Integer> fileIds, HugeClient client,
+                                           List<Runnable> committedDispatches) {
+        String graphSpace = connection.getGraphSpace();
+        String graph = connection.getGraph();
+        JobManager job = this.get(graphSpace, graph, jobId);
+        Ex.check(job != null, "job-manager.not-exist.id", jobId);
+        Ex.check(job.getJobStatus() == JobStatus.SETTING, "load.task.start.no-permission");
+
+        List<FileMapping> mappings = new ArrayList<>(fileIds.size());
+        for (int fileId : fileIds) {
+            FileMapping mapping = this.fileMappingService.get(graphSpace, graph, jobId, fileId);
+            if (mapping == null) {
+                throw new ExternalException("file-mapping.not-exist.id", fileId);
+            }
+            mappings.add(mapping);
+        }
+
+        // Claim the batch in the same transaction as the child inserts.
+        Ex.check(this.transitionStatus(job, JobStatus.LOADING), "load.task.start.no-permission");
+        List<LoadTask> tasks = new ArrayList<>(mappings.size());
+        for (FileMapping mapping : mappings) {
+            tasks.add(this.taskService.start(connection, mapping, client, committedDispatches));
+        }
+        return tasks;
+    }
+
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void update(JobManager entity) {
         if (this.mapper.updateById(entity) != 1) {
             throw new InternalException("entity.update.failed", entity);
+        }
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public boolean transitionStatus(JobManager job, JobStatus status) {
+        Date now = HubbleUtil.nowDate();
+        int changed = this.mapper.update(null, Wrappers.<JobManager>update()
+                          .eq("id", job.getId())
+                          .eq("job_status", job.getJobStatus().getValue())
+                          .set("job_status", status.getValue())
+                          .set("update_time", now));
+        if (changed != 1) {
+            return false;
+        }
+        job.setJobStatus(status);
+        job.setUpdateTime(now);
+        return true;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void changeScheduleStatus(JobManager job, JobStatus status) {
+        this.advanceStatus(job, status);
+        this.taskService.revokeDispatchRetries(job.getId());
+    }
+
+    public JobManager advanceStatus(JobManager job, JobStatus status) {
+        if (this.transitionStatus(job, status)) {
+            return job;
+        }
+        JobManager current = this.get(job.getId());
+        Ex.check(current != null, "job-manager.not-exist.id", job.getId());
+        throw new ExternalException("job.manager.status.unexpected",
+                                    job.getJobStatus(), current.getJobStatus());
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void updateDetails(JobManager job) {
+        if (this.mapper.update(null, Wrappers.<JobManager>update()
+                       .eq("id", job.getId())
+                       .set("job_name", job.getJobName())
+                       .set("job_remarks", job.getJobRemarks())) != 1) {
+            throw new InternalException("entity.update.failed", job);
         }
     }
 
@@ -316,7 +430,6 @@ public class JobManagerService {
                 throw new ExternalException("job.manager.not-exist.id", id);
             }
 
-            this.taskService.ensureJobCleanupComplete(id);
             List<LoadTask> loadTasks = this.taskService.taskListByJob(id);
             try (LoadTaskService.TaskReservation reservation = this.taskService.reserveTasks(
                     loadTasks.stream().map(LoadTask::getId).toList())) {
@@ -325,6 +438,8 @@ public class JobManagerService {
                 List<LoadTask> currentTasks = loadTasks.stream()
                                                       .map(task -> this.taskService.get(task.getId()))
                                                       .toList();
+                this.taskService.ensureJobCleanupComplete(id);
+                currentTasks.forEach(this.taskService::ensureDispatchCleanupConfirmed);
                 for (LoadTask task : loadTasks) {
                     this.taskService.checkCallbackWaitAllowed(task.getId());
                 }

@@ -74,3 +74,7 @@ CREATE TABLE IF NOT EXISTS `load_task` (
     `create_time` DATETIME(6) NOT NULL,
     PRIMARY KEY (`id`)
 );
+
+ALTER TABLE load_task ADD COLUMN IF NOT EXISTS dispatch_retryable BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE load_task ADD COLUMN IF NOT EXISTS dispatch_cleanup_unconfirmed BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE load_task ADD COLUMN IF NOT EXISTS queued_dispatch_owner VARCHAR(80);

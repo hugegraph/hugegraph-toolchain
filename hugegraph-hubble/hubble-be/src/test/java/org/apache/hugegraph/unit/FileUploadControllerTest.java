@@ -296,6 +296,25 @@ public class FileUploadControllerTest {
     }
 
     @Test
+    public void testDeleteDirectUploadKeepsSiblingFilesAndTaskMappings() throws Exception {
+        Path uploadRoot = this.folder.newFolder("direct-delete").toPath();
+        Path source = Files.writeString(uploadRoot.resolve("data.csv"), "uploaded data");
+        Path sibling = Files.writeString(uploadRoot.resolve("keep.csv"), "another upload");
+        Path mappingDir = Files.createDirectories(uploadRoot.resolve("load-task-mappings").resolve("1-2-fixture"));
+        Path ownedMapping = Files.writeString(mappingDir.resolve("mapping.json"), "task snapshot");
+        FileMappingService service = this.fileMappingService(uploadRoot);
+
+        service.deleteDiskFile(this.completedMapping(source.toString()));
+
+        Assert.assertFalse(Files.exists(source));
+        Assert.assertEquals("another upload", Files.readString(sibling));
+        Assert.assertEquals("task snapshot", Files.readString(ownedMapping));
+        Assert.assertThrows(InternalException.class,
+                            () -> service.deleteDiskFile(this.completedMapping(uploadRoot.toString())));
+        Assert.assertTrue(Files.exists(ownedMapping));
+    }
+
+    @Test
     public void testFirstReservationRejectsNativeAliases() throws Exception {
         Path uploadRoot = this.folder.newFolder("alias-upload").toPath();
         for (String[] names : new String[][]{{"data.csv", "DATA.csv"},

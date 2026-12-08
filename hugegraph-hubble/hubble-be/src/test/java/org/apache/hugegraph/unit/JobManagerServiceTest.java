@@ -66,7 +66,7 @@ public class JobManagerServiceTest {
     public void testRefreshStatusMarksSucceededWhenAllLoadTasksSucceed()
            throws Exception {
         JobManagerService service = this.service();
-        LoadTaskService taskService = Mockito.mock(LoadTaskService.class);
+        LoadTaskService taskService = Mockito.spy(new LoadTaskService());
         JobManagerMapper mapper = Mockito.mock(JobManagerMapper.class);
         this.setField(service, "taskService", taskService);
         this.setField(service, "mapper", mapper);
@@ -76,21 +76,21 @@ public class JobManagerServiceTest {
                                    .jobStatus(JobStatus.LOADING)
                                    .build();
         LoadTask task = LoadTask.builder().status(LoadStatus.SUCCEED).build();
-        Mockito.when(taskService.taskListByJob(1))
-               .thenReturn(Collections.singletonList(task));
-        Mockito.when(mapper.updateById(job)).thenReturn(1);
+        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskMetadataByJob(1);
+        Mockito.when(mapper.selectById(1)).thenReturn(job);
+        Mockito.when(mapper.update(Mockito.isNull(), Mockito.any())).thenReturn(1);
 
         service.refreshStatus(job);
 
         Assert.assertEquals(JobStatus.SUCCESS, job.getJobStatus());
-        Mockito.verify(mapper).updateById(job);
+        Mockito.verify(mapper).update(Mockito.isNull(), Mockito.any());
     }
 
     @Test
     public void testRefreshStatusMarksFailedWhenAnyLoadTaskFails()
            throws Exception {
         JobManagerService service = this.service();
-        LoadTaskService taskService = Mockito.mock(LoadTaskService.class);
+        LoadTaskService taskService = Mockito.spy(new LoadTaskService());
         JobManagerMapper mapper = Mockito.mock(JobManagerMapper.class);
         this.setField(service, "taskService", taskService);
         this.setField(service, "mapper", mapper);
@@ -100,21 +100,21 @@ public class JobManagerServiceTest {
                                    .jobStatus(JobStatus.LOADING)
                                    .build();
         LoadTask task = LoadTask.builder().status(LoadStatus.FAILED).build();
-        Mockito.when(taskService.taskListByJob(1))
-               .thenReturn(Collections.singletonList(task));
-        Mockito.when(mapper.updateById(job)).thenReturn(1);
+        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskMetadataByJob(1);
+        Mockito.when(mapper.selectById(1)).thenReturn(job);
+        Mockito.when(mapper.update(Mockito.isNull(), Mockito.any())).thenReturn(1);
 
         service.refreshStatus(job);
 
         Assert.assertEquals(JobStatus.FAILED, job.getJobStatus());
-        Mockito.verify(mapper).updateById(job);
+        Mockito.verify(mapper).update(Mockito.isNull(), Mockito.any());
     }
 
     @Test
     public void testRefreshStatusKeepsLoadingWhenAnyLoadTaskRuns()
            throws Exception {
         JobManagerService service = this.service();
-        LoadTaskService taskService = Mockito.mock(LoadTaskService.class);
+        LoadTaskService taskService = Mockito.spy(new LoadTaskService());
         JobManagerMapper mapper = Mockito.mock(JobManagerMapper.class);
         this.setField(service, "taskService", taskService);
         this.setField(service, "mapper", mapper);
@@ -124,13 +124,13 @@ public class JobManagerServiceTest {
                                    .jobStatus(JobStatus.LOADING)
                                    .build();
         LoadTask task = LoadTask.builder().status(LoadStatus.RUNNING).build();
-        Mockito.when(taskService.taskListByJob(1))
-               .thenReturn(Collections.singletonList(task));
+        Mockito.doReturn(Collections.singletonList(task)).when(taskService).taskMetadataByJob(1);
+        Mockito.when(mapper.selectById(1)).thenReturn(job);
 
         service.refreshStatus(job);
 
         Assert.assertEquals(JobStatus.LOADING, job.getJobStatus());
-        Mockito.verify(mapper, Mockito.never()).updateById(Mockito.any(JobManager.class));
+        Mockito.verify(mapper, Mockito.never()).update(Mockito.isNull(), Mockito.any());
     }
 
     @Test

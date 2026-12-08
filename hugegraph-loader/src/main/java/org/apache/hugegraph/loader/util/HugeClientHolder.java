@@ -19,6 +19,7 @@ package org.apache.hugegraph.loader.util;
 
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.function.Consumer;
 
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -51,7 +52,10 @@ public final class HugeClientHolder {
      * @return a HugeClient instance
      */
     public static HugeClient create(LoadOptions options, boolean useDirect) {
+        return create(options, null);
+    }
 
+    public static HugeClient create(LoadOptions options, Consumer<Throwable> onClosedInitializationFailure) {
         // if (useDirect && options.direct) {
         //     HugeClientBuilder builder = HugeClient.builder(options.pdPeers,
         //                                                    options.graphSpace,
@@ -108,7 +112,8 @@ public final class HugeClientHolder {
                                "hugegraph" : options.trustStoreToken;
                 builder.configSSL(trustFile, token);
             }
-            return builder.build();
+            return onClosedInitializationFailure == null ? builder.build() :
+                   builder.build(onClosedInitializationFailure);
         } catch (IllegalStateException e) {
             String message = e.getMessage();
             if (message != null && message.startsWith("The version")) {
@@ -147,29 +152,27 @@ public final class HugeClientHolder {
     }
 
     protected static void pickHostFromMeta(LoadOptions options) {
-        PDHugeClientFactory clientFactory =
-                new PDHugeClientFactory(options.pdPeers, options.routeType);
+        try (PDHugeClientFactory clientFactory =
+                     new PDHugeClientFactory(options.pdPeers, options.routeType)) {
+            List<String> urls = clientFactory.getAutoURLs(options.cluster,
+                                                          options.graphSpace, null);
 
-        List<String> urls = clientFactory.getAutoURLs(options.cluster,
-                                                      options.graphSpace, null);
+            E.checkState(CollectionUtils.isNotEmpty(urls), "No available service!");
 
-        E.checkState(CollectionUtils.isNotEmpty(urls), "No available service!");
+            int r = (int) Math.floor(Math.random() * urls.size());
+            String url = urls.get(r);
 
-        int r = (int) Math.floor(Math.random() * urls.size());
-        String url = urls.get(r);
+            UrlParseUtil.Host hostInfo = UrlParseUtil.parseHost(url);
 
-        UrlParseUtil.Host hostInfo = UrlParseUtil.parseHost(url);
+            E.checkState(StringUtils.isNotEmpty(hostInfo.getHost()),
+                         "Parse url ({}) from pd meta error", url);
 
-        E.checkState(StringUtils.isNotEmpty(hostInfo.getHost()),
-                     "Parse url ({}) from pd meta error", url);
+            options.host = hostInfo.getHost();
+            options.port = hostInfo.getPort();
 
-        options.host = hostInfo.getHost();
-        options.port = hostInfo.getPort();
-
-        if (StringUtils.isNotEmpty(hostInfo.getScheme())) {
-            options.protocol = hostInfo.getScheme();
+            if (StringUtils.isNotEmpty(hostInfo.getScheme())) {
+                options.protocol = hostInfo.getScheme();
+            }
         }
-
-        clientFactory.close();
     }
 }

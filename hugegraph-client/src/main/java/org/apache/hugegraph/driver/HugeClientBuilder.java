@@ -73,6 +73,14 @@ public class HugeClientBuilder {
     }
 
     public HugeClient build() {
+        return this.build(null);
+    }
+
+    /**
+     * Observes a failed initialization only after its REST client closes.
+     * Builder validation or client creation failures do not trigger the observer.
+     */
+    public HugeClient build(Consumer<Throwable> onClosedInitializationFailure) {
         if (this.graphRequired) {
             E.checkArgument(this.url != null && !this.url.isEmpty(),
                             "Expect a string value as the url parameter argument, but got: %s",
@@ -81,7 +89,7 @@ public class HugeClientBuilder {
                             "Expect a string value as the graph name " +
                             "parameter argument, but got: %s", this.graph);
         }
-        return new HugeClient(this);
+        return new HugeClient(this, onClosedInitializationFailure);
     }
 
     public HugeClientBuilder graphRequired(boolean graphRequired) {
