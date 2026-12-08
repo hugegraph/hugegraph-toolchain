@@ -2123,6 +2123,35 @@ public class LoadContextTest {
         }
     }
 
+    @Test
+    public void testUnstartedEmbeddedLoaderExcludesCliUntilShutdown() throws Exception {
+        try (ModeServer owner = new ModeServer(); ModeServer contender = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(owner);
+            contender.sumAmounts = true;
+            LoadOptions options = finiteFileOptions(owner, mapping);
+            HugeGraphLoader loader = new HugeGraphLoader(options, false);
+            try {
+                Throwable overlapping = Assert.assertThrows(LoadException.class, () -> {
+                    HugeGraphLoader sameJvm = new HugeGraphLoader(finiteFileOptions(contender, mapping), false);
+                    sameJvm.shutdown();
+                });
+                Assert.assertTrue(overlapping.getMessage(),
+                                  overlapping.getMessage().contains("Another Loader run is using progress directory"));
+                Assert.assertEquals(0, contender.requests);
+
+                String rejected = this.runIncrementalCli(contender, mapping, 1, "--incremental-mode", "true");
+                Assert.assertTrue(rejected, rejected.contains("Another Loader run is using progress directory"));
+                Assert.assertEquals(0, contender.requests);
+                Assert.assertTrue(owner.submittedVertexIds.isEmpty());
+            } finally {
+                loader.shutdown();
+            }
+
+            this.runIncrementalCli(contender, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(contender.submittedVertexIds));
+        }
+    }
+
     private void assertConcurrentCliRejected(ModeServer owner, Path mapping, boolean incremental,
                                              ModeServer contender, Path contenderMapping, String... contenderArgs)
                                              throws Exception {
@@ -2139,6 +2168,11 @@ public class LoadContextTest {
             Assert.assertTrue("Owner did not reach loading mode", entered.await(10, TimeUnit.SECONDS));
             String rejected = this.runIncrementalCli(contender, contenderMapping, 1, contenderArgs);
             Assert.assertTrue(rejected, rejected.contains("Another Loader run is using progress directory"));
+            LoadOptions embeddedOptions = finiteFileOptions(contender, contenderMapping);
+            Throwable embeddedRejection =
+                    Assert.assertThrows(LoadException.class, () -> new HugeGraphLoader(embeddedOptions));
+            Assert.assertTrue(embeddedRejection.getMessage(),
+                              embeddedRejection.getMessage().contains("Another Loader run is using progress directory"));
             Assert.assertEquals(0, contender.requests);
             Assert.assertTrue("Owner exited before the contender was rejected", process.isAlive());
             release.countDown();
@@ -2232,6 +2266,24 @@ public class LoadContextTest {
             Assert.assertEquals(requestsAfterFailure, server.requests);
             Assert.assertTrue(retry, retry.contains("before removing"));
             Assert.assertTrue(replay, replay.contains("before removing"));
+        }
+    }
+
+    @Test
+    public void testEmbeddedLoaderRefusesFirstUncertainGuardedWrite() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            options.incrementalMode = false;
+            server.dropVertexWriteResponse = true;
+            String failed = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true",
+                                                   "--max-read-lines", "2");
+            Assert.assertTrue(failed, failed.contains("Reconcile the target"));
+            Assert.assertEquals(2, server.vertexAmounts.size());
+            int requests = server.requests;
+            Throwable rejected = Assert.assertThrows(LoadException.class, () -> new HugeGraphLoader(options));
+            Assert.assertTrue(rejected.getMessage(), rejected.getMessage().contains("before removing"));
+            Assert.assertEquals(requests, server.requests);
         }
     }
 

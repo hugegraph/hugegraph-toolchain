@@ -30,10 +30,14 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class IncrementalRunGuard {
 
     private static final String MARKER_NAME = ".incremental-import-incomplete";
+
+    private static final Set<Object> OWNED_FILES = ConcurrentHashMap.newKeySet();
 
     private final Path marker;
 
@@ -41,37 +45,96 @@ public final class IncrementalRunGuard {
         this.marker = marker;
     }
 
-    public static FileLock acquireOwnership(Path directory) throws IOException {
-        directory = ensureDirectory(directory);
+    public static Ownership acquireOwnership(Path directory) throws IOException {
+        directory = ensureDirectory(directory).toRealPath();
         Path staging = directory.resolve(LoadProgress.STAGING_DIRECTORY);
         Files.createDirectories(staging);
         if (!LoadProgress.isStagingDirectory(staging)) {
             throw new IOException("Loader checkpoint staging path is not a directory: " + staging);
         }
         Path lockPath = staging.resolve(".loader-progress.lock");
-        FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         try {
-            // The persistent lock file must keep its inode across runs.
+            Files.createFile(lockPath);
+        } catch (FileAlreadyExistsException ignored) {
+            // Retain the existing file so all contenders lock the same inode.
+        }
+        BasicFileAttributes attrs = Files.readAttributes(lockPath, BasicFileAttributes.class,
+                                                         LinkOption.NOFOLLOW_LINKS);
+        if (!attrs.isRegularFile()) {
+            throw new IOException("Invalid Loader progress lock file " + lockPath);
+        }
+        if (attrs.size() != 0) {
+            throw new IOException("Loader progress lock file already contains data: " + lockPath);
+        }
+        Object identity = attrs.fileKey() != null ? attrs.fileKey() : lockPath;
+        // On some systems even closing a losing descriptor releases the process's existing OS locks.
+        if (!OWNED_FILES.add(identity)) {
+            throw busy(directory, null);
+        }
+        FileChannel channel = null;
+        try {
+            channel = FileChannel.open(lockPath, StandardOpenOption.WRITE);
             FileLock lock = channel.tryLock();
-            if (lock != null) {
-                return lock;
+            if (lock == null) {
+                throw busy(directory, null);
             }
-            throw new IOException("Another Loader run is using progress directory " + directory);
+            return new Ownership(lock, identity, directory);
         } catch (OverlappingFileLockException e) {
-            IOException failure = new IOException("Another Loader run is using progress directory " + directory, e);
-            closeFailedOwnership(channel, failure);
+            IOException failure = busy(directory, e);
+            closeFailedOwnership(channel, identity, failure);
             throw failure;
-        } catch (IOException | RuntimeException e) {
-            closeFailedOwnership(channel, e);
+        } catch (IOException | RuntimeException | Error e) {
+            closeFailedOwnership(channel, identity, e);
             throw e;
         }
     }
 
-    private static void closeFailedOwnership(FileChannel channel, Exception failure) {
+    private static IOException busy(Path directory, Throwable failure) {
+        return new IOException("Another Loader run is using progress directory " + directory, failure);
+    }
+
+    private static void closeFailedOwnership(FileChannel channel, Object identity, Throwable failure) {
         try {
-            channel.close();
+            if (channel != null) {
+                channel.close();
+            }
         } catch (IOException e) {
             failure.addSuppressed(e);
+        } finally {
+            OWNED_FILES.remove(identity);
+        }
+    }
+
+    public static final class Ownership implements AutoCloseable {
+
+        private final FileLock lock;
+        private final Object identity;
+        private final Path directory;
+        private boolean closed;
+
+        private Ownership(FileLock lock, Object identity, Path directory) {
+            this.lock = lock;
+            this.identity = identity;
+            this.directory = directory;
+        }
+
+        public Path directory() {
+            return this.directory;
+        }
+
+        @Override
+        public synchronized void close() throws IOException {
+            if (this.closed) {
+                return;
+            }
+            try {
+                this.lock.channel().close();
+            } finally {
+                if (!this.lock.channel().isOpen()) {
+                    this.closed = true;
+                    OWNED_FILES.remove(this.identity);
+                }
+            }
         }
     }
 

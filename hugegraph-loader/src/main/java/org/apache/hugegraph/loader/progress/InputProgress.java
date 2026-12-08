@@ -125,6 +125,7 @@ public final class InputProgress {
             item.confirmOffset();
         }
     }
+
     public void retainUnvisitedFiles(InputProgress previous) {
         previous.loadedItems().forEach((name, item) -> {
             if (!this.loadingItems.containsKey(name)) {

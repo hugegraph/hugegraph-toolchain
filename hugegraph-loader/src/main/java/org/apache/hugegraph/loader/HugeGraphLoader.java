@@ -19,7 +19,6 @@ package org.apache.hugegraph.loader;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -44,6 +43,7 @@ import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hugegraph.loader.progress.IncrementalRunGuard;
+import org.apache.hugegraph.loader.progress.IncrementalRunGuard.Ownership;
 import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.task.GlobalExecutorManager;
@@ -95,6 +95,7 @@ import org.apache.hugegraph.loader.source.graph.GraphSource;
 import org.apache.hugegraph.loader.source.hdfs.HDFSSource;
 import org.apache.hugegraph.loader.source.kafka.KafkaSource;
 import org.apache.hugegraph.structure.constant.HugeType;
+import org.apache.hugegraph.structure.graph.UpdateStrategy;
 import org.apache.hugegraph.structure.schema.PropertyKey;
 import org.apache.hugegraph.util.Log;
 import org.apache.hugegraph.util.JsonUtil;
@@ -117,6 +118,8 @@ public final class HugeGraphLoader {
     private final boolean saveProgress;
     private final Path progressDirectory;
     private final String guardedBinding;
+    private final Ownership embeddedOwnership;
+    private boolean embeddedLoadActive;
 
     public static class InputTaskItem {
 
@@ -139,9 +142,8 @@ public final class HugeGraphLoader {
         try {
             LoadOptions options = LoadOptions.parseOptions(args);
             Path progressDirectory = Path.of(LoadUtil.getStructDirPrefix(options));
-            FileLock ownership = IncrementalRunGuard.acquireOwnership(progressDirectory);
-            try (var channel = ownership.channel()) {
-                success = loadFromCli(options, progressDirectory);
+            try (Ownership ownership = IncrementalRunGuard.acquireOwnership(progressDirectory)) {
+                success = loadFromCli(options, ownership.directory());
             }
         } catch (Throwable e) {
             success = false;
@@ -162,7 +164,7 @@ public final class HugeGraphLoader {
             LoadProgress.validateGuardedCheckpoint(options, guardedBinding);
             run = IncrementalRunGuard.begin(progressDirectory);
         }
-        HugeGraphLoader loader = new HugeGraphLoader(options, mapping, true, guardedBinding);
+        HugeGraphLoader loader = new HugeGraphLoader(options, () -> mapping, true, guardedBinding, progressDirectory, false);
         configureExecutorThreads(options);
 
         boolean success;
@@ -217,8 +219,8 @@ public final class HugeGraphLoader {
                                                  LoadProgress.parse(options).guarded()));
     }
 
-    private static String guardedCheckpointBinding(LoadOptions options, LoadMapping mapping, Path progressDirectory)
-                                                  throws IOException {
+    private static String guardedCheckpointBinding(LoadOptions options, LoadMapping mapping,
+                                                   Path progressDirectory) throws IOException {
         if (options.usePrefilter || options.vertexEdgeLimit > 0 || !options.shorterIDConfigs.isEmpty()) {
             throw new LoadException("Protected incremental CSV import does not support --use-prefilter, " +
                                     "--vertex-edge-limit or --short-id because their state cannot be resumed");
@@ -243,8 +245,7 @@ public final class HugeGraphLoader {
 
     /** Embedded callers may close resources without persisting parsed offsets. */
     public HugeGraphLoader(LoadOptions options, boolean saveProgress) {
-        this(options, LoadMapping.of(options.file), saveProgress);
-        configureExecutorThreads(options);
+        this(options, () -> LoadMapping.of(options.file), saveProgress, null, null, true);
     }
 
     private static void configureExecutorThreads(LoadOptions options) {
@@ -257,29 +258,92 @@ public final class HugeGraphLoader {
     }
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
-        this(options, mapping, saveProgress, null);
+        this(options, () -> mapping, saveProgress, null, null, false);
     }
 
-    private HugeGraphLoader(LoadOptions options, LoadMapping mapping,
-                            boolean saveProgress, String guardedBinding) {
-        if (!options.failureMode && options.startFile <= 0 && options.endFile == -1) {
-            requireJdbcTableImports(mapping.structs().stream().filter(struct -> !skipInput(struct))
-                                           .map(InputStruct::input));
-        }
+    private HugeGraphLoader(LoadOptions options, Supplier<LoadMapping> getMapping,
+                            boolean saveProgress, String guardedBinding,
+                            Path cliDirectory, boolean configureThreads) {
         this.saveProgress = saveProgress;
-        this.progressDirectory = options.file != null && options.file.endsWith(Constants.JSON_SUFFIX) ?
+        this.progressDirectory = cliDirectory != null ? cliDirectory :
+                                 options.file != null && options.file.endsWith(Constants.JSON_SUFFIX) ?
                                  Path.of(LoadUtil.getStructDirPrefix(options)) : null;
         this.guardedBinding = guardedBinding;
-        this.context = new LoadContext(options, guardedBinding);
+        this.embeddedOwnership = cliDirectory == null ? acquireEmbeddedOwnership(this.progressDirectory) : null;
         this.options = options;
-        this.mapping = mapping;
-        this.manager = new TaskManager(this.context);
-        this.shutdownHook = new Thread(() -> {
-            this.shutdownHookStarted = true;
-            LOG.info("Shutdown hook was triggered");
-            this.stopThenShutdown();
-        });
-        Runtime.getRuntime().addShutdownHook(this.shutdownHook);
+        LoadContext initializedContext = null;
+        TaskManager initializedManager = null;
+        try {
+            this.mapping = getMapping.get();
+            if (!options.failureMode && options.startFile <= 0 && options.endFile == -1) {
+                requireJdbcTableImports(this.mapping.structs().stream().filter(struct -> !skipInput(struct))
+                                                   .map(InputStruct::input));
+            }
+            initializedContext = new LoadContext(options, guardedBinding);
+            this.context = initializedContext;
+            initializedManager = new TaskManager(this.context);
+            this.manager = initializedManager;
+            if (configureThreads) {
+                configureExecutorThreads(options);
+            }
+            this.shutdownHook = new Thread(() -> {
+                this.shutdownHookStarted = true;
+                LOG.info("Shutdown hook was triggered");
+                this.stopThenShutdown();
+            });
+            Runtime.getRuntime().addShutdownHook(this.shutdownHook);
+        } catch (RuntimeException | Error failure) {
+            try {
+                if (initializedManager != null) {
+                    initializedManager.shutdown();
+                }
+            } catch (Throwable cleanup) {
+                suppressCleanupFailure(failure, cleanup);
+            }
+            try {
+                if (initializedContext != null) {
+                    initializedContext.close(false);
+                }
+            } catch (Throwable cleanup) {
+                suppressCleanupFailure(failure, cleanup);
+            } finally {
+                releaseEmbeddedOwnership(this.embeddedOwnership, failure);
+            }
+            throw failure;
+        }
+    }
+
+    private static Ownership acquireEmbeddedOwnership(Path directory) {
+        if (directory == null) {
+            return null;
+        }
+        Ownership lock = null;
+        try {
+            lock = IncrementalRunGuard.acquireOwnership(directory);
+            IncrementalRunGuard.requireClear(lock.directory());
+            return lock;
+        } catch (IOException failure) {
+            releaseEmbeddedOwnership(lock, failure);
+            throw new LoadException("Failed to open Loader progress: %s", failure, failure.getMessage());
+        } catch (RuntimeException | Error failure) {
+            releaseEmbeddedOwnership(lock, failure);
+            throw failure;
+        }
+    }
+
+    private static void releaseEmbeddedOwnership(Ownership lock, Throwable failure) {
+        if (lock == null) {
+            return;
+        }
+        try {
+            lock.close();
+        } catch (IOException cleanup) {
+            if (failure != null) {
+                suppressCleanupFailure(failure, cleanup);
+            } else {
+                throw new LoadException("Failed to release Loader progress ownership", cleanup);
+            }
+        }
     }
 
     public LoadContext context() {
@@ -327,7 +391,29 @@ public final class HugeGraphLoader {
     }
 
     public boolean load() {
-        return this.load(false);
+        if (this.embeddedOwnership == null) {
+            return this.load(false);
+        }
+        synchronized (this) {
+            if (this.context.closed() || this.embeddedLoadActive) {
+                throw new LoadException("Loader is closed or already loading");
+            }
+            this.embeddedLoadActive = true;
+        }
+        Throwable failure = null;
+        try {
+            return this.load(false);
+        } catch (RuntimeException | Error cause) {
+            failure = cause;
+            throw cause;
+        } finally {
+            synchronized (this) {
+                this.embeddedLoadActive = false;
+                if (this.context.closed()) {
+                    releaseEmbeddedOwnership(this.embeddedOwnership, failure);
+                }
+            }
+        }
     }
 
     private boolean load(boolean standalone) {
@@ -346,7 +432,8 @@ public final class HugeGraphLoader {
                 FileSource source = (FileSource) this.mapping.structs().get(0).input();
                 Path path = Path.of(source.path());
                 List<Path> files;
-                try (LocalFileReader reader = new LocalFileReader(source, this.sharesProgressDirectory(source), false)) {
+                boolean sharedDirectory = this.sharesProgressDirectory(source);
+                try (LocalFileReader reader = new LocalFileReader(source, sharedDirectory, false)) {
                     files = reader.checkpointFiles();
                 }
                 String binding = Files.isDirectory(path) ?
@@ -355,7 +442,8 @@ public final class HugeGraphLoader {
                 if (!this.guardedBinding.equals(binding)) {
                     throw new LoadException("Protected CSV inputs changed before reading");
                 }
-                prepared = this.prepareInputPlan(this.mapping.structs(), null);
+                prepared = new PreparedPhases();
+                prepared.primary = this.prepareTaskItems(this.mapping.structs(), true);
                 List<Path> planned = prepared.primary.stream().map(task -> ((LocalFileReader) task.reader).splitPath())
                                              .toList();
                 if (!new HashSet<>(files).equals(new HashSet<>(planned))) {
@@ -1374,14 +1462,22 @@ public final class HugeGraphLoader {
      * TODO: How to distinguish load task finished normally or abnormally
      */
     private synchronized void stopThenShutdown() {
+        Throwable failure = null;
         try {
             this.drainThenClose();
+        } catch (RuntimeException | Error cause) {
+            failure = cause;
+            throw cause;
         } finally {
             if (this.context.closed() && this.shutdownHook != null) {
                 try {
                     Runtime.getRuntime().removeShutdownHook(this.shutdownHook);
                 } catch (IllegalStateException ignored) {
                     // JVM shutdown already started; this hook can finish closing.
+                } finally {
+                    if (!this.embeddedLoadActive) {
+                        releaseEmbeddedOwnership(this.embeddedOwnership, failure);
+                    }
                 }
             }
         }

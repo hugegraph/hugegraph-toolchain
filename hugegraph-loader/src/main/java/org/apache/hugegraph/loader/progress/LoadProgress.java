@@ -437,6 +437,7 @@ public final class LoadProgress {
                       timestamp;
         return Paths.get(dir, name).toString();
     }
+
     private static final class SortedSetSerializer extends StdSerializer<Set<?>> {
 
         SortedSetSerializer() {
