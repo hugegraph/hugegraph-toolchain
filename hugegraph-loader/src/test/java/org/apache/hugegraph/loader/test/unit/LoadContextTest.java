@@ -87,6 +87,7 @@ import org.apache.hugegraph.loader.mapping.InputStruct;
 import org.apache.hugegraph.loader.mapping.LoadMapping;
 import org.apache.hugegraph.loader.mapping.VertexMapping;
 import org.apache.hugegraph.loader.metrics.LoadSummary;
+import org.apache.hugegraph.loader.progress.IncrementalRunGuard;
 import org.apache.hugegraph.loader.progress.InputProgress;
 import org.apache.hugegraph.loader.progress.LoadProgress;
 import org.apache.hugegraph.loader.reader.AbstractReader;
@@ -1875,24 +1876,62 @@ public class LoadContextTest {
     }
 
     @Test
+    public void testIncrementalCliRejectsCheckpointForDifferentServer() throws Exception {
+        try (ModeServer first = new ModeServer(); ModeServer second = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(first);
+            second.sumAmounts = true;
+            LoadOptions options = finiteFileOptions(first, mapping);
+            this.runIncrementalCli(first, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
+            Assert.assertEquals(List.of("a", "b"), List.copyOf(first.submittedVertexIds));
+            Path checkpoint = incrementalCliCheckpoint(options);
+            byte[] priorCheckpoint = Files.readAllBytes(checkpoint);
+
+            String rejected = this.runIncrementalCli(second, mapping, 1, "--incremental-mode", "true");
+
+            Assert.assertEquals(0, second.requests);
+            Assert.assertArrayEquals(priorCheckpoint, Files.readAllBytes(checkpoint));
+            Assert.assertTrue(rejected, rejected.contains("Checkpoint target does not match"));
+
+            this.runIncrementalCli(first, mapping, 0, "--incremental-mode", "true");
+            Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(first.submittedVertexIds));
+        }
+    }
+
+    @Test
+    public void testIncrementalCliRejectsLegacyUnboundCheckpoint() throws Exception {
+        try (ModeServer server = new ModeServer()) {
+            Path mapping = this.writeIncrementalCliInput(server);
+            LoadOptions options = finiteFileOptions(server, mapping);
+            Path checkpoint = Path.of(LoadProgress.format(options, "2000-01-01"));
+            Files.createDirectories(checkpoint.getParent());
+            byte[] priorCheckpoint = "{\"vertex_progress\":7,\"edge_progress\":0,\"input_progress\":{}}"
+                                     .getBytes(StandardCharsets.UTF_8);
+            Files.write(checkpoint, priorCheckpoint);
+            Assert.assertEquals(7L, LoadProgress.read(checkpoint.toFile()).vertexLoaded());
+
+            String rejected = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true");
+
+            Assert.assertEquals(0, server.requests);
+            Assert.assertArrayEquals(priorCheckpoint, Files.readAllBytes(checkpoint));
+            Assert.assertTrue(rejected, rejected.contains("Checkpoint has no guarded target binding"));
+            IncrementalRunGuard.requireClear(checkpoint.getParent());
+        }
+    }
+
+    @Test
     public void testIncrementalCliBlocksRetryAfterLostWriteResponse() throws Exception {
         try (ModeServer server = new ModeServer()) {
             Path mapping = this.writeIncrementalCliInput(server);
             LoadOptions options = finiteFileOptions(server, mapping);
             this.runIncrementalCli(server, mapping, 0, "--incremental-mode", "true", "--max-read-lines", "2");
-            Path progressDir = Path.of(LoadProgress.format(options, "unused")).getParent();
-            Path checkpoint;
-            try (var files = Files.list(progressDir)) {
-                checkpoint = files.filter(path -> path.getFileName().toString().startsWith(Constants.LOAD_PROGRESS))
-                                  .findFirst().orElseThrow();
-            }
-            String priorCheckpoint = Files.readString(checkpoint);
+            Path checkpoint = incrementalCliCheckpoint(options);
+            byte[] priorCheckpoint = Files.readAllBytes(checkpoint);
 
             server.dropVertexWriteResponse = true;
             String failed = this.runIncrementalCli(server, mapping, 1, "--incremental-mode", "true");
             Assert.assertEquals(Map.of("a", 5, "b", 5, "c", 5, "d", 5), server.vertexAmounts);
             Assert.assertEquals(List.of("a", "b", "c", "d"), List.copyOf(server.submittedVertexIds));
-            Assert.assertEquals(priorCheckpoint, Files.readString(checkpoint));
+            Assert.assertArrayEquals(priorCheckpoint, Files.readAllBytes(checkpoint));
             InputProgress remaining = LoadProgress.parse(options).get("people");
             Assert.assertEquals(3L, remaining.loadingItem("cli-people.csv").offset());
             Assert.assertTrue(failed, failed.contains("Reconcile the target"));
@@ -1904,6 +1943,14 @@ public class LoadContextTest {
             Assert.assertEquals(requestsAfterFailure, server.requests);
             Assert.assertTrue(retry, retry.contains("before removing"));
             Assert.assertTrue(replay, replay.contains("before removing"));
+        }
+    }
+
+    private static Path incrementalCliCheckpoint(LoadOptions options) throws IOException {
+        Path progressDir = Path.of(LoadProgress.format(options, "unused")).getParent();
+        try (var files = Files.list(progressDir)) {
+            return files.filter(path -> path.getFileName().toString().startsWith(Constants.LOAD_PROGRESS))
+                        .findFirst().orElseThrow();
         }
     }
 
