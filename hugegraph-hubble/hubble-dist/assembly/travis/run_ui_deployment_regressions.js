@@ -31,6 +31,7 @@ const REQUIRED_CHECKS = Object.freeze([
     'GraphSpace menu edit does not navigate and current quota is editable',
     'late GraphSpace details cannot overwrite a newly opened editor',
     'Graph context switches via actual header selectors',
+    'a previous GraphSpace option response cannot revalidate current permissions',
     'graph alias editing preserves its draft and ignores old graph details',
     'graph alias save survives permission revalidation and refreshes after closure',
     'graph list discards stale records and schema after authorization denial',

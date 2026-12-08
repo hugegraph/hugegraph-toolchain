@@ -571,11 +571,18 @@ describe('GraphContextSwitcher', () => {
             ));
             renderSwitcher('/graphspace/space_a');
             await waitFor(() => expect(resolvePrevious).toBeDefined());
+            const previousConfig = api.manage.getGraphList.mock.calls
+                .find(([space]) => space === 'space_a')[2];
+            expect(previousConfig.shouldHandleResponseEffects()).toBe(true);
 
             fireEvent.change(screen.getByRole('combobox', {name: 'workbench.context.graphspace'}), {
                 target: {value: 'space_b'},
             });
             await screen.findByRole('option', {name: 'Graph in Space B'});
+            expect(previousConfig.shouldHandleResponseEffects()).toBe(false);
+            const currentConfig = api.manage.getGraphList.mock.calls
+                .findLast(([space]) => space === 'space_b')[2];
+            expect(currentConfig.shouldHandleResponseEffects()).toBe(true);
 
             await act(async () => resolvePrevious({status, data: {records: [
                 {name: 'shared', nickname: 'Graph in Space A'},

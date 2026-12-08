@@ -594,6 +594,51 @@ async function main() {
             await page.getByRole('group', {name: '节点：当前结果 2；全图总数未获取', exact: true}).waitFor();
             await screenshot(page, 'graph-context-switch');
         });
+        await check('a previous GraphSpace option response cannot revalidate current permissions', async () => {
+            const received = Promise.withResolvers();
+            const release = Promise.withResolvers();
+            const graphOptionsUrl = /\/api\/v1\.3\/graphspaces\/DEFAULT\/graphs\?/;
+            const isBrief = url => new URL(url).searchParams.get('brief') === 'true';
+            const graphOptionsRoute = async route => {
+                if (!isBrief(route.request().url())) return route.fallback();
+                received.resolve();
+                await release.promise;
+                return route.fulfill({status: 403, json: {status: 403, message: 'GraphSpace denied'}});
+            };
+            await page.route(graphOptionsUrl, graphOptionsRoute);
+            try {
+                await page.goto(base + '/graphspace/DEFAULT');
+                await received.promise;
+                const events = await page.evaluateHandle(() => {
+                    let count = 0;
+                    addEventListener('hubble:auth-revalidate', () => count++);
+                    return () => count;
+                });
+                const selector = page.getByRole('combobox', {name: '当前 GraphSpace', exact: true});
+                await selector.click();
+                await page.getByRole('option', {name: /记忆库/}).waitFor({state: 'attached'});
+                await selector.press('ArrowDown');
+                await selector.press('Enter');
+                await page.waitForURL('**/graphspace/soc_graph');
+                const graph = page.getByRole('combobox', {name: '当前图', exact: true});
+                await graph.click();
+                await page.getByRole('option', {name: /测试图/}).waitFor({state: 'attached'});
+                await graph.press('Escape');
+
+                const denied = page.waitForResponse(response => graphOptionsUrl.test(response.url())
+                    && isBrief(response.url()) && response.status() === 403);
+                release.resolve();
+                await (await denied).finished();
+                await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                assert.equal(await events.evaluate(count => count()), 0);
+                await events.dispose();
+                assert.equal(new URL(page.url()).pathname, '/graphspace/soc_graph');
+            }
+            finally {
+                release.resolve();
+                await page.unroute(graphOptionsUrl, graphOptionsRoute);
+            }
+        });
         await check('graph alias editing preserves its draft and ignores old graph details', async () => {
             const graphUrl = /\/api\/v1\.3\/graphspaces\/(?:DEFAULT|soc_graph)\/graphs\/(?:hugegraph|default_only)(?:\/get)?$/;
             const destinationUrl = /\/api\/v1\.3\/graphspaces\/soc_graph\/graphs(?:\?|$)/;
