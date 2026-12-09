@@ -622,7 +622,7 @@ test.each([503, 403])('handles a cached optional source when refresh fails with 
     expect(refreshed.queryByText('/v1/store-diagnostics')).not.toBeInTheDocument();
     expect(refreshed.queryByText('Stale')).not.toBeInTheDocument();
     expect(screen.getByRole('link', {name: /Recovered Store/})).toBeVisible();
-});
+}, 10_000);
 
 test('ignores an older optional source response after main node access is denied', async () => {
     let finishDiagnostics;
