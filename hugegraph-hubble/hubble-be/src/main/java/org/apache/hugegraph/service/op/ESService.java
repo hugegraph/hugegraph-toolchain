@@ -19,6 +19,10 @@
 package org.apache.hugegraph.service.op;
 
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch._types.SortOrder;
+import co.elastic.clients.elasticsearch._types.query_dsl.Query;
+import co.elastic.clients.elasticsearch.core.SearchResponse;
+import co.elastic.clients.elasticsearch.core.search.Hit;
 import co.elastic.clients.json.jackson.JacksonJsonpMapper;
 import co.elastic.clients.transport.ElasticsearchTransport;
 import co.elastic.clients.transport.rest_client.RestClientTransport;
@@ -36,11 +40,19 @@ import org.elasticsearch.client.RestClient;
 import org.elasticsearch.client.RestClientBuilder;
 import org.springframework.beans.factory.annotation.Autowired;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 
 @Log4j2
 public abstract class ESService {
+    private static final String EXPORT_SCROLL_KEEP_ALIVE = "1m";
+    private static final int EXPORT_BATCH_SIZE = 1000;
+
     @Autowired
     private HugeConfig config;
 
@@ -123,5 +135,57 @@ public abstract class ESService {
 
     protected int maxResultWindow() {
         return config.get(HubbleOptions.MAX_RESULT_WINDOW);
+    }
+
+    protected <T> List<T> exportHits(List<String> indexes, List<Query> filters, String timestampField,
+                                     Function<Hit<Map>, T> toEntity) throws IOException {
+        if (indexes.isEmpty()) {
+            return List.of();
+        }
+
+        int limit = this.exportCountLimit();
+        int batchSize = Math.min(limit, Math.min(this.maxResultWindow(), EXPORT_BATCH_SIZE));
+        ElasticsearchClient client = this.esClient();
+        // Scroll keeps one search snapshot, including tied timestamps across shards.
+        SearchResponse<Map> page = client.search(request -> request.index(indexes)
+                .size(batchSize).scroll(time -> time.time(EXPORT_SCROLL_KEEP_ALIVE))
+                .allowPartialSearchResults(false).query(query -> query.bool(bool -> bool.must(filters)))
+                .sort(sort -> sort.field(field -> field.field(timestampField).order(SortOrder.Asc)))
+                .sort(sort -> sort.field(field -> field.field("_doc").order(SortOrder.Asc))), Map.class);
+        String cursor = page.scrollId();
+        List<T> records = new ArrayList<>();
+        try {
+            while (true) {
+                if (page.timedOut() || page.shards().failed().intValue() > 0) {
+                    throw new IOException("Elasticsearch returned an incomplete export page");
+                }
+                List<Hit<Map>> hits = page.hits().hits();
+                int pageSize = Math.min(hits.size(), limit - records.size());
+                for (int i = 0; i < pageSize; i++) {
+                    records.add(toEntity.apply(hits.get(i)));
+                }
+                if (hits.isEmpty() || records.size() == limit) {
+                    return records;
+                }
+                if (page.scrollId() == null) {
+                    throw new IOException("Elasticsearch did not return an export cursor");
+                }
+                String currentCursor = page.scrollId();
+                page = client.scroll(request -> request.scrollId(currentCursor)
+                        .scroll(time -> time.time(EXPORT_SCROLL_KEEP_ALIVE)), Map.class);
+                if (page.scrollId() != null) {
+                    cursor = page.scrollId();
+                }
+            }
+        } finally {
+            if (cursor != null) {
+                String lastCursor = cursor;
+                try {
+                    client.clearScroll(request -> request.scrollId(lastCursor));
+                } catch (IOException | RuntimeException failure) {
+                    log.warn("Failed to close Elasticsearch export cursor", failure);
+                }
+            }
+        }
     }
 }

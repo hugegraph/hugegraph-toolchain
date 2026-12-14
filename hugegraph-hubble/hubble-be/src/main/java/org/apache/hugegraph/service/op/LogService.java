@@ -108,8 +108,6 @@ public class LogService extends ESService {
     }
 
     public List<LogEntity> export(LogReq logReq) throws IOException {
-        List<LogEntity> logs = new ArrayList<>();
-
         List<String> indexes = new ArrayList<>();
         // services
         List<String> services = new ArrayList<>();
@@ -120,41 +118,8 @@ public class LogService extends ESService {
         }
         services.forEach(s -> indexes.add(s + "-*"));
 
-        List<Query> querys = buildQuery(logReq);
-
-        FieldSort sort =
-                SortOptionsBuilders.field().field(logSortKey)
-                                   .order(SortOrder.valueOf(sortOrder)).build();
-        SortOptions sortKeyOption =
-                new SortOptions.Builder().field(sort).build();
-
-        int batchSize = maxResultWindow();
-        int countLimit = exportCountLimit();
-
-        int times = (int) Math.ceil((double) countLimit / batchSize);
-
-        for (int i = 0; i < times; i++) {
-            int start = i * batchSize;
-
-            SearchResponse<Map> search = esClient().search((s) ->
-                    s.index(indexes).from(start).size(batchSize)
-                     .query(q -> q.bool(boolQuery -> boolQuery.must(querys))
-                     ).sort(sortKeyOption), Map.class);
-
-            for (Hit<Map> hit : search.hits().hits()) {
-                logs.add(LogEntity.fromMap(
-                        HubbleUtil.uncheckedCast(hit.source())));
-            }
-
-            // Break on the size of the returned batch, not on the total
-            // number of matches: total() may be null and is unrelated to
-            // whether another page exists
-            if (search.hits().hits().size() < batchSize) {
-                break;
-            }
-        }
-
-        return logs;
+        return this.exportHits(indexes, this.buildQuery(logReq), this.logSortKey,
+                               hit -> LogEntity.fromMap(HubbleUtil.uncheckedCast(hit.source())));
     }
 
     protected List<Query> buildQuery(LogReq logReq) {

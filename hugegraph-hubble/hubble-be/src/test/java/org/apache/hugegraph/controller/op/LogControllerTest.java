@@ -17,16 +17,32 @@
 
 package org.apache.hugegraph.controller.op;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.Date;
 import java.util.List;
 import java.util.TimeZone;
 
+import org.apache.hugegraph.common.Constant;
+import org.apache.hugegraph.entity.op.LogEntity;
+import org.apache.hugegraph.handler.ExceptionAdvisor;
+import org.apache.hugegraph.handler.MessageSourceHandler;
+import org.apache.hugegraph.handler.ResponseAdvisor;
 import org.apache.hugegraph.service.op.LogService;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.Mockito;
+import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 public class LogControllerTest {
 
@@ -63,5 +79,43 @@ public class LogControllerTest {
         controller.export(response, request);
 
         Assert.assertEquals("attachment;filename=log_begin_end.txt", response.getHeader("Content-Disposition"));
+    }
+
+    @Test
+    public void testExportSearchFailureReturnsAnErrorWithoutAttachmentHeaders() throws Exception {
+        LogController controller = new LogController();
+        controller.logService = Mockito.mock(LogService.class);
+        Mockito.when(controller.logService.export(Mockito.any(LogService.LogReq.class)))
+               .thenThrow(new IOException("Elasticsearch returned an incomplete export page"));
+        ExceptionAdvisor exceptions = new ExceptionAdvisor();
+        MessageSourceHandler messages = Mockito.mock(MessageSourceHandler.class);
+        Mockito.when(messages.getMessage(Mockito.anyString(), Mockito.isNull(Object[].class)))
+               .thenAnswer(call -> call.getArgument(0));
+        ReflectionTestUtils.setField(exceptions, "messageSourceHandler", messages);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+                                     .setControllerAdvice(exceptions, new ResponseAdvisor()).build();
+
+        mvc.perform(post(Constant.API_VERSION + "logs/export")
+                   .contentType(MediaType.APPLICATION_JSON).content("{}"))
+           .andExpect(status().isInternalServerError())
+           .andExpect(header().doesNotExist("Content-Disposition"))
+           .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+           .andExpect(jsonPath("$.status").value(500));
+    }
+
+    @Test
+    public void testExportSuccessReturnsUtf8Attachment() throws Exception {
+        LogController controller = new LogController();
+        controller.logService = Mockito.mock(LogService.class);
+        Mockito.when(controller.logService.export(Mockito.any(LogService.LogReq.class)))
+               .thenReturn(List.of(LogEntity.builder().message("日志内容").build()));
+
+        MockMvcBuilders.standaloneSetup(controller).build()
+                       .perform(post(Constant.API_VERSION + "logs/export")
+                               .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                       .andExpect(status().isOk())
+                       .andExpect(header().string("Content-Disposition", "attachment;filename=log_begin_end.txt"))
+                       .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_OCTET_STREAM))
+                       .andExpect(content().string("日志内容\n"));
     }
 }

@@ -92,15 +92,16 @@ public class LogController extends BaseController {
                      "end" : EXPORT_DATE_FORMAT.format(logReq.endDatetime.toInstant());
         String fileName = String.format("log_%s_%s.txt", start, end);
 
-        response.setCharacterEncoding("UTF-8");
-        response.setContentType("application/octet-stream");
-        response.setHeader("Access-Control-Expose-Headers",
-                           "Content-Disposition");
-        response.setHeader("Content-Disposition",
-                           "attachment;filename=" + fileName);
         try {
+            List<LogEntity> logs = logService.export(logReq);
+            response.setCharacterEncoding("UTF-8");
+            response.setContentType("application/octet-stream");
+            response.setHeader("Access-Control-Expose-Headers",
+                               "Content-Disposition");
+            response.setHeader("Content-Disposition",
+                               "attachment;filename=" + fileName);
             OutputStream os = response.getOutputStream();
-            for (LogEntity logEntity : logService.export(logReq)) {
+            for (LogEntity logEntity : logs) {
                 os.write((logEntity.getMessage() + "\n")
                                  .getBytes(StandardCharsets.UTF_8));
             }
