@@ -123,6 +123,14 @@ jobs:
           CANDIDATE_ARCHIVE: ${{ steps.candidate-sdk.outputs.archive }}
         run: bash hugegraph-client/assembly/travis/start-hugegraph-servers.sh "$CANDIDATE_ARCHIVE"
 
+      - name: Verify packaged Loader failure and recovery
+        timeout-minutes: 4
+        run: |
+          distributions=(hugegraph-loader/apache-hugegraph-loader-*)
+          [[ ${#distributions[@]} -eq 1 && -d "${distributions[0]}" ]]
+          python3 hugegraph-loader/src/test/python/loader_cli_recovery.py \
+            --distribution "${distributions[0]}" --fixture-root "$RUNNER_TEMP"
+
       - name: Test released Server loading-mode compatibility
         if: matrix.SERVER_BASELINE == 'release-1.7'
         run: |
