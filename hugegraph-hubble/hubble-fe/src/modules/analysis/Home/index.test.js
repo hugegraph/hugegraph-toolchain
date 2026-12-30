@@ -567,6 +567,79 @@ it('keeps execution-history failure separate and retries only that source', asyn
     expect(api.analysis.fetchFavoriteQueries).toHaveBeenCalledTimes(1);
 });
 
+const startPendingExecution = mode => {
+    const submission = pendingResponse();
+    const submit = mode === 'task' ? api.analysis.getExecutionTask : api.analysis.getExecutionQuery;
+    submit.mockReturnValueOnce(submission.promise);
+    if (mode === 'task') {
+        fireEvent.click(screen.getByText('Use async'));
+    }
+    fireEvent.click(screen.getByText('Run current'));
+    expect(submit).toHaveBeenCalledTimes(1);
+    return () => act(async () => {
+        submission.resolve({status: 200, data: mode === 'task' ? {task_id: 42} : {}});
+    });
+};
+
+it.each([
+    ['query', 'first', 10], ['query', 'last', 20],
+    ['task', 'first', 20], ['task', 'last', 10],
+])('refreshes the selected page after a pending %s when the paging read finishes %s', async (mode, order, size) => {
+    render(homeFor());
+    await waitForInitialData();
+    const finish = startPendingExecution(mode);
+    const paging = pendingResponse();
+    const refresh = pendingResponse();
+    const read = pending => (space, graph, params) => pending.promise.then(revision => {
+        const id = (params.page_no - 1) * params.page_size + revision;
+        return {status: 200, data: {records: [{id, content: `execution ${id}`}], total: 60}};
+    });
+    api.analysis.getExecutionLogs.mockImplementationOnce(read(paging)).mockImplementationOnce(read(refresh));
+    act(() => mockHistoryProps.mock.lastCall[0].onExecutePageChange(2, size));
+    expect(api.analysis.getExecutionLogs).toHaveBeenCalledTimes(2);
+    await finish();
+
+    const resolvePaging = () => act(async () => { paging.resolve(1); });
+    if (order === 'first') await resolvePaging();
+    await act(async () => { refresh.resolve(2); });
+    if (order === 'last') await resolvePaging();
+
+    expect(api.analysis.getExecutionLogs.mock.calls.slice(1).map(call => call[2])).toEqual([
+        expect.objectContaining({page_no: 2, page_size: size}),
+        expect.objectContaining({page_no: 2, page_size: size}),
+    ]);
+    expect(mockHistoryProps.mock.lastCall[0]).toMatchObject({
+        pageExecute: 2, pageSize: size, executionLogsData: {page: 2, records: [{id: size + 2}]},
+    });
+    expect(screen.getByText(`execution ${size + 2}`)).toBeInTheDocument();
+});
+
+it.each(['query', 'task'])('refreshes unchanged execution history once after a %s', async mode => {
+    render(homeFor());
+    await waitForInitialData();
+    const finish = startPendingExecution(mode);
+    api.analysis.getExecutionLogs.mockResolvedValueOnce(historyResponse([{id: 7, content: 'new execution'}]));
+    await finish();
+    expect(api.analysis.getExecutionLogs).toHaveBeenCalledTimes(2);
+    expect(api.analysis.getExecutionLogs).toHaveBeenLastCalledWith(
+        'DEFAULT', 'hugegraph', expect.objectContaining({page_no: 1, page_size: 10})
+    );
+    expect(screen.getByText('new execution')).toBeInTheDocument();
+});
+
+it.each(['query', 'task'])('ignores a pending %s completion after switching graphs', async mode => {
+    const view = render(homeFor('source'));
+    await waitForInitialData();
+    const finish = startPendingExecution(mode);
+    api.analysis.getExecutionLogs.mockResolvedValueOnce(historyResponse([{id: 8, content: 'destination row'}]));
+    view.rerender(homeFor('destination'));
+    await screen.findByText('destination row');
+    const calls = api.analysis.getExecutionLogs.mock.calls.length;
+    await finish();
+    expect(api.analysis.getExecutionLogs).toHaveBeenCalledTimes(calls);
+    expect(mockHistoryProps.mock.lastCall[0].executionLogsData.records).toEqual([{id: 8, content: 'destination row'}]);
+});
+
 it('does not let late history from the previous graph replace current rows', async () => {
     let resolveA;
     let resolveB;
