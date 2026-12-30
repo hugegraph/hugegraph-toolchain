@@ -42,6 +42,39 @@ import {
     loadTaskBaseContext,
 } from './taskFlow';
 
+const keepSelectedMappings = (mappings, labels, selected, missing) => {
+    if (!mappings.length) {
+        return mappings;
+    }
+    // Primary and sort keys are mapped through property rows, unlike explicit IDs.
+    const required = new Map(labels.map(label => {
+        const keys = new Set([...(label.primary_keys ?? []), ...(label.sort_keys ?? [])]);
+        label.properties?.forEach(property => {
+            if (property.nullable === false) {
+                keys.add(property.name);
+            }
+        });
+        return [label.name, keys];
+    }));
+    const selectedRow = row => selected.has(row.key);
+    return mappings.flatMap(mapping => {
+        const {label, id, source, target, attr = [], value = []} = mapping;
+        const fields = attr.filter(selectedRow);
+        const lost = [id, source, target].filter(key => key && !selected.has(key));
+        const emptyVertex = !id && !source && !fields.length;
+        for (const row of attr) {
+            if (!selectedRow(row) && (emptyVertex || required.get(label)?.has(row.val))) {
+                lost.push(row.key);
+            }
+        }
+        if (lost.length) {
+            missing.push(`${label} (${lost.join(', ')})`);
+            return [];
+        }
+        return [{...mapping, attr: fields, value: value.filter(selectedRow)}];
+    });
+};
+
 const TaskEdit = () => {
     const {t} = useTranslation();
     const [current, setCurrent] = useState(0);
@@ -54,6 +87,7 @@ const TaskEdit = () => {
     const [graph, setGraph] = useState('');
     const [datasourceID, setDatasourceID] = useState('');
     const [datasource, setDatasource] = useState({});
+    const [mappingMeta, setMappingMeta] = useState({vertex: [], edge: []});
     const [vertexList, setVertexList] = useState([]);
     const [edgeList, setEdgeList] = useState([]);
     const [loading, setLoading] = useState(false);
@@ -150,22 +184,20 @@ const TaskEdit = () => {
 
     const submitField = useCallback(values => {
         const {source_keys, target_keys} = values;
-        if (vertexList.length || edgeList.length) {
-            const selected = new Set(target_keys);
-            const selectedRow = row => selected.has(row.key);
-            const stillSelected = ({id, source, target, attr = [], value = []}) =>
-                (!id || selected.has(id))
-                && (!source || selected.has(source))
-                && (!target || selected.has(target))
-                && attr.every(selectedRow) && value.every(selectedRow);
-            setVertexList(vertexList.filter(stillSelected));
-            setEdgeList(edgeList.filter(stillSelected));
+        const selected = new Set(target_keys);
+        if (targetField.some(field => !selected.has(field))) {
+            const missing = [];
+            setVertexList(keepSelectedMappings(vertexList, mappingMeta.vertex, selected, missing));
+            setEdgeList(keepSelectedMappings(edgeList, mappingMeta.edge, selected, missing));
+            if (missing.length) {
+                message.warning(`${t('task.edit.select_source_fields')}: ${missing.join(', ')}`);
+            }
         }
         setTargetField(target_keys);
         setHeader(source_keys.map(item => item.key));
 
         setCurrent(2);
-    }, [edgeList, vertexList]);
+    }, [edgeList, mappingMeta, targetField, t, vertexList]);
 
     const submitMapping = useCallback(() => {
         setCurrent(3);
@@ -374,6 +406,8 @@ const TaskEdit = () => {
                             setHeader={setHeader}
                         />
                         <MappingForm
+                            meta={mappingMeta}
+                            setMeta={setMappingMeta}
                             targetField={targetField}
                             graphspace={graphspace}
                             graph={graph}
