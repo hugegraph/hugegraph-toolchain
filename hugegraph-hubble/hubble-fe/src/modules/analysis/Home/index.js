@@ -151,6 +151,7 @@ const AnalysisHome = ({toolbarExtra}) => {
     const historyScope = useMemo(() => ({key: historyKey, ready: isGraphReady}), [historyKey, isGraphReady]);
     const historyOwner = useRef(null);
     const currentFavoritesReload = useRef(null);
+    const currentExecutionLogsReload = useRef(null);
     const isExecutionListCurrent = executionLogsState.scope === historyScope;
     const isFavoriteListCurrent = favoriteQueriesState.scope === historyScope;
     const executionLogsData = isExecutionListCurrent ? executionLogsState : EMPTY_HISTORY;
@@ -269,7 +270,8 @@ const AnalysisHome = ({toolbarExtra}) => {
 
     useLayoutEffect(() => {
         currentFavoritesReload.current = getFavoriteQueriesList;
-    }, [getFavoriteQueriesList]);
+        currentExecutionLogsReload.current = getExecutionLogsList;
+    }, [getFavoriteQueriesList, getExecutionLogsList]);
 
     const onFavoriteRefresh = useCallback(
         () => {
@@ -282,9 +284,11 @@ const AnalysisHome = ({toolbarExtra}) => {
 
     const onExeLogsRefresh = useCallback(
         () => {
-            getExecutionLogsList();
+            if (historyScope.ready && historyOwner.current === historyScope) {
+                currentExecutionLogsReload.current();
+            }
         },
-        [getExecutionLogsList]
+        [historyScope]
     );
 
     const retryExecutionLogs = useCallback(() => {
