@@ -113,6 +113,8 @@ const formatEdge = item => {
 
 const MappingForm = ({prev,
     visible,
+    meta,
+    setMeta,
     targetField,
     graphspace,
     graph,
@@ -124,8 +126,7 @@ const MappingForm = ({prev,
     const {t} = useTranslation();
     const [mappingForm] = Form.useForm();
     const [type, setType] = useState('');
-    const [vertex, setVertex] = useState([]);
-    const [edge, setEdge] = useState([]);
+    const {vertex, edge} = meta;
     const [vertexIndex, setVertexIndex] = useState(-1);
     const [edgeIndex, setEdgeIndex] = useState(-1);
     const submitEnable = vertexList.length > 0 || edgeList.length > 0;
@@ -205,12 +206,10 @@ const MappingForm = ({prev,
             if (vertexResponse.status !== 200 || edgeResponse.status !== 200) {
                 throw new Error('mapping metadata unavailable');
             }
-            setVertex(vertexResponse.data.records);
-            setEdge(edgeResponse.data.records);
+            setMeta({vertex: vertexResponse.data.records, edge: edgeResponse.data.records});
         }).catch(() => {
             if (metaRequest.current === request) {
-                setVertex([]);
-                setEdge([]);
+                setMeta({vertex: [], edge: []});
                 setMetaError(true);
             }
         }).finally(() => {
@@ -223,7 +222,7 @@ const MappingForm = ({prev,
                 metaRequest.current = null;
             }
         };
-    }, [graphspace, graph, metaRetry]);
+    }, [graphspace, graph, metaRetry, setMeta]);
 
     return (
         <div style={{display: visible ? '' : 'none'}}>

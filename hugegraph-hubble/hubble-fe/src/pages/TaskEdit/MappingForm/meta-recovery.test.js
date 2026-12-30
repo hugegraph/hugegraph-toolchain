@@ -63,6 +63,8 @@ it('shows an inline retry instead of treating metadata failure as empty schema',
     render(
         <MappingForm
             visible
+            meta={{vertex: [], edge: []}}
+            setMeta={jest.fn()}
             targetField={[]}
             graphspace='DEFAULT'
             graph='hugegraph'
@@ -98,6 +100,8 @@ it('keeps complete vertex and edge mapping examples visible on the mapping step'
     render(
         <MappingForm
             visible
+            meta={{vertex: [], edge: []}}
+            setMeta={jest.fn()}
             targetField={[]}
             graphspace=''
             graph=''
