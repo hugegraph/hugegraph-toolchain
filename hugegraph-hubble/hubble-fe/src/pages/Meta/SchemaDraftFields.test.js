@@ -110,9 +110,8 @@ beforeEach(() => {
     api.manage.getMetaEdgeList.mockResolvedValue({status: 200, data: {records: []}});
 });
 
-test.each([false, true])('submits the exact draft index type after removing another row (edit=%s)', async isEdit => {
+function renderIndexes(isEdit, primaryKeys) {
     const onFinish = jest.fn();
-    const list = isEdit ? 'append_property_indexes' : 'property_indexes';
     render(
         <Form onFinish={onFinish}>
             <RelatePropertyIndex
@@ -120,12 +119,18 @@ test.each([false, true])('submits the exact draft index type after removing anot
                 selectedPropertyList={propertyList}
                 exist={[]}
                 isEdit={isEdit}
+                primaryKeys={primaryKeys}
             />
             <button type='submit'>Save indexes</button>
         </Form>
     );
-
     fireEvent.click(screen.getByRole('button', {name: '+common.action.add'}));
+    return onFinish;
+}
+
+test.each([false, true])('submits the exact draft index type after removing another row (edit=%s)', async isEdit => {
+    const list = isEdit ? 'append_property_indexes' : 'property_indexes';
+    const onFinish = renderIndexes(isEdit);
     fireEvent.click(screen.getByRole('button', {name: '+common.action.add'}));
     fireEvent.change(byId(`${list}_0_name`), {target: {value: 'text_idx'}});
     select(`${list}_0_type`, 'SEARCH');
@@ -139,6 +144,51 @@ test.each([false, true])('submits the exact draft index type after removing anot
     fireEvent.click(screen.getByRole('button', {name: 'Save indexes'}));
     await waitFor(() => expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({
         [list]: [{name: 'range_idx', type: 'RANGE', fields: ['number']}],
+    })));
+});
+
+test.each([
+    ['SEARCH', ['saved'], ['saved', 'draft'], ['saved']],
+    ['RANGE', ['saved', 'number'], ['number'], ['number']],
+    ['SECONDARY', ['saved'], ['draft', 'number'], ['draft']],
+    ['UNIQUE', ['number'], ['saved', 'draft'], ['saved']],
+    ['SECONDARY', ['saved', 'number'], ['saved', 'draft', 'number'], ['saved', 'draft']],
+    ['UNIQUE', ['saved', 'number'], ['saved', 'draft', 'number'], ['number']],
+    ['SHARD', ['saved'], ['saved', 'draft', 'number'], ['saved', 'number']],
+])('editing offers and saves compatible %s fields with key %j', async (type, keys, options, fields) => {
+    const onFinish = renderIndexes(true, keys);
+    select('append_property_indexes_0_type', type);
+    expect(Array.from(byId('append_property_indexes_0_fields').options, option => option.value)).toEqual(options);
+    multiSelect('append_property_indexes_0_fields', fields);
+    fireEvent.click(screen.getByRole('button', {name: 'Save indexes'}));
+    await waitFor(() => expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({
+        append_property_indexes: [expect.objectContaining({type, fields})],
+    })));
+});
+
+test.each([
+    ['SECONDARY', ['saved', 'draft'], ['saved', 'draft', 'number']],
+    ['UNIQUE', ['saved', 'draft'], ['saved', 'draft', 'number']],
+    ['SHARD', ['saved'], ['saved', 'draft']],
+])('editing blocks a full key in %s even with extra fields', async (type, keys, selection) => {
+    const onFinish = renderIndexes(true, keys);
+    const fields = byId('append_property_indexes_0_fields');
+    select('append_property_indexes_0_type', 'SHARD');
+    multiSelect(fields.id, ['saved', 'draft', 'number']);
+    if (type === 'SHARD') {
+        multiSelect(fields.id, selection);
+    } else {
+        select('append_property_indexes_0_type', type);
+    }
+    expect(Array.from(fields.selectedOptions, option => option.value)).toEqual(selection);
+    fireEvent.click(screen.getByRole('button', {name: 'Save indexes'}));
+    await waitFor(() => expect(fields.closest('.ant-form-item')).toHaveClass('ant-form-item-has-error'));
+    expect(onFinish).not.toHaveBeenCalled();
+
+    multiSelect(fields.id, ['saved', 'number']);
+    fireEvent.click(screen.getByRole('button', {name: 'Save indexes'}));
+    await waitFor(() => expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({
+        append_property_indexes: [expect.objectContaining({type, fields: ['saved', 'number']})],
     })));
 });
 
