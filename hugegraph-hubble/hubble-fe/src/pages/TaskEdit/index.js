@@ -60,10 +60,12 @@ const keepSelectedMappings = (mappings, labels, selected, missing) => {
     return mappings.flatMap(mapping => {
         const {label, id, source, target, attr = [], value = []} = mapping;
         const fields = attr.filter(selectedRow);
+        const retained = new Set(fields.map(row => row.val));
         const lost = [id, source, target].filter(key => key && !selected.has(key));
         const emptyVertex = !id && !source && !fields.length;
         for (const row of attr) {
-            if (!selectedRow(row) && (emptyVertex || required.get(label)?.has(row.val))) {
+            if (!selectedRow(row) && !retained.has(row.val)
+                && (emptyVertex || required.get(label)?.has(row.val))) {
                 lost.push(row.key);
             }
         }

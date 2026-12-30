@@ -220,6 +220,36 @@ it('keeps vertex and edge mappings when deselecting an optional FILE column', as
     })]);
 }, 10000);
 
+it('keeps a required property supplied by a second selected column', async () => {
+    const header = ['external_name', 'name'];
+    manage.getDatasourceSchema.mockResolvedValue(ok(header));
+    manage.getMetaVertexList.mockResolvedValue(ok({records: [{
+        name: 'person', id_strategy: 'PRIMARY_KEY', primary_keys: ['name'],
+        properties: [{name: 'name', nullable: false}],
+    }]}));
+    await start();
+    await click('base', 'next');
+    await selectFields(...header);
+    fireEvent.click(screen.getByText('task.edit.add_vertex_mapping'));
+    await choose('vertex_form_label', 'person');
+    const vertex = within(document.getElementById('vertex_form'));
+    fireEvent.click(vertex.getAllByText('+common.action.add')[0]);
+    await choose('vertex_form_attr_0_key', 'external_name');
+    await choose('vertex_form_attr_0_val', 'name');
+    fireEvent.click(vertex.getByText('task.edit.auto_match'));
+    expect(document.getElementById('vertex_form_attr_1_key')).toBeInTheDocument();
+    await click('vertex', 'confirm');
+    await deselectField('external_name');
+    expect(button('mapping', 'next')).toBeEnabled();
+    expect(message.warning).not.toHaveBeenCalled();
+    await click('mapping', 'next');
+    await click('schedule', 'confirm');
+    const [mapping] = JSON.parse(manage.addTask.mock.calls[0][0]).ingestion_mapping.structs;
+    expect(mapping.vertices).toEqual([expect.objectContaining({
+        label: 'person', field_mapping: {name: 'name'}, selected: ['name'],
+    })]);
+}, 10000);
+
 it('does not submit an empty automatic vertex after its only property is deselected', async () => {
     manage.getDatasourceSchema.mockResolvedValue(ok(['name', 'other_id']));
     await start();
