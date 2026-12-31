@@ -166,14 +166,6 @@ public class SnapshotRepository implements AutoCloseable {
         this.validateCreatedRepositoryDirectory(this.root);
         this.validateCreatedRepositoryDirectory(this.manifests);
         this.validateCreatedRepositoryDirectory(this.objects);
-        forceDirectory(this.objects);
-        forceDirectory(this.manifests);
-        forceDirectory(this.root);
-        forceDirectory(this.base);
-        Path baseParent = this.base.getParent();
-        if (baseParent != null) {
-            forceDirectory(baseParent);
-        }
         if (Files.exists(this.lockFile, LinkOption.NOFOLLOW_LINKS) &&
             (!Files.isRegularFile(this.lockFile,
                                   LinkOption.NOFOLLOW_LINKS) ||
@@ -625,6 +617,7 @@ public class SnapshotRepository implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Snapshot keep-num must be non-negative: " + keepNum);
         }
+        List<SnapshotManifest> all = this.listManifests();
         boolean manifestEntriesChanged = false;
         List<Path> manifestEntries;
         try (Stream<Path> stream = Files.list(this.manifests)) {
@@ -637,7 +630,6 @@ public class SnapshotRepository implements AutoCloseable {
                 manifestEntriesChanged |= Files.deleteIfExists(path);
             }
         }
-        List<SnapshotManifest> all = this.listManifests();
         if (keepNum > 0 && all.size() > keepNum) {
             int removeCount = all.size() - keepNum;
             for (SnapshotManifest manifest : all.subList(0, removeCount)) {
