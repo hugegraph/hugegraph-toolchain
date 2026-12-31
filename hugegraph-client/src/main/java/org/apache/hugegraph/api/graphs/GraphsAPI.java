@@ -53,6 +53,10 @@ public class GraphsAPI extends API {
     private static final String CLEARED = "cleared";
     private static final String RELOADED = "reloaded";
     private static final String UPDATED = "updated";
+    private static final String SNAPSHOT_CREATE = "snapshot_create";
+    private static final String SNAPSHOT_RESUME = "snapshot_resume";
+    private static final String SNAPSHOT_CREATED = "snapshot_created";
+    private static final String SNAPSHOT_RESUMED = "snapshot_resumed";
     private static final String GRAPHS = "graphs";
     private static final String MANAGE = "manage";
     private static final String PATH = "graphspaces/%s/graphs";
@@ -144,6 +148,36 @@ public class GraphsAPI extends API {
     public Map<String, String> get(String name) {
         RestResult result = this.client.get(this.path(), name);
         return result.readObject(Map.class);
+    }
+
+    public Map<String, String> createSnapshot(String graph) {
+        return this.snapshot(graph, SNAPSHOT_CREATE, SNAPSHOT_CREATED);
+    }
+
+    public Map<String, String> resumeSnapshot(String graph) {
+        return this.snapshot(graph, SNAPSHOT_RESUME, SNAPSHOT_RESUMED);
+    }
+
+    public void checkSnapshotSupport() {
+        this.client.checkApiVersion("0.72", "graph snapshot");
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, String> snapshot(String graph, String action,
+                                         String expectedStatus) {
+        this.checkSnapshotSupport();
+        RestResult result = this.client.put(
+                joinPath(this.path(), graph, action), null,
+                Collections.emptyMap());
+        Map<String, String> response = result.readObject(Map.class);
+        E.checkState(response != null && response.size() == 1 &&
+                     response.containsKey(graph),
+                     "Snapshot response must be {\"%s\" : \"%s\"}, but got %s",
+                     graph, expectedStatus, response);
+        E.checkState(expectedStatus.equals(response.get(graph)),
+                     "Snapshot status must be '%s', but got '%s'",
+                     expectedStatus, response.get(graph));
+        return response;
     }
 
     public List<String> list() {
