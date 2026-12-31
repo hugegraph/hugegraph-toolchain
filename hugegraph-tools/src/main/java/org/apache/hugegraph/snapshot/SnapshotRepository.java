@@ -25,6 +25,7 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -157,12 +158,22 @@ public class SnapshotRepository implements AutoCloseable {
         }
         this.validateExistingRepositoryDirectory(this.root);
         this.validateExistingRepositoryDirectory(this.base);
-        Files.createDirectories(this.manifests);
-        Files.createDirectories(this.objects);
+        createDirectoriesDurably(this.base);
+        createDirectoriesDurably(this.root);
+        createDirectoriesDurably(this.manifests);
+        createDirectoriesDurably(this.objects);
         this.validateCreatedRepositoryDirectory(this.base);
         this.validateCreatedRepositoryDirectory(this.root);
         this.validateCreatedRepositoryDirectory(this.manifests);
         this.validateCreatedRepositoryDirectory(this.objects);
+        forceDirectory(this.objects);
+        forceDirectory(this.manifests);
+        forceDirectory(this.root);
+        forceDirectory(this.base);
+        Path baseParent = this.base.getParent();
+        if (baseParent != null) {
+            forceDirectory(baseParent);
+        }
         if (Files.exists(this.lockFile, LinkOption.NOFOLLOW_LINKS) &&
             (!Files.isRegularFile(this.lockFile,
                                   LinkOption.NOFOLLOW_LINKS) ||
@@ -192,6 +203,27 @@ public class SnapshotRepository implements AutoCloseable {
         }
         this.lockChannel = channel;
         this.lock = acquired;
+    }
+
+    private static void createDirectoriesDurably(Path directory)
+                                                   throws IOException {
+        if (Files.isDirectory(directory)) {
+            return;
+        }
+        Path parent = directory.toAbsolutePath().getParent();
+        if (parent != null) {
+            createDirectoriesDurably(parent);
+        }
+        try {
+            Files.createDirectory(directory);
+        } catch (FileAlreadyExistsException e) {
+            if (!Files.isDirectory(directory)) {
+                throw e;
+            }
+        }
+        if (parent != null) {
+            forceDirectory(parent);
+        }
     }
 
     private void ensureLocked() {
@@ -266,6 +298,13 @@ public class SnapshotRepository implements AutoCloseable {
                 throw new IOException("Invalid snapshot manifest name: " + file,
                                       e);
             }
+            String canonical = this.manifestPath(version).getFileName()
+                                   .toString();
+            if (!name.equals(canonical)) {
+                throw new IOException(String.format(
+                        "Snapshot manifest name '%s' is not canonical " +
+                        "(expected '%s')", name, canonical));
+            }
             try {
                 result.add(this.readManifestFile(file, version));
             } catch (NoSuchFileException e) {
@@ -316,17 +355,11 @@ public class SnapshotRepository implements AutoCloseable {
 
     public SnapshotManifest select(Long version, String backupId)
                                    throws IOException {
-        if (version != null && backupId != null) {
-            throw new IllegalArgumentException(
-                    "Specify either --version or --backup-id, not both");
-        }
-        if (backupId != null && backupId.trim().isEmpty()) {
-            throw new IllegalArgumentException("Backup id must not be blank");
-        }
-        List<SnapshotManifest> all = this.listManifests();
+        validateSelection(version, backupId);
         if (version != null) {
             return this.readManifest(version);
         }
+        List<SnapshotManifest> all = this.listManifests();
         if (backupId != null) {
             for (SnapshotManifest manifest : all) {
                 if (backupId.equals(manifest.getBackupId())) {
@@ -343,6 +376,20 @@ public class SnapshotRepository implements AutoCloseable {
                     this.graph, this.root);
         }
         return all.get(all.size() - 1);
+    }
+
+    public static void validateSelection(Long version, String backupId) {
+        if (version != null && backupId != null) {
+            throw new IllegalArgumentException(
+                    "Specify either --version or --backup-id, not both");
+        }
+        if (version != null && version <= 0) {
+            throw new IllegalArgumentException(
+                    "Snapshot version must be positive: " + version);
+        }
+        if (backupId != null && backupId.trim().isEmpty()) {
+            throw new IllegalArgumentException("Backup id must not be blank");
+        }
     }
 
     /**
@@ -578,13 +625,28 @@ public class SnapshotRepository implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Snapshot keep-num must be non-negative: " + keepNum);
         }
+        boolean manifestEntriesChanged = false;
+        List<Path> manifestEntries;
+        try (Stream<Path> stream = Files.list(this.manifests)) {
+            manifestEntries = stream.collect(Collectors.toList());
+        }
+        for (Path path : manifestEntries) {
+            String name = path.getFileName().toString();
+            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) &&
+                name.startsWith(".manifest-") && name.endsWith(".tmp")) {
+                manifestEntriesChanged |= Files.deleteIfExists(path);
+            }
+        }
         List<SnapshotManifest> all = this.listManifests();
         if (keepNum > 0 && all.size() > keepNum) {
             int removeCount = all.size() - keepNum;
             for (SnapshotManifest manifest : all.subList(0, removeCount)) {
                 Files.deleteIfExists(
                         this.manifestPath(manifest.getVersion()));
+                manifestEntriesChanged = true;
             }
+        }
+        if (manifestEntriesChanged) {
             // A deleted manifest must not reappear after a crash while its
             // unreferenced objects have already been removed.
             forceDirectory(this.manifests);

@@ -368,6 +368,32 @@ public class SnapshotManagerTest {
                 Files.readAllBytes(snapshotDir.resolve("g/CURRENT")));
     }
 
+    @Test
+    public void testInvalidRestoreSelectorHasNoSideEffects() throws Exception {
+        Path backupDir = this.temporary.newFolder("backup").toPath();
+        Path serverDir = this.temporary.newFolder("server").toPath();
+        Path snapshotDir = serverDir.resolve("snapshot_data");
+        GraphsManager graphs = this.rocksDbGraphs();
+        SnapshotRestoreManager manager =
+                new SnapshotRestoreManager(this.client(graphs));
+        HugeGraphCommand command = new HugeGraphCommand();
+        command.jcommander().parse(
+                "snapshot-restore",
+                "--directory", backupDir.toString(),
+                "--snapshot-dir", snapshotDir.toString(),
+                "--version", "0", "--confirm");
+        IllegalArgumentException failure =
+                (IllegalArgumentException) Assert.assertThrows(
+                        IllegalArgumentException.class,
+                        () -> manager.restore(
+                                GRAPH,
+                                command.subCommand("snapshot-restore")));
+        Assert.assertContains("must be positive", failure.getMessage());
+        Assert.assertFalse(Files.exists(backupDir.resolve(GRAPH)));
+        Mockito.verify(graphs, Mockito.never()).getGraph(Mockito.anyString());
+        Mockito.verify(graphs, Mockito.never()).checkSnapshotSupport();
+    }
+
     private void writeBackup(Path backupDir) throws Exception {
         Path source = this.temporary.newFolder("source").toPath();
         Files.createDirectories(source.resolve("g"));
