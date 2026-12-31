@@ -23,6 +23,7 @@ import java.io.StringReader;
 import java.net.InetSocketAddress;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicReference;
@@ -445,5 +446,72 @@ public class GraphsAPITest extends BaseUnitTest {
                                          .getAnnotation(Deprecated.class));
         Assert.assertNull(GraphsManager.class.getMethod("reload")
                                              .getAnnotation(Deprecated.class));
+    }
+
+    @Test
+    public void testCreateSnapshotUsesExpectedEndpointAndStatus() {
+        RestResult mockResult = Mockito.mock(RestResult.class);
+        Map<String, String> response = Collections.singletonMap(
+                "test-graph", "snapshot_created");
+        Mockito.when(mockResult.readObject(Map.class)).thenReturn(response);
+
+        ArgumentCaptor<String> pathCaptor =
+                ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Object> bodyCaptor =
+                ArgumentCaptor.forClass(Object.class);
+        Mockito.when(this.mockClient.put(pathCaptor.capture(),
+                                         Mockito.isNull(),
+                                         bodyCaptor.capture()))
+               .thenReturn(mockResult);
+
+        Assert.assertEquals(response,
+                            this.graphsAPI.createSnapshot("test-graph"));
+        Assert.assertEquals(
+                "graphspaces/DEFAULT/graphs/test-graph/snapshot_create",
+                pathCaptor.getValue());
+        Assert.assertTrue(((Map<?, ?>) bodyCaptor.getValue()).isEmpty());
+        Mockito.verify(this.mockClient)
+               .checkApiVersion("0.72", "graph snapshot");
+        Mockito.verify(mockResult).readObject(Map.class);
+    }
+
+    @Test
+    public void testResumeSnapshotUsesExpectedEndpointAndStatus() {
+        RestResult mockResult = Mockito.mock(RestResult.class);
+        Map<String, String> response = Collections.singletonMap(
+                "test-graph", "snapshot_resumed");
+        Mockito.when(mockResult.readObject(Map.class)).thenReturn(response);
+
+        ArgumentCaptor<String> pathCaptor =
+                ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Object> bodyCaptor =
+                ArgumentCaptor.forClass(Object.class);
+        Mockito.when(this.mockClient.put(pathCaptor.capture(),
+                                         Mockito.isNull(),
+                                         bodyCaptor.capture()))
+               .thenReturn(mockResult);
+
+        Assert.assertEquals(response,
+                            this.graphsAPI.resumeSnapshot("test-graph"));
+        Assert.assertEquals(
+                "graphspaces/DEFAULT/graphs/test-graph/snapshot_resume",
+                pathCaptor.getValue());
+        Assert.assertTrue(((Map<?, ?>) bodyCaptor.getValue()).isEmpty());
+        Mockito.verify(this.mockClient)
+               .checkApiVersion("0.72", "graph snapshot");
+        Mockito.verify(mockResult).readObject(Map.class);
+    }
+
+    @Test
+    public void testSnapshotRejectsUnexpectedStatus() {
+        RestResult mockResult = Mockito.mock(RestResult.class);
+        Mockito.when(mockResult.readObject(Map.class))
+               .thenReturn(Collections.singletonMap("test-graph", "something"));
+        Mockito.when(this.mockClient.put(Mockito.anyString(),
+                                         Mockito.isNull(),
+                                         Mockito.any()))
+               .thenReturn(mockResult);
+        Assert.assertThrows(IllegalStateException.class,
+                            () -> this.graphsAPI.createSnapshot("test-graph"));
     }
 }

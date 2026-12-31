@@ -41,6 +41,9 @@ import org.apache.hugegraph.manager.DumpGraphManager;
 import org.apache.hugegraph.manager.GraphsManager;
 import org.apache.hugegraph.manager.GremlinManager;
 import org.apache.hugegraph.manager.RestoreManager;
+import org.apache.hugegraph.manager.SnapshotBackupManager;
+import org.apache.hugegraph.manager.SnapshotListManager;
+import org.apache.hugegraph.manager.SnapshotRestoreManager;
 import org.apache.hugegraph.manager.TasksManager;
 import org.apache.hugegraph.structure.Task;
 import org.apache.hugegraph.structure.constant.GraphMode;
@@ -61,6 +64,8 @@ public class HugeGraphCommand {
 
     private static final int DEFAULT_GRAPH_CLEAR_TIMEOUT = 300;
     private static final int DEFAULT_GRAPH_CREATE_TIMEOUT = 300;
+    // Physical create/resume is one synchronous call, not a 30-second request.
+    static final int SNAPSHOT_DEFAULT_TIMEOUT = 24 * 60 * 60;
 
     private SubCommands subCommands;
 
@@ -215,6 +220,31 @@ public class HugeGraphCommand {
                 restoreManager.init(restore);
                 restoreManager.mode(mode);
                 restoreManager.restore(restore.types());
+                break;
+            case "snapshot-backup":
+                this.timeout(this.snapshotTimeout(this.timeout()));
+                Printer.print("Graph '%s' start physical snapshot backup!",
+                              this.graph());
+                SubCommands.SnapshotBackup snapshotBackup =
+                        this.subCommand(subCmd);
+                SnapshotBackupManager snapshotBackupManager =
+                        manager(subCmd, SnapshotBackupManager.class);
+                snapshotBackupManager.backup(this.graph(), snapshotBackup);
+                break;
+            case "snapshot-restore":
+                this.timeout(this.snapshotTimeout(this.timeout()));
+                Printer.print("Graph '%s' start physical snapshot restore!",
+                              this.graph());
+                SubCommands.SnapshotRestore snapshotRestore =
+                        this.subCommand(subCmd);
+                SnapshotRestoreManager snapshotRestoreManager =
+                        manager(subCmd, SnapshotRestoreManager.class);
+                snapshotRestoreManager.restore(this.graph(), snapshotRestore);
+                break;
+            case "snapshot-list":
+                SubCommands.SnapshotList snapshotList =
+                        this.subCommand(subCmd);
+                SnapshotListManager.list(this.graph(), snapshotList);
                 break;
             case "migrate":
                 SubCommands.Migrate migrate = this.subCommand(subCmd);
@@ -379,6 +409,11 @@ public class HugeGraphCommand {
     private void execute(String[] args) {
         JCommander jCommander = this.parseCommand(args);
         this.execute(jCommander.getParsedCommand(), jCommander);
+    }
+
+    static int snapshotTimeout(int configuredTimeout) {
+        return Math.max(configuredTimeout,
+                        SNAPSHOT_DEFAULT_TIMEOUT);
     }
 
     private void checkMainParams() {
