@@ -1,0 +1,15 @@
+{
+  "version": "2.0",
+  "structs": [
+    {
+      "id": "people",
+      "input": {"type": "FILE", "path": "${fixture}/people", "format": "CSV"},
+      "vertices": [{"label": "cli_person", "id": "id"}]
+    },
+    {
+      "id": "edges",
+      "input": {"type": "FILE", "path": "${fixture}/edges.json", "format": "JSON"},
+      "edges": [{"label": "cli_knows", "source": ["source_id"], "target": ["target_id"]}]
+    }
+  ]
+}
