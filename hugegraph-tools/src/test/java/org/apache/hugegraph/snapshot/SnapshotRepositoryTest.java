@@ -35,6 +35,7 @@ import java.util.stream.Stream;
 
 import org.apache.hugegraph.exception.ToolsException;
 import org.apache.hugegraph.testutil.Assert;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -490,6 +491,35 @@ public class SnapshotRepositoryTest {
             Assert.assertEquals(first.getVersion(), selected.getVersion());
             Assert.assertThrows(IOException.class,
                                 repository::listManifests);
+        }
+    }
+
+    @Test
+    public void testPruneDoesNotSweepThroughManifestSymlink()
+                                                              throws Exception {
+        Path backup = this.temporary.newFolder("backup").toPath();
+        Path target = this.temporary.newFolder("manifest-target").toPath();
+        Path victim = target.resolve(".manifest-victim.tmp");
+        Files.write(victim, bytes("keep"));
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backup, GRAPH)) {
+            repository.lock();
+            Path manifests = repository.root().resolve("manifests");
+            Files.delete(manifests);
+            try {
+                Files.createSymbolicLink(manifests, target);
+            } catch (UnsupportedOperationException | IOException |
+                     SecurityException e) {
+                Assume.assumeNoException(
+                        "Symbolic links are unavailable for this test", e);
+            }
+            IOException failure = (IOException) Assert.assertThrows(
+                    IOException.class, () -> repository.prune(0));
+            Assert.assertContains("must not be a symlink",
+                                  failure.getMessage());
+            Assert.assertTrue(Files.exists(victim));
+            Files.delete(manifests);
+            Files.createDirectories(manifests);
         }
     }
 

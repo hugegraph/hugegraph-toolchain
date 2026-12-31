@@ -225,7 +225,8 @@ Server. Do not rely on it as a per-graph refresh.
   The objects directory is synced before publishing the manifest, and the
   manifests directory is synced after publishing or retention deletions.
   Newly created repository directories and their parent entries are synced
-  before the repository is used.
+  before the repository is used; existing parent directories are not reopened,
+  so an execute-only parent does not block an otherwise usable repository.
   Restore staging files and their directories are flushed before publication,
   and the checkpoint parent directory is synced after the publish rename where
   directory fsync is available.
@@ -283,15 +284,17 @@ deduplication across paths, standalone old versions after retention,
 cross-process directory locking and additive statistics. The client tests
 cover snapshot endpoint/status validation.
 
-On the automated side, the current revision passes 22 client tests and 33
-tools unit tests (4 CLI, 12 manager lifecycle, 2 filesystem-lock and 15
-repository tests), with zero Checkstyle violations.
+On the automated side, the current revision runs 22 client tests and 34
+tools unit tests (4 CLI, 12 manager lifecycle, 2 filesystem-lock and 16
+repository tests; the symlink-swap case is skipped on hosts that cannot create
+symbolic links), with no failures or errors and zero Checkstyle violations.
 The added cases cover timeout classification and retained checkpoints,
 pre-publication cleanup, two repositories sharing one checkpoint, overlapping
 paths, non-RocksDB refusal, manifest validation on read/list, non-regular
 repository paths, canonical manifest names, explicit-version selection beside
 an invalid sibling, stale temporary/staging cleanup and selector validation
-before side effects. `SnapshotBackupIT` also
+before side effects. The cleanup path is also checked against a swapped
+manifest-directory symlink. `SnapshotBackupIT` also
 passes against that 1.8.0 Server: after two incremental backups, interference
 changes and restores by version and backup ID, the graph matches the
 baseline/second snapshot exactly and the temporary checkpoint directory has
