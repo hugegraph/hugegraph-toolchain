@@ -49,6 +49,8 @@ public class SnapshotRestoreManager extends SnapshotCommandManager {
                     "Pass --confirm after you have verified the target graph " +
                     "and stopped writes.");
         }
+        SnapshotRepository.validateSelection(command.version(),
+                                             command.backupId());
         Path backupDirectory = repositoryDirectory(command.directory());
         Path snapshotDir = checkpointDirectory(command.snapshotDir());
 
@@ -85,10 +87,13 @@ public class SnapshotRestoreManager extends SnapshotCommandManager {
                     this.resumeSnapshot(graph);
                     restored = true;
                     this.print(selected);
-                    Printer.print("Note: snapshot_resume refreshes the graph " +
-                                  "stores but HugeGraph 1.8 does not clear " +
-                                  "the Server's in-memory schema, vertex or " +
-                                  "edge caches. Restart the Server after " +
+                    Printer.printKV("Restore status",
+                                    "resumed; Server restart required before " +
+                                    "schema or data reads");
+                    Printer.print("IMPORTANT: snapshot_resume refreshes the " +
+                                  "graph stores but HugeGraph 1.8 does not " +
+                                  "clear the Server's in-memory schema, " +
+                                  "vertex or edge caches. Restart the Server after " +
                                   "this restore, before relying on schema " +
                                   "or data reads; cached reads can otherwise " +
                                   "return pre-restore values. A whole-server " +

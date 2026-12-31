@@ -370,10 +370,14 @@ public class SnapshotRepositoryTest {
             Files.write(orphan, bytes("orphan"));
             Path leftover = objects.resolve(".object-leftover.tmp");
             Files.write(leftover, bytes("leftover"));
+            Path manifestLeftover = repository.root().resolve("manifests")
+                                                  .resolve(".manifest-x.tmp");
+            Files.write(manifestLeftover, bytes("leftover"));
 
             repository.prune(0);
             Assert.assertFalse(Files.exists(orphan));
             Assert.assertFalse(Files.exists(leftover));
+            Assert.assertFalse(Files.exists(manifestLeftover));
             Assert.assertEquals(1, repository.listManifests().size());
             Assert.assertTrue(repository.verify(manifest));
         }
@@ -450,6 +454,42 @@ public class SnapshotRepositoryTest {
             IOException failure = (IOException) Assert.assertThrows(
                     IOException.class, repository::listManifests);
             Assert.assertContains("not a regular file", failure.getMessage());
+        }
+    }
+
+    @Test
+    public void testNonCanonicalManifestNameIsRejected() throws Exception {
+        Path backup = this.temporary.newFolder("backup").toPath();
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backup, GRAPH)) {
+            repository.lock();
+            Path manifest = repository.root().resolve("manifests")
+                                       .resolve("1.json");
+            Files.write(manifest, bytes("{}"));
+            IOException failure = (IOException) Assert.assertThrows(
+                    IOException.class, repository::listManifests);
+            Assert.assertContains("not canonical", failure.getMessage());
+        }
+    }
+
+    @Test
+    public void testExplicitVersionSelectionSkipsInvalidSibling()
+                                                              throws Exception {
+        Path backup = this.temporary.newFolder("backup").toPath();
+        Path source = this.temporary.newFolder("checkpoint").toPath();
+        this.write(source, "g/a", "A", 1);
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backup, GRAPH)) {
+            repository.lock();
+            SnapshotManifest first = repository.backup(
+                    source, SnapshotMode.FULL, 0, CLOCK);
+            Files.write(repository.root().resolve("manifests")
+                                  .resolve("00000002.json"),
+                        bytes("{broken"));
+            SnapshotManifest selected = repository.select(1L, null);
+            Assert.assertEquals(first.getVersion(), selected.getVersion());
+            Assert.assertThrows(IOException.class,
+                                repository::listManifests);
         }
     }
 

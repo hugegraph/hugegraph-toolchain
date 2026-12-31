@@ -139,7 +139,7 @@ command prints the backup id, numeric version and file/byte statistics.
 `keep-num` removes old manifests and then garbage-collects only objects no
 longer referenced by any retained manifest. Shared objects are kept. Even with
 `--keep-num 0` (keep every version), a later successful backup removes orphan
-objects and temporary leftovers that no manifest references.
+objects, object temporary files and stale manifest temporary files.
 
 ### Listing versions
 
@@ -207,12 +207,12 @@ expires or the Server is restarted, even when the schema did not change.
 The same resume path does not emit the store events that normally clear caches,
 so data reads can be stale as well as schema reads.
 
-The tools command prints a warning after every successful resume. Restart the
-Server after every restore before relying on schema or data reads. The
-`PUT /graphs/manage` `reload` action can also clear caches where the Server
-supports it, but it drops and reopens every graph, requires sufficient
-privileges, and may be refused by a single-graph Server. Do not rely on it as
-a per-graph refresh.
+The tools command prints a `Restore status` line and a prominent warning after
+every successful resume. Restart the Server after every restore before relying
+on schema or data reads. The `PUT /graphs/manage` `reload` action can also
+clear caches where the Server supports it, but it drops and reopens every
+graph, requires sufficient privileges, and may be refused by a single-graph
+Server. Do not rely on it as a per-graph refresh.
 
 ## Consistency and failure model
 
@@ -224,6 +224,8 @@ a per-graph refresh.
   renamed last, so an interrupted backup never becomes a selectable version.
   The objects directory is synced before publishing the manifest, and the
   manifests directory is synced after publishing or retention deletions.
+  Newly created repository directories and their parent entries are synced
+  before the repository is used.
   Restore staging files and their directories are flushed before publication,
   and the checkpoint parent directory is synced after the publish rename where
   directory fsync is available.
@@ -281,13 +283,15 @@ deduplication across paths, standalone old versions after retention,
 cross-process directory locking and additive statistics. The client tests
 cover snapshot endpoint/status validation.
 
-On the automated side, the current revision passes 22 client tests and 30
-tools unit tests (4 CLI, 11 manager lifecycle, 2 filesystem-lock and 13
+On the automated side, the current revision passes 22 client tests and 33
+tools unit tests (4 CLI, 12 manager lifecycle, 2 filesystem-lock and 15
 repository tests), with zero Checkstyle violations.
 The added cases cover timeout classification and retained checkpoints,
 pre-publication cleanup, two repositories sharing one checkpoint, overlapping
 paths, non-RocksDB refusal, manifest validation on read/list, non-regular
-repository paths and stale restore staging cleanup. `SnapshotBackupIT` also
+repository paths, canonical manifest names, explicit-version selection beside
+an invalid sibling, stale temporary/staging cleanup and selector validation
+before side effects. `SnapshotBackupIT` also
 passes against that 1.8.0 Server: after two incremental backups, interference
 changes and restores by version and backup ID, the graph matches the
 baseline/second snapshot exactly and the temporary checkpoint directory has
