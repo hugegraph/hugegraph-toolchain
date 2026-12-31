@@ -20,16 +20,21 @@ package org.apache.hugegraph.unit;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.Test;
 
 import org.apache.hugegraph.api.auth.UserAPI;
+import org.apache.hugegraph.api.ip.WhiteIpListAPI;
 import org.apache.hugegraph.client.RestClient;
 import org.apache.hugegraph.rest.ClientException;
 import org.apache.hugegraph.structure.auth.User;
 import org.apache.hugegraph.testutil.Assert;
 
 import com.sun.net.httpserver.HttpServer;
+
+import okhttp3.HttpUrl;
 
 public class AuthApiPathTest {
 
@@ -108,6 +113,36 @@ public class AuthApiPathTest {
                                 e -> Assert.assertContains(
                                         "User 'missing' does not exist",
                                         e.getMessage()));
+        } finally {
+            client.close();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testWhiteIpListUpdateSendsStatusAsQueryParameter() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        List<String> methods = new CopyOnWriteArrayList<>();
+        List<List<String>> statuses = new CopyOnWriteArrayList<>();
+        server.createContext("/whiteiplist", exchange -> {
+            methods.add(exchange.getRequestMethod());
+            statuses.add(HttpUrl.get(baseUrl + exchange.getRequestURI()).queryParameterValues("status"));
+            byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        });
+        server.start();
+        RestClient client = new RestClient(baseUrl, "admin", "password", 1);
+        try {
+            WhiteIpListAPI api = new WhiteIpListAPI(client);
+            api.update(true);
+            api.update(false);
+            Assert.assertEquals(List.of("PUT", "PUT"), methods);
+            Assert.assertEquals(List.of(List.of("true"), List.of("false")), statuses);
         } finally {
             client.close();
             server.stop(0);
