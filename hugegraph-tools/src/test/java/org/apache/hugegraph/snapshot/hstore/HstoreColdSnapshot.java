@@ -18,15 +18,20 @@
 package org.apache.hugegraph.snapshot.hstore;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 import org.apache.hugegraph.snapshot.SnapshotManifest;
@@ -130,6 +135,89 @@ public class HstoreColdSnapshot {
         return manifest;
     }
 
+    public HstoreRestoreResult restore(Long version, String backupId)
+                                                               throws Exception {
+        String graph = this.cluster.graph();
+        List<HstoreClusterNode> targetNodes = this.validatedNodes();
+        Path work = this.backupDirectory.resolve(WORK_DIRECTORY);
+        Files.createDirectories(work);
+        Path staging = Files.createTempDirectory(work, "restore-");
+        SnapshotManifest manifest;
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(this.backupDirectory, graph)) {
+            repository.lock();
+            manifest = repository.select(version, backupId);
+            if (!repository.verify(manifest)) {
+                throw new IOException(
+                        "Snapshot verification failed for version " +
+                        manifest.getVersion());
+            }
+            repository.materialize(manifest, staging);
+        } catch (Exception e) {
+            FileTree.deleteRecursivelyQuietly(staging);
+            throw e;
+        }
+
+        try {
+            this.validateMaterializedMetadata(staging, graph, targetNodes);
+        } catch (Exception e) {
+            FileTree.deleteRecursivelyQuietly(staging);
+            throw e;
+        }
+
+        String safeBackupId = manifest.getBackupId()
+                                      .replaceAll("[^A-Za-z0-9._-]", "_");
+        Path rollbackDirectory = this.backupDirectory.resolve(
+                ROLLBACK_DIRECTORY).resolve(
+                "rollback-" + safeBackupId + "-" +
+                UUID.randomUUID().toString().substring(0, 8));
+        NodeDirectoryInstaller installer = new NodeDirectoryInstaller();
+        boolean maintenanceAttempted = false;
+        try {
+            maintenanceAttempted = true;
+            this.cluster.stopAll();
+            Path rollbackNodes = rollbackDirectory.resolve(NODES_DIRECTORY);
+            Files.createDirectories(rollbackNodes);
+            for (HstoreClusterNode node : targetNodes) {
+                FileTree.copyDirectory(
+                        node.dataDirectory(),
+                        rollbackNodes.resolve(node.service()));
+            }
+            for (HstoreClusterNode node : targetNodes) {
+                installer.prepare(
+                        staging.resolve(NODES_DIRECTORY)
+                               .resolve(node.service()),
+                        node.dataDirectory());
+            }
+            installer.commit();
+            this.cluster.startAll();
+            installer.finish();
+            return new HstoreRestoreResult(manifest, rollbackDirectory);
+        } catch (Exception failure) {
+            if (!maintenanceAttempted) {
+                throw failure;
+            }
+            String recovery;
+            try {
+                this.cluster.stopAll();
+                installer.rollback();
+                this.cluster.startAll();
+                recovery = "original data was restored and the cluster " +
+                           "restarted";
+            } catch (Exception recoveryFailure) {
+                failure.addSuppressed(recoveryFailure);
+                recovery = "automatic recovery failed and the cluster may " +
+                           "need manual recovery";
+            }
+            throw new IOException(
+                    "HStore restore failed; " + recovery +
+                    ". Rollback copy: " + rollbackDirectory, failure);
+        } finally {
+            installer.close();
+            FileTree.deleteRecursivelyQuietly(staging);
+        }
+    }
+
     private List<HstoreClusterNode> validatedNodes() throws IOException {
         List<HstoreClusterNode> nodes = this.cluster.nodes();
         if (nodes == null) {
@@ -212,5 +300,88 @@ public class HstoreColdSnapshot {
             channel.force(true);
         }
         SnapshotRepository.forceDirectory(staging);
+    }
+
+    private void validateMaterializedMetadata(
+            Path staging, String graph,
+            List<HstoreClusterNode> targetNodes) throws IOException {
+        Path file = staging.resolve(METADATA_FILE);
+        if (Files.isSymbolicLink(file) ||
+            !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException(
+                    "Snapshot metadata file is missing: " + file);
+        }
+        HstoreSnapshotMetadata metadata;
+        try (InputStream input = Files.newInputStream(file)) {
+            metadata = this.mapper.readValue(
+                    input, HstoreSnapshotMetadata.class);
+        } catch (IOException e) {
+            throw new IOException(
+                    "Invalid HStore snapshot metadata: " + file, e);
+        }
+        if (metadata == null) {
+            throw new IOException("HStore snapshot metadata is empty");
+        }
+        if (metadata.getFormatVersion() !=
+            HstoreSnapshotMetadata.FORMAT_VERSION) {
+            throw new IOException(
+                    "Unsupported HStore snapshot metadata version: " +
+                    metadata.getFormatVersion());
+        }
+        if (!HstoreSnapshotMetadata.KIND.equals(metadata.getKind()) ||
+            !HstoreSnapshotMetadata.CONSISTENCY.equals(
+                    metadata.getConsistency())) {
+            throw new IOException(
+                    "Snapshot is not a cold HStore cluster snapshot");
+        }
+        if (!graph.equals(metadata.getGraph())) {
+            throw new IOException(String.format(
+                    "Snapshot graph '%s' does not match target graph '%s'",
+                    metadata.getGraph(), graph));
+        }
+        if (metadata.getCapturedAt() == null ||
+            metadata.getCapturedAt().trim().isEmpty() ||
+            metadata.getTopology() == null) {
+            throw new IOException(
+                    "Snapshot metadata is missing capture metadata");
+        }
+        List<HstoreSnapshotMetadata.Node> metadataNodes =
+                metadata.getNodes();
+        if (metadataNodes == null ||
+            metadataNodes.size() != targetNodes.size()) {
+            throw new IOException(
+                    "Snapshot data-node inventory does not match cluster");
+        }
+        Map<String, HstoreClusterNode> targets = new HashMap<>();
+        for (HstoreClusterNode node : targetNodes) {
+            targets.put(node.service(), node);
+        }
+        Set<String> seen = new HashSet<>();
+        for (HstoreSnapshotMetadata.Node node : metadataNodes) {
+            if (node == null || node.getService() == null ||
+                !SERVICE_PATTERN.matcher(node.getService()).matches() ||
+                !seen.add(node.getService())) {
+                throw new IOException(
+                        "Snapshot metadata has invalid or duplicate nodes");
+            }
+            HstoreClusterNode target = targets.get(node.getService());
+            if (target == null ||
+                !target.role().equals(node.getRole())) {
+                throw new IOException(String.format(
+                        "Snapshot node '%s' role '%s' does not match the " +
+                        "target cluster", node.getService(), node.getRole()));
+            }
+            if (!FileTree.hasRegularFiles(
+                    staging.resolve(NODES_DIRECTORY)
+                            .resolve(node.getService()))) {
+                throw new IOException(
+                        "Snapshot is missing data for node: " +
+                        node.getService());
+            }
+        }
+        if (!seen.equals(targets.keySet())) {
+            throw new IOException(
+                    "Snapshot data-node inventory does not match cluster");
+        }
     }
 }
