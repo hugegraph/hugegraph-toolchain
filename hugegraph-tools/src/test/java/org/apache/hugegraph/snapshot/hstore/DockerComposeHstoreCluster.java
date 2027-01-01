@@ -111,7 +111,7 @@ final class DockerComposeHstoreCluster implements HstoreCluster {
                                                  InterruptedException {
         HstoreClusterTopology topology = new HstoreClusterTopology();
         topology.setPdHealth(this.getJson(
-                this.endpoint(this.pdBase, "v1/health"), false));
+                this.endpoint(this.pdBase, "v1/health"), true));
         topology.setPdMembers(this.getJson(
                 this.endpoint(this.pdBase, "v1/members"), true));
         topology.setPdStores(this.getJson(
@@ -193,13 +193,11 @@ final class DockerComposeHstoreCluster implements HstoreCluster {
         return new ArrayList<>(images);
     }
 
-    private JsonNode getJson(URI uri, boolean authenticate)
+    JsonNode getJson(URI uri, boolean authenticate)
                                                       throws IOException,
                                                       InterruptedException {
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                                                 .timeout(HTTP_TIMEOUT)
-                                                .header("Accept",
-                                                        "application/json")
                                                 .GET();
         if (authenticate) {
             String credentials = "hg:" + this.pdSecret;

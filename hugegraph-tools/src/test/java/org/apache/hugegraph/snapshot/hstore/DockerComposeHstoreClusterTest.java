@@ -22,6 +22,9 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import org.apache.hugegraph.testutil.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -72,6 +75,49 @@ public class DockerComposeHstoreClusterTest {
                 Arrays.asList("ps", "--status", "running", "--services"),
                 command.subList(4, command.size()));
         Assert.assertFalse(command.contains("very-secret"));
+    }
+
+    @Test
+    public void testHealthRequestAcceptsPlainTextAndUsesBasicAuth()
+                                                               throws Exception {
+        Path composeFile = this.temporary.newFile("health.yml").toPath();
+        DockerComposeHstoreCluster cluster = this.cluster(composeFile);
+        HttpServer server = HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/health", exchange -> {
+            String expected = "Basic " + java.util.Base64.getEncoder()
+                    .encodeToString("hg:very-secret".getBytes(
+                            java.nio.charset.StandardCharsets.UTF_8));
+            if (!expected.equals(exchange.getRequestHeaders()
+                                         .getFirst("Authorization"))) {
+                this.respond(exchange, 401, "Unauthorized");
+            } else if (exchange.getRequestHeaders().getFirst("Accept") != null) {
+                this.respond(exchange, 406, "Not Acceptable");
+            } else {
+                this.respond(exchange, 200, "");
+            }
+        });
+        server.start();
+        try {
+            URI uri = URI.create("http://127.0.0.1:" +
+                                 server.getAddress().getPort() +
+                                 "/v1/health");
+
+            JsonNode health = cluster.getJson(uri, true);
+
+            Assert.assertEquals("", health.asText());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private void respond(HttpExchange exchange, int status, String body)
+                                                               throws java.io.IOException {
+        byte[] bytes = body.getBytes(
+                java.nio.charset.StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(status, bytes.length);
+        exchange.getResponseBody().write(bytes);
+        exchange.close();
     }
 
     private DockerComposeHstoreCluster cluster(Path composeFile) {

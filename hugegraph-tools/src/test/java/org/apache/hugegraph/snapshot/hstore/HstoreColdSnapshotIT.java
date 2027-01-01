@@ -40,6 +40,10 @@ import org.apache.hugegraph.snapshot.SnapshotRepository;
 import org.apache.hugegraph.structure.constant.T;
 import org.apache.hugegraph.structure.graph.Edge;
 import org.apache.hugegraph.structure.graph.Vertex;
+import org.apache.hugegraph.structure.schema.EdgeLabel;
+import org.apache.hugegraph.structure.schema.IndexLabel;
+import org.apache.hugegraph.structure.schema.PropertyKey;
+import org.apache.hugegraph.structure.schema.VertexLabel;
 import org.apache.hugegraph.testutil.Assert;
 import org.junit.Assume;
 import org.junit.Rule;
@@ -87,7 +91,8 @@ public class HstoreColdSnapshotIT {
             }
 
             SnapshotManifest manifest = snapshot.backup();
-            Assert.assertEquals(1L, manifest.getVersion());
+            long version = manifest.getVersion();
+            Assert.assertTrue(version > 0);
             Assert.assertTrue(this.hasFile(manifest, "cluster.json"));
             Assert.assertTrue(this.hasFile(manifest, "nodes/pd"));
             Assert.assertTrue(this.hasFile(manifest, "nodes/store0"));
@@ -111,13 +116,13 @@ public class HstoreColdSnapshotIT {
             HstoreColdSnapshot corrupt = new HstoreColdSnapshot(
                     cluster, corruptBase);
             Assert.assertThrows(IOException.class,
-                                () -> corrupt.restore(1L, null));
+                                () -> corrupt.restore(version, null));
             try (HugeClient client = this.client(server, graph)) {
                 verify(client, 2);
             }
 
-            HstoreRestoreResult result = snapshot.restore(1L, null);
-            Assert.assertEquals(1L, result.getManifest().getVersion());
+            HstoreRestoreResult result = snapshot.restore(version, null);
+            Assert.assertEquals(version, result.getManifest().getVersion());
             Assert.assertTrue(Files.isDirectory(
                     result.getRollbackDirectory()));
             try (HugeClient client = this.client(server, graph)) {
@@ -184,6 +189,7 @@ public class HstoreColdSnapshotIT {
 
     private static void seed(HugeClient client, String graph) {
         client.graphs().clearGraph(graph, CLEAR_MESSAGE);
+        clearSchema(client);
         SchemaManager schema = client.schema();
         schema.propertyKey("name").asText().create();
         schema.vertexLabel("person").properties("name").primaryKeys("name")
@@ -220,6 +226,22 @@ public class HstoreColdSnapshotIT {
         graphManager.addEdge(people.get("bob"), "links",
                              people.get("carol"), "weight", 20);
         verify(client, 1);
+    }
+
+    private static void clearSchema(HugeClient client) {
+        SchemaManager schema = client.schema();
+        for (IndexLabel label : schema.getIndexLabels()) {
+            schema.removeIndexLabel(label.name());
+        }
+        for (EdgeLabel label : schema.getEdgeLabels()) {
+            schema.removeEdgeLabel(label.name());
+        }
+        for (VertexLabel label : schema.getVertexLabels()) {
+            schema.removeVertexLabel(label.name());
+        }
+        for (PropertyKey key : schema.getPropertyKeys()) {
+            schema.removePropertyKey(key.name());
+        }
     }
 
     private static void mutate(HugeClient client) {

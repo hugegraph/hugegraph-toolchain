@@ -37,6 +37,12 @@ server   one HStore Server, publishing REST on host port 8080
 The PD default shard count is three. The graph is therefore distributed over
 all three Stores rather than existing on only one node.
 
+The Compose file also sets
+`-Djraft.log_storage.segment.max.size.bytes=4194304` for Store JVMs. The image
+default preallocates 1 GiB Raft segment files per partition group, which can
+consume over 100 GB for a tiny graph. The 4 MiB setting keeps this disposable
+topology within workstation disk limits.
+
 PD and Store data use host bind mounts:
 
 ```text
@@ -86,7 +92,7 @@ docker compose ps
 Check PD, Stores and the Server before running destructive tests:
 
 ```powershell
-curl.exe -fsS http://localhost:8620/v1/health
+curl.exe -fsS -u "hg:$env:HG_PD_AUTH_SECRET_KEY" http://localhost:8620/v1/health
 curl.exe -fsS -u "hg:$env:HG_PD_AUTH_SECRET_KEY" http://localhost:8620/v1/stores
 curl.exe -fsS http://localhost:8080/versions
 ```
@@ -144,6 +150,10 @@ for every data node. `cluster.json` records the graph, capture time, node
 inventory, raw PD health/members/Stores/partitions/graphs responses, the
 Server `/versions` response and Compose image references. It does not record
 the PD secret.
+
+The runner authenticates every PD REST request. Depending on the image, even
+`/v1/health` may require the same Basic credentials; the Server `/versions`
+request is unauthenticated.
 
 The runner refuses to publish if any data node directory is missing or empty,
 if topology capture fails, or if any copy/repository step fails. It restarts a
