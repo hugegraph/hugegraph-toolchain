@@ -112,10 +112,13 @@ docker compose stop -t 60 server store0 store1 store2 pd
 ## Run the acceptance test
 
 The test is named `HstoreColdSnapshotIT` and is skipped unless explicitly
-enabled. It starts the cluster, seeds one graph, takes a cold backup, verifies
-the restart, mutates data (including physical vertex and edge deletion), copies
-the repository and corrupts one object to check rejection, restores the clean
-backup, verifies schema/data/deletes, and stops the cluster.
+enabled. It starts the cluster, seeds one graph and takes a cold baseline
+backup, verifies the restart, mutates data (including physical vertex and edge
+deletion), and takes a second cold backup. It corrupts a copied object to check
+rejection, restores the second backup and verifies that the physical deletes
+are preserved, then restores the baseline and verifies that the deleted
+elements and properties return to the earlier point in time. It stops the
+cluster at the end.
 
 ```powershell
 mvn -pl hugegraph-tools test -Dtest=HstoreColdSnapshotIT `

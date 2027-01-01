@@ -107,24 +107,43 @@ public class HstoreColdSnapshotIT {
                 mutate(client);
                 verify(client, 2);
             }
+            SnapshotManifest afterDelete = snapshot.backup();
+            Assert.assertTrue(afterDelete.getVersion() > version);
+            try (HugeClient client = this.client(server, graph)) {
+                verify(client, 2);
+            }
 
             Path corruptBase = this.temporary.getRoot().toPath()
                                              .resolve("corrupt-backup-" +
                                                       UUID.randomUUID());
             FileTree.copyDirectory(backup, corruptBase);
-            this.corruptObject(corruptBase, graph, manifest);
+            this.corruptObject(corruptBase, graph, afterDelete);
             HstoreColdSnapshot corrupt = new HstoreColdSnapshot(
                     cluster, corruptBase);
             Assert.assertThrows(IOException.class,
-                                () -> corrupt.restore(version, null));
+                                () -> corrupt.restore(
+                                        afterDelete.getVersion(), null));
             try (HugeClient client = this.client(server, graph)) {
                 verify(client, 2);
             }
 
-            HstoreRestoreResult result = snapshot.restore(version, null);
-            Assert.assertEquals(version, result.getManifest().getVersion());
+            HstoreRestoreResult afterDeleteResult = snapshot.restore(
+                    afterDelete.getVersion(), null);
+            Assert.assertEquals(afterDelete.getVersion(),
+                                afterDeleteResult.getManifest().getVersion());
             Assert.assertTrue(Files.isDirectory(
-                    result.getRollbackDirectory()));
+                    afterDeleteResult.getRollbackDirectory()));
+            try (HugeClient client = this.client(server, graph)) {
+                verifySchema(client);
+                verify(client, 2);
+            }
+
+            HstoreRestoreResult baselineResult = snapshot.restore(
+                    version, null);
+            Assert.assertEquals(version,
+                                baselineResult.getManifest().getVersion());
+            Assert.assertTrue(Files.isDirectory(
+                    baselineResult.getRollbackDirectory()));
             try (HugeClient client = this.client(server, graph)) {
                 verifySchema(client);
                 verify(client, 1);
