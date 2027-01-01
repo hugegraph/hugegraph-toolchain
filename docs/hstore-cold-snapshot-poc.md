@@ -1,0 +1,182 @@
+# HStore cold-snapshot PoC
+
+This document describes the test-scoped proof of concept for physical backup
+and restore of one distributed HStore graph, tracked by
+[issue #277](https://github.com/hugegraph/hugegraph-toolchain/issues/277).
+It is intentionally smaller than a production snapshot feature:
+
+- the dedicated test cluster contains one graph and runs one PD, three Stores
+  and one Server;
+- the caller quiesces application writes;
+- all five services are stopped while PD and Store directories are copied;
+- one complete restore point is stored in the existing content-addressed
+  repository, with `cluster.json` recording topology and node identity;
+- restore verifies all hashes before stopping anything, keeps an explicit
+  rollback copy, replaces the data directories in place and restarts the
+  cluster;
+- a failed restart tries to put the original directories back and start the
+  original data.
+
+The PoC does **not** add a public `hugegraph snapshot-*` command and does not
+change PR #276, which remains the single-node RocksDB implementation. HStore
+snapshot support is not available through the public CLI.
+
+## Topology
+
+The Compose deployment lives in the HugeGraph repository at
+`docker/hstore-poc`:
+
+```text
+pd       one PD, publishing its REST API on host port 8620
+store0   Store node
+store1   Store node
+store2   Store node
+server   one HStore Server, publishing REST on host port 8080
+```
+
+The PD default shard count is three. The graph is therefore distributed over
+all three Stores rather than existing on only one node.
+
+PD and Store data use host bind mounts:
+
+```text
+<hugegraph>/docker/hstore-poc/data/pd
+<hugegraph>/docker/hstore-poc/data/store0
+<hugegraph>/docker/hstore-poc/data/store1
+<hugegraph>/docker/hstore-poc/data/store2
+```
+
+The Server has no graph data directory to copy for this backend. It is stopped
+before Stores and started after them.
+
+## Prerequisites
+
+- Docker Engine with Compose v2 and at least 6 GB available to Docker.
+- PD, Store and Server image tags from the same HugeGraph version. Pin
+  `HUGEGRAPH_VERSION`; the Compose default is `latest`.
+- One dedicated graph. The integration test clears that graph and is
+  destructive. Do not point these properties at a shared cluster.
+- A local PD secret exported as `HG_PD_AUTH_SECRET_KEY`. The same value is
+  supplied to the test as a system property; it is never written to the
+  snapshot.
+- On Linux, host data directories must be writable by UID/GID `10001:10001`.
+  The supplied `start.sh` performs that ownership change when run as root.
+  Docker Desktop on Windows normally maps the directories without this step.
+
+## Start the disposable cluster
+
+From `<hugegraph>/docker/hstore-poc`:
+
+```bash
+export HG_PD_AUTH_SECRET_KEY="$(openssl rand -hex 24)"
+export HUGEGRAPH_VERSION=latest
+./start.sh
+```
+
+On Windows PowerShell, use the Compose commands directly:
+
+```powershell
+$env:HG_PD_AUTH_SECRET_KEY = "use-a-local-poc-secret"
+$env:HUGEGRAPH_VERSION = "latest"
+New-Item -ItemType Directory -Force data\pd,data\store0,data\store1,data\store2 | Out-Null
+docker compose up -d --wait --wait-timeout 300
+docker compose ps
+```
+
+Check PD, Stores and the Server before running destructive tests:
+
+```powershell
+curl.exe -fsS http://localhost:8620/v1/health
+curl.exe -fsS -u "hg:$env:HG_PD_AUTH_SECRET_KEY" http://localhost:8620/v1/stores
+curl.exe -fsS http://localhost:8080/versions
+```
+
+Stop the cluster with:
+
+```bash
+./stop.sh
+```
+
+or, in PowerShell:
+
+```powershell
+docker compose stop -t 60 server store0 store1 store2 pd
+```
+
+## Run the acceptance test
+
+The test is named `HstoreColdSnapshotIT` and is skipped unless explicitly
+enabled. It starts the cluster, seeds one graph, takes a cold backup, verifies
+the restart, mutates data (including physical vertex and edge deletion), copies
+the repository and corrupts one object to check rejection, restores the clean
+backup, verifies schema/data/deletes, and stops the cluster.
+
+```powershell
+mvn -pl hugegraph-tools test -Dtest=HstoreColdSnapshotIT `
+  -Dsnapshot.hstore.it=true `
+  -Dsnapshot.hstore.composeFile=C:\path\to\hugegraph\docker\hstore-poc\docker-compose.yml `
+  -Dsnapshot.hstore.pdSecret=use-a-local-poc-secret
+```
+
+The default graph is `hugegraph`, Server URL is `http://127.0.0.1:8080`, and
+PD URL is `http://127.0.0.1:8620`. Override them with
+`-Dsnapshot.hstore.graph`, `-Dsnapshot.hstore.serverUrl`, and
+`-Dsnapshot.hstore.pdUrl` when needed. The Compose data root is derived from
+the Compose file's directory and must be `./data` as described above. Use
+`-Dsnapshot.hstore.backupDir=<directory>` to keep the repository for
+inspection.
+
+The test clears the target graph and stops the Compose project. Only run it
+against the disposable PoC cluster.
+
+## Repository and safety behavior
+
+The runner reuses `SnapshotRepository`. Each PoC backup is a complete `full`
+manifest under:
+
+```text
+<backup-dir>/<graph>/manifests/00000001.json
+<backup-dir>/<graph>/objects/<sha256>
+```
+
+The staged tree contains `cluster.json` plus one `nodes/<service>` directory
+for every data node. `cluster.json` records the graph, capture time, node
+inventory, raw PD health/members/Stores/partitions/graphs responses, the
+Server `/versions` response and Compose image references. It does not record
+the PD secret.
+
+The runner refuses to publish if any data node directory is missing or empty,
+if topology capture fails, or if any copy/repository step fails. It restarts a
+cluster it stopped. If repository publication succeeded but restart failed,
+the operation reports that the complete manifest exists and that the restart
+failed; it does not claim the capture was incomplete.
+
+Restore verifies the manifest and every object hash, materializes to staging
+and validates the metadata node set before stopping the cluster. It copies the
+current node directories to:
+
+```text
+<backup-dir>/hstore-poc-rollbacks/rollback-<backup-id>-<suffix>/
+```
+
+That rollback directory is retained after both successful and failed restores.
+If startup fails after replacement, the runner stops any partially started
+cluster, reverses the directory swaps and starts the original data again. A
+recovery failure is reported with the rollback path and must be handled by an
+operator.
+
+The public `hugegraph snapshot-backup`, `snapshot-restore` and `snapshot-list`
+commands are unchanged and still target the single-node RocksDB path.
+
+## Limits
+
+This is a cold-backup prototype, not an online feature. It does not support:
+
+- zero-downtime capture or restore;
+- HA, leader failover or multi-host fault injection;
+- partial backup of one graph in a shared cluster;
+- incremental restore chains, retention or garbage collection policy;
+- production auth, audit, performance or cross-version upgrades.
+
+The integration test also needs the local Compose images to be available. It
+does not emulate a distributed cluster with a single-node RocksDB server.

@@ -43,7 +43,10 @@ final component does not start with `snapshot_`, and refuses backup and
 restore paths that overlap the tools repository. Both checks guard against
 deleting live RocksDB files after a mistyped path.
 
-HStore, logical backup and cross-graph restore are out of scope.
+HStore, logical backup and cross-graph restore are out of scope for this
+command set. A separate test-scoped cold-backup proof of concept is described
+in [hstore-cold-snapshot-poc.md](hstore-cold-snapshot-poc.md); it does not add
+a public HStore snapshot CLI.
 
 ## Repository layout
 
