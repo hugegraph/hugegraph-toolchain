@@ -55,6 +55,8 @@ import org.junit.runners.Suite;
         org.apache.hugegraph.loader.flink.HugeGraphDeserializationTest.class,
         DataTypeUtilTest.class,
         LineParserTest.class,
+        CsvLineParserTest.class,
+        ElementBuilderTest.class,
         LoadMappingTest.class,
         SourceDiagnosticsTest.class,
         BatchInsertRetryTest.class,
