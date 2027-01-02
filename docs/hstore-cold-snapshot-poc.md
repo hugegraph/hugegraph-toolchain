@@ -182,11 +182,14 @@ restore cannot interleave with a stopped cluster.
 Restore verifies the manifest and every object hash, materializes to staging,
 validates the metadata node set, and prepares the replacement directories
 before stopping the cluster. On POSIX file systems it also applies the live
-node tree's owner, group and permissions to the replacement tree. The runner
-must therefore run as root or as the owner identity used by the HugeGraph
-containers (for the Compose topology, UID/GID `10001:10001`); if the ownership
-cannot be preserved, restore fails before entering the maintenance window.
-Non-POSIX file systems skip this ownership step.
+node tree's owner, group and permissions to the replacement tree. Paths that
+are absent from the live tree get the root ownership and non-executable,
+non-world-writable defaults. A live file removed by RocksDB background
+cleanup while restore is preparing is treated as absent rather than aborting
+the restore. The runner must therefore run as root or as the owner identity
+used by the HugeGraph containers (for the Compose topology, UID/GID
+`10001:10001`); if the ownership cannot be preserved, restore fails before
+entering the maintenance window. Non-POSIX file systems skip this step.
 
 After stopping all services, restore copies the current node directories to:
 

@@ -133,8 +133,10 @@ public class NodeDirectoryInstallerTest {
         this.write(live.resolve("nested"), "data.txt", "old-nested");
         this.write(staged, "value.txt", "new");
         this.write(staged.resolve("nested"), "data.txt", "new-nested");
+        this.write(staged, "new.txt", "new-only");
+        this.write(staged.resolve("new-dir"), "data.txt", "new-only-dir");
         Set<PosixFilePermission> rootPermissions =
-                PosixFilePermissions.fromString("rwxr-----");
+                PosixFilePermissions.fromString("rwxrwxrwx");
         Set<PosixFilePermission> nestedPermissions =
                 PosixFilePermissions.fromString("rwx--x---");
         Set<PosixFilePermission> filePermissions =
@@ -160,6 +162,16 @@ public class NodeDirectoryInstallerTest {
             Assert.assertEquals(filePermissions,
                                 Files.getPosixFilePermissions(
                                         live.resolve("value.txt")));
+            Assert.assertEquals(
+                    PosixFilePermissions.fromString("rw-r--r--"),
+                    Files.getPosixFilePermissions(live.resolve("new.txt")));
+            Assert.assertEquals(
+                    PosixFilePermissions.fromString("rwxr-xr-x"),
+                    Files.getPosixFilePermissions(live.resolve("new-dir")));
+            Assert.assertEquals(
+                    PosixFilePermissions.fromString("rw-r--r--"),
+                    Files.getPosixFilePermissions(
+                            live.resolve("new-dir/data.txt")));
             Assert.assertEquals(owner, Files.getOwner(live));
             Assert.assertEquals(group, Files.readAttributes(
                     live, PosixFileAttributes.class).group());

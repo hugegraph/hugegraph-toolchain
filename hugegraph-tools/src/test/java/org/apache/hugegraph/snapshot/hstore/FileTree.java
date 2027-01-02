@@ -20,6 +20,7 @@ package org.apache.hugegraph.snapshot.hstore;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -155,19 +156,23 @@ final class FileTree {
                             live : live.resolve(relative.toString());
             PosixFileAttributes desired = root;
             boolean matchedLive = relative.toString().isEmpty();
-            if (!relative.toString().isEmpty() &&
-                Files.exists(livePath, LinkOption.NOFOLLOW_LINKS)) {
-                BasicFileAttributes liveAttrs = Files.readAttributes(
-                        livePath, BasicFileAttributes.class,
-                        LinkOption.NOFOLLOW_LINKS);
-                if (!liveAttrs.isSymbolicLink() &&
-                    liveAttrs.isDirectory() == targetAttrs.isDirectory() &&
-                    liveAttrs.isRegularFile() ==
-                    targetAttrs.isRegularFile()) {
-                    desired = Files.readAttributes(
+            if (!relative.toString().isEmpty()) {
+                try {
+                    PosixFileAttributes liveAttrs = Files.readAttributes(
                             livePath, PosixFileAttributes.class,
                             LinkOption.NOFOLLOW_LINKS);
-                    matchedLive = true;
+                    if (!liveAttrs.isSymbolicLink() &&
+                        liveAttrs.isDirectory() ==
+                        targetAttrs.isDirectory() &&
+                        liveAttrs.isRegularFile() ==
+                        targetAttrs.isRegularFile()) {
+                        desired = liveAttrs;
+                        matchedLive = true;
+                    }
+                } catch (NoSuchFileException e) {
+                    // RocksDB background cleanup can remove a file while the
+                    // cluster is still running. Treat it as a path that is
+                    // absent from the current live tree.
                 }
             }
             PosixFileAttributeView targetView = Files.getFileAttributeView(
@@ -181,19 +186,36 @@ final class FileTree {
             targetView.setGroup(desired.group());
             Set<PosixFilePermission> permissions =
                     EnumSet.noneOf(PosixFilePermission.class);
-            permissions.addAll(desired.permissions());
-            if (!matchedLive) {
-                if (targetAttrs.isDirectory()) {
-                    permissions.add(PosixFilePermission.OWNER_READ);
-                    permissions.add(PosixFilePermission.OWNER_WRITE);
-                    permissions.add(PosixFilePermission.OWNER_EXECUTE);
-                } else {
-                    permissions.add(PosixFilePermission.OWNER_READ);
-                    permissions.add(PosixFilePermission.OWNER_WRITE);
-                }
+            if (matchedLive) {
+                permissions.addAll(desired.permissions());
+            } else {
+                permissions.addAll(permissionsForNewPath(
+                        desired.permissions(), targetAttrs.isDirectory()));
             }
             targetView.setPermissions(permissions);
         }
+    }
+
+    private static Set<PosixFilePermission> permissionsForNewPath(
+            Set<PosixFilePermission> directoryPermissions,
+            boolean directory) {
+        Set<PosixFilePermission> permissions =
+                EnumSet.noneOf(PosixFilePermission.class);
+        permissions.addAll(directoryPermissions);
+        permissions.remove(PosixFilePermission.GROUP_WRITE);
+        permissions.remove(PosixFilePermission.OTHERS_WRITE);
+        if (directory) {
+            permissions.add(PosixFilePermission.OWNER_READ);
+            permissions.add(PosixFilePermission.OWNER_WRITE);
+            permissions.add(PosixFilePermission.OWNER_EXECUTE);
+        } else {
+            permissions.remove(PosixFilePermission.OWNER_EXECUTE);
+            permissions.remove(PosixFilePermission.GROUP_EXECUTE);
+            permissions.remove(PosixFilePermission.OTHERS_EXECUTE);
+            permissions.add(PosixFilePermission.OWNER_READ);
+            permissions.add(PosixFilePermission.OWNER_WRITE);
+        }
+        return permissions;
     }
 
     static void deleteRecursively(Path root) throws IOException {
