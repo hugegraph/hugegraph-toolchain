@@ -64,6 +64,7 @@ import org.apache.hugegraph.loader.constant.ElemType;
 import org.apache.hugegraph.loader.exception.InitException;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.exception.ReadException;
+import org.apache.hugegraph.loader.executor.DirectWriter;
 import org.apache.hugegraph.loader.executor.GroovyExecutor;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
@@ -173,6 +174,9 @@ public final class HugeGraphLoader {
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
         validateReplayOptions(options);
+        if (options.direct || options.directFastPath || options.directSrcCache) {
+            DirectWriter.validate(options, mapping.structs());
+        }
         for (ShortIdConfig config : options.shorterIDConfigs) {
             DataType type = config.getIdFieldType();
             if (type == DataType.BOOLEAN || type == DataType.BLOB || type == DataType.DATE) {
@@ -282,7 +286,15 @@ public final class HugeGraphLoader {
                 this.clearAllDataIfNeeded();
             }
             this.prepareSchema();
-            this.loadInputs();
+            if (this.options.direct || this.options.directFastPath || this.options.directSrcCache) {
+                this.context.openDirectWriter(this.mapping.structs());
+                LOG.info("Writing batches directly to HStore");
+            }
+            if (this.options.directFastPath) {
+                this.loadDirectFast();
+            } else {
+                this.loadInputs();
+            }
             // Print load summary
             Printer.printSummary(this.context);
         } catch (Throwable t) {
@@ -717,6 +729,22 @@ public final class HugeGraphLoader {
         return !struct.skip() && struct.input() instanceof FileSource source &&
                source.type() == SourceType.FILE && source.format() == FileFormat.CSV &&
                source.compression() == Compression.NONE && source.splitCount() <= 1;
+    }
+
+    private void loadDirectFast() {
+        Printer.printRealtimeProgress(this.context);
+        LoadSummary summary = this.context.summary();
+        summary.initMetrics(this.mapping);
+        summary.startTotalTimer();
+        try {
+            DirectWriter.loadFast(this.context.directWriter(), this.context, this.mapping.structs());
+            this.context.throwIfFailed();
+        } finally {
+            summary.calculateTotalTime(ElemType.VERTEX);
+            summary.calculateTotalTime(ElemType.EDGE);
+            summary.stopTotalTimer();
+        }
+        Printer.printFinalProgress(this.context);
     }
 
     private void loadInputs() {

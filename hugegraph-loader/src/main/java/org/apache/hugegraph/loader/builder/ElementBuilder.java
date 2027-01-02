@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharsetEncoder;
 import java.nio.charset.CoderResult;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -57,6 +58,10 @@ import org.apache.hugegraph.structure.schema.VertexLabel;
 import com.google.common.collect.ImmutableList;
 
 public abstract class ElementBuilder<GE extends GraphElement> {
+
+    private static final boolean UTF8_CHARSET = StandardCharsets.UTF_8.equals(Constants.CHARSET);
+    private static final String ID_LIMIT_ERROR_MSG =
+            "The vertex id length exceeds limit %s : '%s'";
 
     private final InputStruct struct;
     private final SchemaCache schema;
@@ -372,13 +377,54 @@ public abstract class ElementBuilder<GE extends GraphElement> {
     }
 
     private void checkVertexIdLength(String id) {
+        if (UTF8_CHARSET) {
+            int len = id.length();
+            if (len > Constants.VERTEX_ID_LIMIT) {
+                E.checkArgument(false, ID_LIMIT_ERROR_MSG, Constants.VERTEX_ID_LIMIT, id);
+            }
+            int bytes = utf8ByteLength(id, len);
+            if (bytes >= 0) {
+                E.checkArgument(bytes <= Constants.VERTEX_ID_LIMIT,
+                                ID_LIMIT_ERROR_MSG, Constants.VERTEX_ID_LIMIT, id);
+                return;
+            }
+        }
         this.encoder.reset();
         this.buffer.clear();
         CoderResult r = this.encoder.encode(CharBuffer.wrap(id.toCharArray()),
                                             this.buffer, true);
-        E.checkArgument(r.isUnderflow(),
-                        "The vertex id length exceeds limit %s : '%s'",
+        E.checkArgument(r.isUnderflow(), ID_LIMIT_ERROR_MSG,
                         Constants.VERTEX_ID_LIMIT, id);
+    }
+
+    /**
+     * Counts UTF-8 bytes up to {@link Constants#VERTEX_ID_LIMIT} without allocating.
+     * Returns -1 on unpaired surrogates so the caller falls back to CharsetEncoder.
+     */
+    private static int utf8ByteLength(String id, int len) {
+        int bytes = 0;
+        for (int i = 0; i < len; i++) {
+            char c = id.charAt(i);
+            if (c < 0x80) {
+                bytes++;
+            } else if (c < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= len || !Character.isLowSurrogate(id.charAt(i + 1))) {
+                    return -1;
+                }
+                i++;
+                bytes += 4;
+            } else if (Character.isLowSurrogate(c)) {
+                return -1;
+            } else {
+                bytes += 3;
+            }
+            if (bytes > Constants.VERTEX_ID_LIMIT) {
+                return bytes;
+            }
+        }
+        return bytes;
     }
 
     private boolean isEmptyPkValue(Object pkValue) {
