@@ -168,14 +168,15 @@ public class SnapshotRestoreManager extends SnapshotCommandManager {
         } catch (Exception e) {
             RuntimeException failure =
                     snapshotRequestFailure("create", e);
-            throw new ToolsException(
+            String message = String.format(
                     "Restore aborted before snapshot_resume: could not " +
                     "confirm that --snapshot-dir '%s' is the Server's " +
                     "actual checkpoint directory. The Server refused to " +
                     "create the verification checkpoint, possibly because " +
                     "its real directory already contains a stale snapshot. " +
                     "No graph data was replaced. Cause: %s",
-                    failure, snapshotDir, failure.getMessage());
+                    snapshotDir, failure.getMessage());
+            throw new ToolsException(message, failure);
         }
         if (!Files.isDirectory(snapshotDir, LinkOption.NOFOLLOW_LINKS)) {
             throw new ToolsException(

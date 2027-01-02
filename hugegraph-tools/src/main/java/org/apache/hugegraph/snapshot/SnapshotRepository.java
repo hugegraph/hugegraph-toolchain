@@ -283,6 +283,24 @@ public class SnapshotRepository implements AutoCloseable {
 
     public List<SnapshotManifest> listManifests() throws IOException {
         List<SnapshotManifest> result = new ArrayList<>();
+        for (long version : this.listManifestVersions()) {
+            try {
+                result.add(this.readManifestFile(
+                        this.manifestPath(version), version));
+            } catch (NoSuchFileException e) {
+                // A concurrent prune may have removed it after listing.
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Enumerate canonical manifest versions without parsing their contents.
+     * This lets an integrity inspection report one damaged manifest and
+     * continue checking the remaining versions.
+     */
+    public List<Long> listManifestVersions() throws IOException {
+        List<Long> versions = new ArrayList<>();
         this.validateExistingRepositoryDirectory(this.root);
         if (Files.isSymbolicLink(this.manifests)) {
             throw new IOException(
@@ -290,7 +308,7 @@ public class SnapshotRepository implements AutoCloseable {
                     this.manifests);
         }
         if (!Files.isDirectory(this.manifests, LinkOption.NOFOLLOW_LINKS)) {
-            return result;
+            return versions;
         }
         List<Path> files;
         try (Stream<Path> stream = Files.list(this.manifests)) {
@@ -323,15 +341,10 @@ public class SnapshotRepository implements AutoCloseable {
                         "Snapshot manifest name '%s' is not canonical " +
                         "(expected '%s')", name, canonical));
             }
-            try {
-                result.add(this.readManifestFile(file, version));
-            } catch (NoSuchFileException e) {
-                // A concurrent prune won the race after the exists check.
-                continue;
-            }
+            versions.add(version);
         }
-        result.sort(Comparator.comparingLong(SnapshotManifest::getVersion));
-        return result;
+        versions.sort(Comparator.naturalOrder());
+        return versions;
     }
 
     public SnapshotManifest readManifest(long version) throws IOException {
@@ -855,15 +868,11 @@ public class SnapshotRepository implements AutoCloseable {
     }
 
     public boolean verify(SnapshotManifest manifest) throws IOException {
-        this.validateManifest(manifest);
+        this.validateMetadata(manifest);
         for (SnapshotFileEntry entry : manifest.getFiles()) {
             this.verifyObject(entry);
         }
         return true;
-    }
-
-    public void validateManifest(SnapshotManifest manifest) throws IOException {
-        this.validateMetadata(manifest);
     }
 
     public void verifyObject(SnapshotFileEntry entry) throws IOException {

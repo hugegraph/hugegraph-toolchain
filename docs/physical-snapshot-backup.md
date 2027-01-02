@@ -433,8 +433,8 @@ tuples, not only counts, and checks that every edge endpoint still exists. It:
 4. Restored version 2 by `--backup-id` and verified the exact second state.
 
 The client tests cover snapshot endpoint/status validation. The 22 client and
-45 tools unit tests pass with zero Checkstyle violations (the CLI 5, manager
-lifecycle 16, filesystem lock 2 and repository tests 22). On Windows two
+46 tools unit tests pass with zero Checkstyle violations (the CLI 5, manager
+lifecycle 17, filesystem lock 2 and repository tests 22). On Windows two
 repository cases are skipped because the filesystem does not expose `fileKey`
 or symbolic links; the repository suite was rerun on Linux with 22/22
 passing, including the trusted-SST fast path.

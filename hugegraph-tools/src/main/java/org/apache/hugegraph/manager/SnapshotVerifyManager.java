@@ -19,6 +19,7 @@ package org.apache.hugegraph.manager;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,13 +51,36 @@ public final class SnapshotVerifyManager {
         try (SnapshotRepository repository = new SnapshotRepository(
                 repositoryDirectory, graph)) {
             repository.lock();
-            List<SnapshotManifest> manifests;
-            if (command.version() != null || command.backupId() != null) {
-                manifests = List.of(repository.select(command.version(),
-                                                      command.backupId()));
+            List<Long> versions;
+            if (command.backupId() != null) {
+                Long matched = null;
+                int unreadable = 0;
+                for (long candidate : repository.listManifestVersions()) {
+                    try {
+                        SnapshotManifest manifest =
+                                repository.readManifest(candidate);
+                        if (command.backupId().equals(
+                                manifest.getBackupId())) {
+                            matched = candidate;
+                            break;
+                        }
+                    } catch (IOException e) {
+                        unreadable++;
+                    }
+                }
+                if (matched == null) {
+                    throw new ToolsException(
+                            "Snapshot backup id '%s' does not exist for " +
+                            "graph '%s' or its manifest is unreadable " +
+                            "(%s unreadable manifest(s))",
+                            command.backupId(), graph, unreadable);
+                }
+                versions = List.of(matched);
+            } else if (command.version() != null) {
+                versions = List.of(command.version());
             } else {
-                manifests = repository.listManifests();
-                if (manifests.isEmpty()) {
+                versions = repository.listManifestVersions();
+                if (versions.isEmpty()) {
                     throw new ToolsException(
                             "No snapshots found for graph '%s' in %s",
                             graph, repositoryDirectory);
@@ -64,15 +88,18 @@ public final class SnapshotVerifyManager {
             }
 
             Map<String, SnapshotFileEntry> objects = new LinkedHashMap<>();
+            Map<Long, SnapshotManifest> readable = new LinkedHashMap<>();
             Map<Long, String> metadataFailures = new LinkedHashMap<>();
-            for (SnapshotManifest manifest : manifests) {
+            for (long version : versions) {
                 try {
-                    repository.validateManifest(manifest);
+                    SnapshotManifest manifest =
+                            repository.readManifest(version);
+                    readable.put(version, manifest);
                 } catch (IOException e) {
-                    metadataFailures.put(manifest.getVersion(),
-                                         e.getMessage());
+                    metadataFailures.put(version, e.getMessage());
                     continue;
                 }
+                SnapshotManifest manifest = readable.get(version);
                 for (SnapshotFileEntry entry : manifest.getFiles()) {
                     String key = entry.getSha256() + ":" + entry.getSize();
                     objects.putIfAbsent(key, entry);
@@ -90,17 +117,23 @@ public final class SnapshotVerifyManager {
             }
 
             int failedVersions = 0;
-            for (SnapshotManifest manifest : manifests) {
-                String metadataFailure = metadataFailures.get(
-                        manifest.getVersion());
-                boolean failed = metadataFailure != null;
-                if (!failed) {
-                    for (SnapshotFileEntry entry : manifest.getFiles()) {
-                        String key = entry.getSha256() + ":" + entry.getSize();
-                        if (objectFailures.containsKey(key)) {
-                            failed = true;
-                            break;
-                        }
+            for (long version : versions) {
+                SnapshotManifest manifest = readable.get(version);
+                String metadataFailure = metadataFailures.get(version);
+                if (manifest == null) {
+                    Printer.print(
+                            "  version=%s id=unreadable files=? status=FAILED",
+                            version);
+                    Printer.print("    metadata: %s", metadataFailure);
+                    failedVersions++;
+                    continue;
+                }
+                boolean failed = false;
+                for (SnapshotFileEntry entry : manifest.getFiles()) {
+                    String key = entry.getSha256() + ":" + entry.getSize();
+                    if (objectFailures.containsKey(key)) {
+                        failed = true;
+                        break;
                     }
                 }
                 Printer.print("  version=%s id=%s files=%s status=%s",
@@ -108,9 +141,6 @@ public final class SnapshotVerifyManager {
                               manifest.getBackupId(),
                               manifest.getFileCount(),
                               failed ? "FAILED" : "ok");
-                if (metadataFailure != null) {
-                    Printer.print("    metadata: %s", metadataFailure);
-                }
                 if (failed) {
                     failedVersions++;
                 }
@@ -131,8 +161,8 @@ public final class SnapshotVerifyManager {
             }
             Printer.print("Verified %s snapshot version(s) and %s unique " +
                           "object(s) for graph '%s'",
-                          manifests.size(), objects.size(), graph);
-            return manifests;
+                          versions.size(), objects.size(), graph);
+            return new ArrayList<>(readable.values());
         } catch (IOException e) {
             throw new ToolsException(
                     "Failed to verify snapshots for graph '%s': %s",

@@ -446,6 +446,10 @@ public class SnapshotManagerTest {
                               failure.getMessage());
         Assert.assertContains("No graph data was replaced",
                               failure.getMessage());
+        Assert.assertContains("--snapshot-dir '" + requested + "'",
+                              failure.getMessage());
+        Assert.assertContains("Cause: snapshot path already exists",
+                              failure.getMessage());
         Assert.assertFalse(Files.exists(requested));
         Assert.assertArrayEquals(
                 "old-server-checkpoint".getBytes(StandardCharsets.UTF_8),
@@ -534,6 +538,54 @@ public class SnapshotManagerTest {
                         GRAPH, one.subCommand("snapshot-verify")));
         Assert.assertContains("failed for 1 version",
                               oneFailure.getMessage());
+    }
+
+    @Test
+    public void testVerifyContinuesAfterUnreadableManifest()
+                                                             throws Exception {
+        Path backupDir = this.temporary.newFolder("backup-manifest")
+                                        .toPath();
+        Path source = this.temporary.newFolder("source-manifest").toPath();
+        Files.createDirectories(source.resolve("g"));
+        Files.write(source.resolve("g/CURRENT"),
+                    "MANIFEST-000001\n".getBytes(StandardCharsets.UTF_8));
+        SnapshotFileEntry oldSst;
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backupDir, GRAPH)) {
+            repository.lock();
+            Files.write(source.resolve("g/000001.sst"),
+                        "old".getBytes(StandardCharsets.UTF_8));
+            SnapshotManifest first = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0,
+                    Clock.systemUTC());
+            oldSst = first.getFiles().stream()
+                    .filter(entry -> entry.getPath()
+                                          .equals("g/000001.sst"))
+                    .findFirst().orElseThrow();
+            Files.write(source.resolve("g/000001.sst"),
+                        "new".getBytes(StandardCharsets.UTF_8));
+            repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0,
+                    Clock.systemUTC());
+        }
+
+        String firstSha = oldSst.getSha256();
+        Path object = backupDir.resolve(GRAPH).resolve("objects")
+                               .resolve(firstSha);
+        Files.write(object, new byte[(int) Files.size(object)]);
+        Files.write(backupDir.resolve(GRAPH).resolve("manifests")
+                             .resolve("00000002.json"),
+                    "{broken".getBytes(StandardCharsets.UTF_8));
+
+        HugeGraphCommand command = new HugeGraphCommand();
+        command.jcommander().parse(
+                "snapshot-verify", "--directory", backupDir.toString());
+        ToolsException failure = (ToolsException) Assert.assertThrows(
+                ToolsException.class,
+                () -> SnapshotVerifyManager.verify(
+                        GRAPH, command.subCommand("snapshot-verify")));
+        Assert.assertContains("failed for 2 version(s) and 1 unique object",
+                              failure.getMessage());
     }
 
     private void writeBackup(Path backupDir) throws Exception {
