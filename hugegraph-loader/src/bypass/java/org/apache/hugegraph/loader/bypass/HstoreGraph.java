@@ -40,6 +40,19 @@ import org.apache.hugegraph.store.client.HgStoreNodePartitionerImpl;
 /** One Store transaction per Loader batch, with a separate session per worker. */
 public final class HstoreGraph implements DirectWriter {
 
+    interface BatchWorker extends HstoreBatchWriter.Sink, AutoCloseable {
+
+        @Override
+        boolean put(String table, HgOwnerKey key, int code, byte[] value);
+
+        void commit();
+
+        void rollback(Throwable failure);
+
+        @Override
+        void close();
+    }
+
     private final HstoreBatchWriter writer;
     private final int[] routes = new int[PartitionUtils.MAX_VALUE];
     private final ThreadLocal<Worker> workers;
@@ -93,16 +106,23 @@ public final class HstoreGraph implements DirectWriter {
                 if (node == null) {
                     node = manager.addNode(name, provider.apply(name, leader));
                 }
-                if (!nodes.contains(node)) {
+                int nodeIndex = nodes.indexOf(node);
+                if (nodeIndex < 0) {
+                    nodeIndex = nodes.size();
                     nodes.add(node);
                 }
-                Arrays.fill(this.routes, start, end, nodes.indexOf(node));
+                Arrays.fill(this.routes, start, end, nodeIndex);
                 start = end;
             }
             return nodes;
         } catch (PDException e) {
             throw new LoadException("Failed to resolve HStore partitions", e);
         }
+    }
+
+    /** Returns the calling thread's worker; must be used and closed on the same thread. */
+    BatchWorker openBatchWorker() {
+        return this.workers.get();
     }
 
     @Override
@@ -117,16 +137,7 @@ public final class HstoreGraph implements DirectWriter {
             this.writer.write(worker, batch, vertices);
             worker.commit();
         } catch (RuntimeException | Error failure) {
-            for (HgStoreSession session : worker.sessions) {
-                try {
-                    if (session.isTx()) {
-                        session.rollback();
-                    }
-                } catch (RuntimeException | Error rollback) {
-                    failure.addSuppressed(rollback);
-                }
-            }
-            this.workers.remove();
+            worker.rollback(failure);
             throw failure;
         }
     }
@@ -136,7 +147,7 @@ public final class HstoreGraph implements DirectWriter {
         this.workers.remove();
     }
 
-    private final class Worker implements HstoreBatchWriter.Sink {
+    private final class Worker implements BatchWorker {
 
         private final HgStoreSession[] sessions;
 
@@ -145,8 +156,7 @@ public final class HstoreGraph implements DirectWriter {
         }
 
         @Override
-        public boolean put(String table, HgOwnerKey key, byte[] value) {
-            int code = PartitionUtils.calcHashcode(key.getOwner());
+        public boolean put(String table, HgOwnerKey key, int code, byte[] value) {
             HgStoreSession session = this.sessions[routes[code]];
             if (!session.isTx()) {
                 session.beginTx();
@@ -154,7 +164,8 @@ public final class HstoreGraph implements DirectWriter {
             return session.put(table, key.setKeyCode(code), value);
         }
 
-        void commit() {
+        @Override
+        public void commit() {
             if (this.sessions.length == 1) {
                 if (this.sessions[0].isTx()) {
                     this.sessions[0].commit();
@@ -177,5 +188,47 @@ public final class HstoreGraph implements DirectWriter {
                 throw error;
             }
         }
+
+        @Override
+        public void rollback(Throwable failure) {
+            Throwable first = rollbackSessions(failure);
+            if (failure == null && first != null) {
+                rethrow(first);
+            }
+        }
+
+        @Override
+        public void close() {
+            this.rollback(null);
+        }
+
+        private Throwable rollbackSessions(Throwable failure) {
+            Throwable first = failure;
+            try {
+                for (HgStoreSession session : this.sessions) {
+                    try {
+                        if (session.isTx()) {
+                            session.rollback();
+                        }
+                    } catch (RuntimeException | Error rollback) {
+                        if (first == null) {
+                            first = rollback;
+                        } else {
+                            first.addSuppressed(rollback);
+                        }
+                    }
+                }
+            } finally {
+                HstoreGraph.this.workers.remove();
+            }
+            return first;
+        }
+    }
+
+    private static void rethrow(Throwable failure) {
+        if (failure instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        throw (Error) failure;
     }
 }
