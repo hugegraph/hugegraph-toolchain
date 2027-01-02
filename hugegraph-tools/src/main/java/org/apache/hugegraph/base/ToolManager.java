@@ -36,6 +36,11 @@ public class ToolManager {
         this.type = type;
     }
 
+    protected ToolManager(ToolClient client, String type) {
+        this.client = client;
+        this.type = type;
+    }
+
     protected String type() {
         return this.type;
     }
