@@ -20,6 +20,8 @@ package org.apache.hugegraph.loader.bypass;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
@@ -31,6 +33,12 @@ import org.apache.hugegraph.id.Id;
 import org.apache.hugegraph.id.IdGenerator;
 import org.apache.hugegraph.loader.builder.Record;
 import org.apache.hugegraph.loader.builder.SchemaCache;
+import org.apache.hugegraph.loader.executor.DirectWriter;
+import org.apache.hugegraph.loader.executor.LoadContext;
+import org.apache.hugegraph.loader.executor.LoadOptions;
+import org.apache.hugegraph.loader.mapping.InputStruct;
+import org.apache.hugegraph.loader.mapping.VertexMapping;
+import org.apache.hugegraph.loader.task.InsertTask;
 import org.apache.hugegraph.serializer.BinaryElementSerializer;
 import org.apache.hugegraph.serializer.BytesBuffer;
 import org.apache.hugegraph.store.HgOwnerKey;
@@ -69,6 +77,45 @@ public class HstoreBatchWriterTest {
             this.values.add(call.getArgument(2));
             return true;
         });
+    }
+
+    @Test
+    public void testDirectTaskSendsOriginalBatchWithoutRest() {
+        LoadOptions options = new LoadOptions();
+        options.direct = true;
+        options.pdPeers = "127.0.0.1:8686";
+        Assert.assertEquals(HstoreGraph.class, DirectWriter.validate(options, List.of()).getDeclaringClass());
+
+        LoadContext context = mock(LoadContext.class);
+        DirectWriter direct = mock(DirectWriter.class);
+        when(context.options()).thenReturn(options);
+        when(context.directWriter()).thenReturn(direct);
+        List<Record> records = List.of(new Record("42", new Vertex("person")));
+        new InsertTask(context, InputStruct.EMPTY, new VertexMapping("id", false), records) {
+            @Override
+            public void execute() {
+                this.insertBatch(this.batch, false);
+            }
+        }.execute();
+        verify(direct).write(records, true);
+        verify(context, never()).client();
+    }
+
+    @Test
+    public void testPendingKeysSurviveBufferReuse() {
+        Vertex first = new Vertex("account");
+        first.id("x".repeat(63));
+        Vertex second = new Vertex("account");
+        second.id("y".repeat(160));
+        Vertex last = new Vertex("account");
+        last.id("z");
+        this.writer.write(this.session::put, List.of(new Record("", first), new Record("", second),
+                                                     new Record("", last)), true);
+        Assert.assertEquals(3, this.keys.size());
+        for (int i = 0; i < 3; i++) {
+            Object expected = List.of(first, second, last).get(i).id();
+            Assert.assertEquals(expected, BytesBuffer.wrap(this.keys.get(i).getKey()).readId().asObject());
+        }
     }
 
     @Test
