@@ -64,6 +64,7 @@ import org.apache.hugegraph.loader.constant.ElemType;
 import org.apache.hugegraph.loader.exception.InitException;
 import org.apache.hugegraph.loader.exception.LoadException;
 import org.apache.hugegraph.loader.exception.ReadException;
+import org.apache.hugegraph.loader.executor.DirectWriter;
 import org.apache.hugegraph.loader.executor.GroovyExecutor;
 import org.apache.hugegraph.loader.executor.LoadContext;
 import org.apache.hugegraph.loader.executor.LoadOptions;
@@ -173,6 +174,9 @@ public final class HugeGraphLoader {
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
         validateReplayOptions(options);
+        if (options.direct) {
+            DirectWriter.validate(options, mapping.structs());
+        }
         for (ShortIdConfig config : options.shorterIDConfigs) {
             DataType type = config.getIdFieldType();
             if (type == DataType.BOOLEAN || type == DataType.BLOB || type == DataType.DATE) {
@@ -282,6 +286,10 @@ public final class HugeGraphLoader {
                 this.clearAllDataIfNeeded();
             }
             this.prepareSchema();
+            if (this.options.direct) {
+                this.context.openDirectWriter(this.mapping.structs());
+                LOG.info("Writing batches directly to HStore");
+            }
             this.loadInputs();
             // Print load summary
             Printer.printSummary(this.context);

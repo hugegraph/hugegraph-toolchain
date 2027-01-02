@@ -80,8 +80,8 @@ public final class LoadContext implements Cloneable {
     private volatile Map<String, InputStruct> completedReplays = Map.of();
 
     private final HugeClient client;
-    // Non-direct mode client
     private final HugeClient indirectClient;
+    private DirectWriter directWriter;
     private final SchemaCache schemaCache;
     private final ElementParseGroup parseGroup;
     private volatile Map<String, Set<Object>> prefilteredVertexIds = new ConcurrentHashMap<>();
@@ -100,7 +100,6 @@ public final class LoadContext implements Cloneable {
                                Objects.requireNonNull(schemaCache, "schemaCache"));
     }
 
-    @SneakyThrows
     private LoadContext(LoadOptions options, SchemaCache schemaCache) {
         this.timestamp = DateUtil.now("yyyyMMdd-HHmmss");
         this.closed = false;
@@ -112,14 +111,7 @@ public final class LoadContext implements Cloneable {
         this.newProgress = new LoadProgress();
         this.loggers = new ConcurrentHashMap<>();
         this.client = schemaCache == null ? HugeClientHolder.create(options) : null;
-        if (this.client != null && this.options.direct) {
-            // options implements ShallowClone
-            LoadOptions indirectOptions = (LoadOptions) options.clone();
-            indirectOptions.direct = false;
-            this.indirectClient = HugeClientHolder.create(indirectOptions);
-        } else {
-            this.indirectClient = this.client;
-        }
+        this.indirectClient = this.client;
         this.schemaCache = schemaCache == null ? new SchemaCache(this.client) : schemaCache;
         this.parseGroup = ElementParseGroup.create(options, this.schemaCache);
     }
@@ -258,6 +250,23 @@ public final class LoadContext implements Cloneable {
 
     public HugeClient indirectClient() {
         return this.indirectClient;
+    }
+
+    public DirectWriter directWriter() {
+        return this.directWriter;
+    }
+
+    public void openDirectWriter(List<InputStruct> structs) {
+        this.directWriter = DirectWriter.open(DirectWriter.validate(this.options, structs),
+                                              this.options, this.schemaCache);
+        for (InputStruct struct : structs) {
+            if (!struct.skip()) {
+                struct.vertices().stream().filter(m -> !m.skip())
+                      .forEach(m -> this.directWriter.validate(m.label(), true));
+                struct.edges().stream().filter(m -> !m.skip())
+                      .forEach(m -> this.directWriter.validate(m.label(), false));
+            }
+        }
     }
 
     public ElementParseGroup filterGroup() {
@@ -415,7 +424,7 @@ public final class LoadContext implements Cloneable {
             return;
         }
         try (HugeClient secondary = this.indirectClient != this.client ? this.indirectClient : null;
-             HugeClient primary = this.client) {
+             HugeClient primary = this.client; DirectWriter writer = this.directWriter) {
             this.closeFailureLoggers();
 
             this.throwIfFailed();

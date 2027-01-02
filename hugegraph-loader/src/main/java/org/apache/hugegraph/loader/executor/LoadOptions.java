@@ -76,7 +76,7 @@ public final class LoadOptions implements Cloneable {
     public String metaEndPoints;
 
     @Parameter(names = {"--direct"}, required = false, arity = 1,
-            description = "Whether connect to HStore directly.")
+            description = "Write benchmark batches to HStore with --pd-peers (requires -Pbypass).")
     public boolean direct = false;
 
     @Parameter(names = {"--route-type"}, required = false, arity = 1,

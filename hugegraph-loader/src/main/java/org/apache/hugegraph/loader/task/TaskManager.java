@@ -273,7 +273,7 @@ public final class TaskManager {
             try {
                 if (e != null) {
                     if (this.context.cancelled() || e instanceof CancellationException ||
-                        e instanceof InsertTask.SumUpdateException) {
+                        this.options.direct || e instanceof InsertTask.SumUpdateException) {
                         this.context.failLoading(e);
                     } else if (this.options.batchFailureFallback) {
                         LOG.warn("Batch insert {} error, try single insert", mapping.type(), e);

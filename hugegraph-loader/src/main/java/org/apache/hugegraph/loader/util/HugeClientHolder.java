@@ -112,18 +112,8 @@ public final class HugeClientHolder {
      */
     public static HugeClient create(LoadOptions options, boolean useDirect) {
 
-        // if (useDirect && options.direct) {
-        //     HugeClientBuilder builder = HugeClient.builder(options.pdPeers,
-        //                                                    options.graphSpace,
-        //                                                    options.graph);
-
-        //     // use FakeHugeClient to connect to pd-store directly.
-        //     LOG.info("create FakeHugeClient with pd address {}",
-        //              options.pdPeers);
-        //     return FakeHugeClient.getInstance(builder, options);
-        // }
-
-        if (StringUtils.isNotEmpty(options.pdPeers)) {
+        // Direct batches use PD separately. Keep the explicit REST endpoint for schema and loading ownership.
+        if (!(useDirect && options.direct) && StringUtils.isNotEmpty(options.pdPeers)) {
             pickHostFromMeta(options);
         }
         boolean useHttps = options.protocol != null &&

@@ -131,6 +131,10 @@ public abstract class InsertTask implements Runnable {
 
     @SuppressWarnings("unchecked")
     protected void insertBatch(List<Record> batch, boolean checkVertex) {
+        if (this.options().direct) {
+            this.context.directWriter().write(batch, this.type().isVertex());
+            return;
+        }
         HugeClient client = this.context.client();
         List<GraphElement> elements = new ArrayList<>(batch.size());
         batch.forEach(r -> elements.add(r.element()));
