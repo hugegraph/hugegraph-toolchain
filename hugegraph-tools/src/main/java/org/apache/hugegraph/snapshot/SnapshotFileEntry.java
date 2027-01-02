@@ -28,17 +28,25 @@ public class SnapshotFileEntry {
     private String sha256;
     private long lastModifiedNanos;
     private String fileKey;
+    private String immutableIdentity;
 
     public SnapshotFileEntry() {
     }
 
     public SnapshotFileEntry(String path, long size, String sha256,
                              long lastModifiedNanos, String fileKey) {
+        this(path, size, sha256, lastModifiedNanos, fileKey, null);
+    }
+
+    public SnapshotFileEntry(String path, long size, String sha256,
+                             long lastModifiedNanos, String fileKey,
+                             String immutableIdentity) {
         this.path = path;
         this.size = size;
         this.sha256 = sha256;
         this.lastModifiedNanos = lastModifiedNanos;
         this.fileKey = fileKey;
+        this.immutableIdentity = immutableIdentity;
     }
 
     public String getPath() {
@@ -79,5 +87,19 @@ public class SnapshotFileEntry {
 
     public void setFileKey(String fileKey) {
         this.fileKey = fileKey;
+    }
+
+    /**
+     * A source-provided identity for files that are immutable for the
+     * lifetime of their producer, or {@code null} when this file must be
+     * read again. Only SST files with a resolvable RocksDB identity and a
+     * stable filesystem key currently receive this value.
+     */
+    public String getImmutableIdentity() {
+        return this.immutableIdentity;
+    }
+
+    public void setImmutableIdentity(String immutableIdentity) {
+        this.immutableIdentity = immutableIdentity;
     }
 }

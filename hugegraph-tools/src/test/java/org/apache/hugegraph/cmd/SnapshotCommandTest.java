@@ -86,6 +86,27 @@ public class SnapshotCommandTest {
     }
 
     @Test
+    public void testSnapshotVerifySelectors() {
+        HugeGraphCommand all = new HugeGraphCommand();
+        all.jcommander().parse(
+                "snapshot-verify", "-d", "backups");
+        SubCommands.SnapshotVerify allVerify =
+                all.subCommand("snapshot-verify");
+        Assert.assertEquals("backups", allVerify.directory());
+        Assert.assertNull(allVerify.version());
+        Assert.assertNull(allVerify.backupId());
+
+        HugeGraphCommand selected = new HugeGraphCommand();
+        selected.jcommander().parse(
+                "snapshot-verify", "-d", "backups",
+                "--backup-id", "00000001-20261231T040000Z");
+        SubCommands.SnapshotVerify selectedVerify =
+                selected.subCommand("snapshot-verify");
+        Assert.assertEquals("00000001-20261231T040000Z",
+                            selectedVerify.backupId());
+    }
+
+    @Test
     public void testSnapshotCommandValidators() {
         HugeGraphCommand command = new HugeGraphCommand();
         JCommander parser = command.jcommander();

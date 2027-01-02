@@ -44,6 +44,7 @@ import org.apache.hugegraph.manager.RestoreManager;
 import org.apache.hugegraph.manager.SnapshotBackupManager;
 import org.apache.hugegraph.manager.SnapshotListManager;
 import org.apache.hugegraph.manager.SnapshotRestoreManager;
+import org.apache.hugegraph.manager.SnapshotVerifyManager;
 import org.apache.hugegraph.manager.TasksManager;
 import org.apache.hugegraph.structure.Task;
 import org.apache.hugegraph.structure.constant.GraphMode;
@@ -245,6 +246,11 @@ public class HugeGraphCommand {
                 SubCommands.SnapshotList snapshotList =
                         this.subCommand(subCmd);
                 SnapshotListManager.list(this.graph(), snapshotList);
+                break;
+            case "snapshot-verify":
+                SubCommands.SnapshotVerify snapshotVerify =
+                        this.subCommand(subCmd);
+                SnapshotVerifyManager.verify(this.graph(), snapshotVerify);
                 break;
             case "migrate":
                 SubCommands.Migrate migrate = this.subCommand(subCmd);

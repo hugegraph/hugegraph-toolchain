@@ -8,6 +8,9 @@
   physical path. The Server creates a RocksDB checkpoint, the tools repository
   stores the immutable files with version history, and restore puts a selected
   version back through the Server's checkpoint resume API.
+- `snapshot-verify` is the independent integrity inspection. It hashes every
+  object referenced by the selected (or all retained) versions and reports
+  every affected version.
 
 ## Scope and prerequisites
 
@@ -43,6 +46,13 @@ final component does not start with `snapshot_`, and refuses backup and
 restore paths that overlap the tools repository. Both checks guard against
 deleting live RocksDB files after a mistyped path.
 
+The backup also requires the checkpoint to contain the `g/`, `m/` and `s/`
+RocksDB store units. A backup refuses to publish a version when any required
+unit has no captured file. The repository API accepts the expected unit set
+explicitly; the single-node tools path supplies `g`, `m` and `s`, while a
+future HStore coordinator can supply its expected partition/Raft-group units
+instead of relying on local directory names.
+
 HStore, logical backup and cross-graph restore are out of scope.
 
 ## Repository layout
@@ -65,22 +75,54 @@ backups/
 
 Each manifest describes the **complete** physical state at one backup point:
 every checkpoint file, its normalized relative path, size, SHA-256 and the
-file identity used by the incremental fast path. A manifest is therefore
-standalone. Incremental is an object-storage property, not a fragile chain of
-delta manifests: unchanged files reuse existing objects, changed files create
-new objects, and a deleted file disappears from the new manifest. Deleting an
-older manifest during retention cannot make a newer restore point
+filesystem metadata and, where trusted, an immutable source identity. A
+manifest is therefore standalone. Incremental is an object-storage property,
+not a fragile chain of delta manifests: unchanged objects are reused, changed
+files create new objects, and a deleted file disappears from the new manifest.
+Deleting an older manifest during retention cannot make a newer restore point
 unrestorable, and an older retained restore point still contains its complete
 file list.
 
-RocksDB checkpoint files are immutable and hard links in the checkpoint
-preserve timestamps and file identity. In incremental mode, a file whose
-path, size, nanosecond modification time, file identity and existing object
-all match is assumed unchanged and its content is not copied again. The
-referenced object is also re-hashed; if it has rotted, the source checkpoint
-file is copied and the corrupt object is atomically replaced. Changed files
-are always re-hashed and deduplicated by content. Use `--mode full` to force
-a fresh baseline and re-read every file.
+Incremental reuse is deliberately narrower than "same path and useful
+metadata":
+
+- Only a numerically named RocksDB SST (`<unit>/<digits>.sst`) in a unit whose
+  `CURRENT` points to a MANIFEST can receive an immutable identity. The
+  identity combines the persistent DB ID from the MANIFEST's first VersionEdit
+  (the `kDbId` record RocksDB writes for durable DB identification) with the
+  SST file number. This avoids conflating equal file numbers from a recreated
+  database or from different store units.
+- The current file must have a non-null filesystem `fileKey`. The prior
+  manifest, current file and existing object must agree on that key, DB ID +
+  SST number, byte size and nanosecond modification time, and the object must
+  exist as a regular file of the expected size.
+- `CURRENT`, `MANIFEST-*`, `OPTIONS-*`, `LOG*`, the standalone `IDENTITY` file
+  and every unknown file name are always read, hashed and archived again.
+  An SST whose ancestor metadata/identity is missing, or whose filesystem has
+  no file key (for example the Windows provider), also takes this safe
+  fallback.
+
+RocksDB checkpoints normally hard-link SSTs, preserving the filesystem key and
+modification time when the same immutable SST is included in a later
+checkpoint. When compaction replaces an SST, its file number and identity
+change and the new file is read normally. Reusing a trusted SST does **not**
+read or hash the old repository object: the object store's immutable SST
+identity is trusted for the fast path, so a silent same-size corruption is
+found by `snapshot-verify`, not by the next incremental backup. Restore always
+hashes every object it consumes and refuses corrupt content. An explicit
+`--mode full` backup reads and hashes every current source file and atomically
+replaces every matching object, which repairs corruption when a valid source
+file is still available. An object referenced only by an old version cannot be
+repaired from the current source after its source data is gone; keep an
+independent copy of versions that must survive silent-storage failure until
+they are pruned.
+
+`Added bytes` in a manifest and command output means path/content additions
+relative to the previous manifest, not I/O. The command also prints the
+measured logical counters for that capture: reused files/bytes, source read
+bytes, repository read bytes and object write bytes. These count bytes handled
+by this repository implementation; they are not physical disk traffic and are
+affected by page cache and filesystem behavior.
 
 ## Commands
 
@@ -134,7 +176,9 @@ Server call itself fails, an unconfirmed partial checkpoint is left untouched
 for inspection instead of being deleted. A leftover checkpoint directory blocks
 the next backup/restore; verify it with the Server operator before removing it.
 Pass `--no-clean-snapshot` to keep a confirmed checkpoint intentionally. The
-command prints the backup id, numeric version and file/byte statistics.
+command prints the backup id, numeric version and file/byte statistics,
+including the logical source/repository read and object write counters
+described above.
 
 `keep-num` removes old manifests and then garbage-collects only objects no
 longer referenced by any retained manifest. Shared objects are kept. Even with
@@ -148,6 +192,29 @@ bin/hugegraph --graph hugegraph snapshot-list --directory /backups
 ```
 
 Listing is local-only. It does not require a Server connection or credentials.
+
+### Independent verification
+
+```bash
+# Hash every object referenced by every retained version once
+bin/hugegraph --graph hugegraph snapshot-verify --directory /backups
+
+# Inspect one version or backup id
+bin/hugegraph --graph hugegraph snapshot-verify \
+  --directory /backups --version 2
+bin/hugegraph --graph hugegraph snapshot-verify \
+  --directory /backups --backup-id 00000002-20261231T040000Z
+```
+
+Verification takes the repository lock, validates each manifest and hashes
+each unique object only once, then reports the status of each version and any
+corrupt or missing objects. It does not modify repository data and returns a
+non-zero command result when any version is affected. This is intentionally a
+separate operation from incremental backup: between two inspections an
+unchanged trusted SST is not re-read, so silent same-size object corruption can
+remain undetected during that window. Schedule verification according to the
+storage reliability requirement, and run it before pruning the last independent
+copy. Restore itself also hashes every object consumed for the selected version.
 
 ### Restore
 
@@ -179,13 +246,30 @@ manifest is selected. `--confirm` is required.
 
 Restore performs these steps:
 
-1. Verify the manifest structure and resolve every object while copying it
+1. Confirm the Server's actual checkpoint directory. HugeGraph 1.8's resume
+   API derives that directory from its graph data path and does not accept a
+   target-directory parameter. The tools call `snapshot_create` and require
+   the new checkpoint to appear at the supplied `--snapshot-dir`, then remove
+   that verification checkpoint. This observes the Server's behavior (so a
+   mount alias works) instead of comparing path strings. If the Server rejects
+   the probe or writes elsewhere, restore aborts before staging and before
+   `snapshot_resume`; graph data is not replaced. The probe is a real
+   checkpoint: if it lands at a different real directory, it may have created
+   or replaced a checkpoint there and is left for the operator to remove.
+2. Verify the manifest structure and resolve every object while copying it
    with a SHA-256 check into a sibling staging directory.
-2. Publish the verified staging directory as the Server's checkpoint
+3. Publish the verified staging directory as the Server's checkpoint
    directory.
-3. Call `snapshot_resume` and wait for the synchronous Server response.
-4. Remove the checkpoint directory after a successful resume, including any
+4. Call `snapshot_resume` and wait for the synchronous Server response.
+5. Remove the checkpoint directory after a successful resume, including any
    files the Server left in it.
+
+After the probe succeeds, the staging directory is the directory the Server
+will derive for this resume, and the selected manifest is published there
+while the checkpoint-directory lock is held. Do not run another Server
+snapshot operation or change the Server's data/checkpoint configuration during
+restore. The tools lock serializes other tools processes; it cannot stop a
+manual Server API call.
 
 If the resume call fails after staging, the checkpoint directory is retained
 because the Server may have restored some stores already. A failed or
@@ -218,6 +302,16 @@ Server. Do not rely on it as a per-graph refresh.
 
 - `snapshot_create` is the only operation that captures live RocksDB state.
   All subsequent copying is from the immutable checkpoint.
+- A backup requires the expected `g`, `m` and `s` units before publishing.
+  Missing units fail the capture and leave the previous versions and prune
+  policy untouched. Future HStore integration can supply its expected units to
+  the same repository API.
+- A daily incremental backup avoids reading trusted, unchanged SST objects.
+  Its reuse evidence is the RocksDB DB ID from the checkpoint MANIFEST, SST
+  number, filesystem key, size and modification time; metadata and untrusted
+  files are always read. Silent object corruption is handled by
+  `snapshot-verify`, restore and explicit full backups rather than by the
+  incremental fast path.
 - The object store is content-addressed. A partial new object is written to a
   temporary file, flushed with `fsync`, and atomically renamed only after the
   complete content has been hashed. A manifest is flushed and atomically
@@ -241,6 +335,11 @@ Server. Do not rely on it as a per-graph refresh.
   operations that target the same `--snapshot-dir`, even when they use
   different backup repositories, and is held through staging, resume and
   cleanup.
+- Before staging, restore makes the Server create a checkpoint and only
+  continues when it appears at the supplied path. This rejects the stale
+  alternate-directory case before any `snapshot_resume` call. The probe may
+  create or replace a checkpoint at the Server's real directory; see the
+  restore section for cleanup and concurrency constraints.
 - Restore never asks the Server to resume an unverified file set: each object
   is checked against the manifest checksum while it is staged.
 - A successful restore is exact at the physical checkpoint level. RocksDB
@@ -251,8 +350,64 @@ Server. Do not rely on it as a per-graph refresh.
   a manifest and cannot affect restore correctness. `--keep-num 0` still runs
   that collector while retaining every version.
 
-The repository format version is `1`. Future format changes must reject
+The repository format version is `2`. Future format changes must reject
 unknown versions explicitly rather than silently reading them.
+
+## Why checkpoint plus repository for this phase
+
+RocksDB 8.10.2's JNI exposes `BackupEngine` and `BackupEngineOptions`, and
+native BackupEngine shares SST files and maintains its own backup sequence.
+`createNewBackup` needs a live RocksDB instance, however, and this repository
+reaches the Server through REST. Adopting it would require adding a Server-side
+backup endpoint integrated with each live `RocksDB` handle. It would also still
+need a coordinator to publish one version across `g`, `m` and `s`, and the
+native engine's single-database versions do not provide that cross-store
+restore point.
+
+The chosen path reuses the existing `snapshot_create` and `snapshot_resume`
+APIs, so it works with HugeGraph 1.8 without a new Server endpoint. The tools
+side owns the cross-unit manifest, retention, integrity inspection and
+restore selection. The incremental identity work above closes the main
+read-amplification gap for trusted SSTs, while the checkpoint APIs remain the
+authority for RocksDB's physical delete/compaction semantics.
+
+If a future Server endpoint exposes a DB-instance backup engine, the object
+store, complete manifests, verification and retention policy can be kept; only
+the source provider needs to change. The current phase does not claim that a
+Server-native implementation would be slower or less maintainable; that
+comparison needs an actual Server integration and an end-to-end benchmark.
+
+## Relationship to later HStore work
+
+The reusable boundary is a **logical restore point** made from physical
+**snapshot units**, where each file's reusable identity is supplied by the
+backend that owns it. In the single-node path the units are the `g`, `m` and
+`s` RocksDB stores, and the backend evidence is the DB ID + SST number plus
+the checkpoint file's filesystem identity. For HStore, the units become
+partition/Raft groups (or another explicitly validated task scope), and the
+cross-node identity must come from Store/PD metadata rather than a local inode.
+
+The repository already keeps manifests complete and unit-prefixed, requires an
+explicit expected-unit set before publishing, invokes object reuse only through
+the trusted-identity rule, and separates verification/restore from retention.
+Those are the parts intended to be shared. A distributed backend still has to:
+
+- enumerate the expected groups for the task and prove all are present before
+  publishing one global restore point;
+- capture a consistent graph-level boundary across groups and record the
+  topology/epoch that produced it;
+- detect partition moves or duplicate results, and bind a restore to the
+  intended graph range and topology;
+- provide a cross-node SST identity after migration/recreation, falling back
+  to reading content when identity is incomplete.
+
+This PR does **not** implement distributed coordination, accepted topology
+changes, cross-group consistency or HStore restore. It also does not make the
+Server's multi-store resume atomic. Two repository tests protect the first
+boundary rules: the same SST number in two units with different content is
+kept distinct and restores independently, and a missing expected unit fails
+before a manifest publishes or retention removes the previous version. The
+HStore cold-copy PoC remains a separate test-scoped change.
 
 ## Verification performed
 
@@ -262,51 +417,70 @@ development, 1.7.0 exposed the WAL replay problem described above, which is
 why the version gate rejects it.
 
 The real-instance run used six `person` vertices, two `memo` vertices with
-integer properties, three `knows` edges and two weighted `links` edges. After
-the full baseline it:
+integer properties, three `knows` edges and two weighted `links` edges. The
+acceptance test compares the exact `(source, label, target, weight)` edge
+tuples, not only counts, and checks that every edge endpoint still exists. It:
 
-1. Created one vertex, changed one vertex property, deleted two vertices and
-   deleted one edge.
-2. Took an incremental backup (6 added files / 11,229 added bytes and 3
-   deleted paths).
-3. Added and deleted unrelated vertices as interference, restored version 1
-   by `--version`, and verified all vertex/edge counts, labels and properties
-   were exactly the baseline state.
-4. Restored version 2 by `--backup-id`, then by default (newest), and
-   verified the added vertex/property and the deleted vertices/edge were
-   exactly the version-2 state.
-5. Took a third backup with `--keep-num 1`, checked that only one manifest and
-   its referenced objects remained, and restored that retained version.
+1. Took a full baseline, then changed a vertex property, added a vertex,
+   deleted two vertices and deleted one edge before the second incremental
+   backup.
+2. Left a checkpoint at the Server's real directory and tried to restore a
+   different version through a different empty `snapshot_*` directory. The
+   tools rejected it before `snapshot_resume`; the graph stayed at its current
+   state, and the probe checkpoint was removed afterward.
+3. Added unrelated vertices, restored version 1 by `--version`, and verified
+   the exact baseline vertex/edge state.
+4. Restored version 2 by `--backup-id` and verified the exact second state.
 
-The repository tests additionally cover manifest shape validation, path
-traversal rejection, corrupt-object detection and repair, content
-deduplication across paths, standalone old versions after retention,
-cross-process directory locking and additive statistics. The client tests
-cover snapshot endpoint/status validation.
+The client tests cover snapshot endpoint/status validation. The 22 client and
+45 tools unit tests pass with zero Checkstyle violations (the CLI 5, manager
+lifecycle 16, filesystem lock 2 and repository tests 22). On Windows two
+repository cases are skipped because the filesystem does not expose `fileKey`
+or symbolic links; the repository suite was rerun on Linux with 22/22
+passing, including the trusted-SST fast path.
 
-On the automated side, the current revision runs 22 client tests and 34
-tools unit tests (4 CLI, 12 manager lifecycle, 2 filesystem-lock and 16
-repository tests; the symlink-swap case is skipped on hosts that cannot create
-symbolic links), with no failures or errors and zero Checkstyle violations.
-The added cases cover timeout classification and retained checkpoints,
-pre-publication cleanup, two repositories sharing one checkpoint, overlapping
-paths, non-RocksDB refusal, manifest validation on read/list, non-regular
-repository paths, canonical manifest names, explicit-version selection beside
-an invalid sibling, stale temporary/staging cleanup and selector validation
-before side effects. The cleanup path is also checked against a swapped
-manifest-directory symlink. `SnapshotBackupIT` also
-passes against that 1.8.0 Server: after two incremental backups, interference
-changes and restores by version and backup ID, the graph matches the
-baseline/second snapshot exactly and the temporary checkpoint directory has
-been removed.
+The Linux repository benchmark used eight initial 4 MiB SST files (32 MiB),
+one local filesystem and elapsed wall-clock time inside one JVM. Its logical
+I/O counters are:
 
-A separate schema check confirmed part of the Server cache limitation above.
-Adding a property key after version 1, restoring version 1, and querying schema
-still showed the property key; after restarting the Server it was gone. The
-physical checkpoint was therefore correct. Code inspection of the same 1.8.0
-resume path shows that the default-enabled vertex/edge caches are not
-invalidated either, which is why the warning requires a restart after every
-restore rather than only when the schema changed.
+| Capture | Reused SSTs | Source read | Repository read | Object writes | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial full | 0 | 33,554,520 B | 0 B | 33,554,476 B | 1808 ms |
+| No source change | 8 / 33,554,432 B | 88 B | 0 B | 44 B | 25.7 ms |
+| One new 4 MiB SST | 8 / 33,554,432 B | 4,194,420 B | 0 B | 4,194,376 B | 32.5 ms |
+| Compaction replaced four SSTs | 5 / 20,971,520 B | 8,388,752 B | 0 B | 8,388,708 B | 44.8 ms |
+
+After all four versions, 15 objects totalling 46,137,420 bytes were stored. A
+separate regression corrupts an existing SST object to zeroes without
+changing its size; the next incremental capture succeeds while reporting
+`repositoryReadBytes=0`, `snapshot-verify` detects the corruption, and a
+full capture repairs it from the still-valid source. These are measured
+implementation counters, not strace or physical disk statistics.
+
+Two independent restart checks were run on the same 1.8.0 Server:
+
+- A backup was taken, a `postbackup` vertex was added and read, and the
+  backup was restored. The vertex was absent from a label query after restart.
+- A second backup was taken, a new `after_restore_probe` property key was
+  created, then the backup was restored. The property key was still visible
+  in the schema before restart and disappeared after restart. The post-restart
+  vertex set and cycle/chain edge tuples matched the selected version.
+
+An online-write smoke test ran 16 writer threads with 800 requests each per
+phase on a graph of roughly 48k vertices at the end of the run. Baseline
+before, during and baseline after reported P99 of 8.73 / 7.42 / 8.20 ms and
+throughput of 4,353 / 4,954 / 5,290 writes/s; `snapshot_create` took 208.9 ms.
+This is a single local run with warm caches, not a large-graph or production
+capacity claim. It shows that the graph-level lock did not create a visible
+write stop in this environment.
+
+The remaining limits are explicit: the fast path depends on filesystem
+`fileKey` and RocksDB's manifest DB ID; old-only objects need independent
+copies because incremental backup does not inspect them; HStore's task scope,
+topology and cross-node identity are not implemented here; and the Server's
+multi-store resume is not one atomic transaction. Large-graph, compaction
+stress, failure-injection and performance acceptance still need a dedicated
+disposable test environment rather than this PR's local evidence.
 
 `SnapshotBackupIT` is the automated version of the real-instance scenario. It
 is skipped unless explicitly enabled because it clears the target graph. It

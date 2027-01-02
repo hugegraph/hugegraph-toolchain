@@ -72,6 +72,7 @@ public class SnapshotRestoreManager extends SnapshotCommandManager {
                             "Remove the stale checkpoint before restoring.",
                             snapshotDir);
                 }
+                this.confirmServerSnapshotDirectory(graph, snapshotDir);
 
                 Path staging = snapshotDir.resolveSibling(
                         snapshotDir.getFileName() + ".restore-" +
@@ -145,6 +146,55 @@ public class SnapshotRestoreManager extends SnapshotCommandManager {
             this.client.graphs().resumeSnapshot(graph);
         } catch (Exception e) {
             throw snapshotRequestFailure("resume", e);
+        }
+    }
+
+    /**
+     * The Server currently ignores a restore-time directory argument and
+     * derives its own checkpoint path from the graph data path. Ask it to
+     * create a checkpoint and require that checkpoint to appear at the path
+     * we are about to publish. The path can be a mount alias, so this checks
+     * observable behavior instead of comparing path strings.
+     *
+     * <p>This probe runs before staging or resume. A stale checkpoint at the
+     * Server's real directory makes create fail; a different empty directory
+     * makes the checkpoint appear somewhere other than the supplied path.
+     * Both cases abort before any store is replaced.
+     */
+    private void confirmServerSnapshotDirectory(String graph,
+                                                Path snapshotDir) {
+        try {
+            this.client.graphs().createSnapshot(graph);
+        } catch (Exception e) {
+            RuntimeException failure =
+                    snapshotRequestFailure("create", e);
+            throw new ToolsException(
+                    "Restore aborted before snapshot_resume: could not " +
+                    "confirm that --snapshot-dir '%s' is the Server's " +
+                    "actual checkpoint directory. The Server refused to " +
+                    "create the verification checkpoint, possibly because " +
+                    "its real directory already contains a stale snapshot. " +
+                    "No graph data was replaced. Cause: %s",
+                    failure, snapshotDir, failure.getMessage());
+        }
+        if (!Files.isDirectory(snapshotDir, LinkOption.NOFOLLOW_LINKS)) {
+            throw new ToolsException(
+                    "Restore aborted before snapshot_resume: the Server " +
+                    "accepted a verification snapshot_create, but the " +
+                    "checkpoint did not appear at --snapshot-dir '%s'. " +
+                    "No graph data was replaced. The probe may have " +
+                    "created or replaced a checkpoint in the Server's " +
+                    "real snapshot directory; remove it before retrying " +
+                    "with the correct path.",
+                    snapshotDir);
+        }
+        cleanupQuietly(snapshotDir, "verification checkpoint");
+        if (Files.exists(snapshotDir, LinkOption.NOFOLLOW_LINKS)) {
+            throw new ToolsException(
+                    "Restore aborted before snapshot_resume: the " +
+                    "verification checkpoint at '%s' could not be removed. " +
+                    "No graph data was replaced; remove that directory and " +
+                    "retry.", snapshotDir);
         }
     }
 

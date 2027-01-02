@@ -22,17 +22,22 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.Set;
 
 import org.apache.hugegraph.base.Printer;
 import org.apache.hugegraph.base.ToolClient;
 import org.apache.hugegraph.cmd.SubCommands;
 import org.apache.hugegraph.exception.ToolsException;
+import org.apache.hugegraph.snapshot.SnapshotCaptureStatistics;
 import org.apache.hugegraph.snapshot.SnapshotDirectoryLock;
 import org.apache.hugegraph.snapshot.SnapshotManifest;
 import org.apache.hugegraph.snapshot.SnapshotMode;
 import org.apache.hugegraph.snapshot.SnapshotRepository;
 
 public class SnapshotBackupManager extends SnapshotCommandManager {
+
+    private static final Set<String> ROCKSDB_UNITS =
+            Set.of("g", "m", "s");
 
     public SnapshotBackupManager(ToolClient.ConnectionInfo info) {
         super(info, "snapshot-backup");
@@ -86,8 +91,9 @@ public class SnapshotBackupManager extends SnapshotCommandManager {
                     snapshotCreated = true;
                     SnapshotManifest manifest = repository.backup(
                             snapshotDir, mode, command.keepNum(),
-                            Clock.systemUTC());
-                    this.print(manifest);
+                            Clock.systemUTC(), ROCKSDB_UNITS);
+                    this.print(manifest,
+                               repository.lastCaptureStatistics());
                     return manifest;
                 } catch (IOException e) {
                     throw new ToolsException(
@@ -115,7 +121,8 @@ public class SnapshotBackupManager extends SnapshotCommandManager {
         }
     }
 
-    private void print(SnapshotManifest manifest) {
+    private void print(SnapshotManifest manifest,
+                       SnapshotCaptureStatistics statistics) {
         Printer.printKV("Graph", manifest.getGraph());
         Printer.printKV("Backup id", manifest.getBackupId());
         Printer.printKV("Version", manifest.getVersion());
@@ -124,6 +131,14 @@ public class SnapshotBackupManager extends SnapshotCommandManager {
         Printer.printKV("Snapshot bytes", manifest.getTotalBytes());
         Printer.printKV("Added files", manifest.getAddedFileCount());
         Printer.printKV("Added bytes", manifest.getAddedBytes());
+        Printer.printKV("Reused files", statistics.reusedFileCount());
+        Printer.printKV("Reused bytes", statistics.reusedBytes());
+        Printer.printKV("Source read bytes",
+                        statistics.sourceReadBytes());
+        Printer.printKV("Repository read bytes",
+                        statistics.repositoryReadBytes());
+        Printer.printKV("Object write bytes",
+                        statistics.objectWriteBytes());
         if (manifest.getDeletedFileCount() > 0) {
             Printer.printKV("Deleted files",
                             manifest.getDeletedFileCount());

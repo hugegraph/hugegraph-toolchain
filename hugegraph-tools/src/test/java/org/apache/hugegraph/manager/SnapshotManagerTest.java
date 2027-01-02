@@ -35,6 +35,7 @@ import org.apache.hugegraph.cmd.SubCommands;
 import org.apache.hugegraph.driver.GraphsManager;
 import org.apache.hugegraph.exception.ToolsException;
 import org.apache.hugegraph.snapshot.SnapshotDirectoryLock;
+import org.apache.hugegraph.snapshot.SnapshotFileEntry;
 import org.apache.hugegraph.snapshot.SnapshotManifest;
 import org.apache.hugegraph.snapshot.SnapshotMode;
 import org.apache.hugegraph.snapshot.SnapshotRepository;
@@ -58,11 +59,7 @@ public class SnapshotManagerTest {
         Path snapshotDir = serverDir.resolve("snapshot_data");
         GraphsManager graphs = this.rocksDbGraphs();
         Mockito.doAnswer(invocation -> {
-            Path store = snapshotDir.resolve("g");
-            Files.createDirectories(store);
-            Files.write(store.resolve("CURRENT"),
-                        "MANIFEST-000001\n".getBytes(
-                                StandardCharsets.UTF_8));
+            this.writeCheckpointUnits(snapshotDir);
             return Map.of(GRAPH, "snapshot_created");
         }).when(graphs).createSnapshot(GRAPH);
 
@@ -76,6 +73,35 @@ public class SnapshotManagerTest {
         Assert.assertFalse(Files.exists(snapshotDir));
         Mockito.verify(graphs).checkSnapshotSupport();
         Mockito.verify(graphs).createSnapshot(GRAPH);
+    }
+
+    @Test
+    public void testBackupRefusesIncompleteServerCheckpoint()
+                                                             throws Exception {
+        Path backupDir = this.temporary.newFolder("backup-incomplete")
+                                        .toPath();
+        Path serverDir = this.temporary.newFolder("server-incomplete")
+                                        .toPath();
+        Path snapshotDir = serverDir.resolve("snapshot_data");
+        GraphsManager graphs = this.rocksDbGraphs();
+        Mockito.doAnswer(invocation -> {
+            this.writeCheckpointUnit(snapshotDir, "g");
+            return Map.of(GRAPH, "snapshot_created");
+        }).when(graphs).createSnapshot(GRAPH);
+
+        SnapshotBackupManager manager =
+                new SnapshotBackupManager(this.client(graphs));
+        ToolsException failure = (ToolsException) Assert.assertThrows(
+                ToolsException.class,
+                () -> manager.backup(
+                        GRAPH, this.backupCommand(backupDir, snapshotDir)));
+        Assert.assertContains("missing required units", failure.getMessage());
+        Assert.assertContains("[m, s]", failure.getMessage());
+        Assert.assertFalse(Files.exists(snapshotDir));
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backupDir, GRAPH)) {
+            Assert.assertTrue(repository.listManifests().isEmpty());
+        }
     }
 
     @Test
@@ -227,10 +253,7 @@ public class SnapshotManagerTest {
             if (!release.await(10, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("test did not release create");
             }
-            Path store = snapshotDir.resolve("g");
-            Files.createDirectories(store);
-            Files.write(store.resolve("CURRENT"),
-                        "MANIFEST-000001\n".getBytes(StandardCharsets.UTF_8));
+            this.writeCheckpointUnits(snapshotDir);
             return Map.of(GRAPH, "snapshot_created");
         }).when(graphs).createSnapshot(GRAPH);
 
@@ -294,6 +317,7 @@ public class SnapshotManagerTest {
         this.writeBackup(backupDir);
 
         GraphsManager graphs = this.rocksDbGraphs();
+        this.bindRestoreCheckpoint(graphs, snapshotDir);
         Mockito.when(graphs.resumeSnapshot(GRAPH))
                .thenReturn(Map.of(GRAPH, "snapshot_resumed"));
         SnapshotRestoreManager manager =
@@ -322,6 +346,7 @@ public class SnapshotManagerTest {
             Files.delete(object);
         }
         GraphsManager graphs = this.rocksDbGraphs();
+        this.bindRestoreCheckpoint(graphs, snapshotDir);
 
         SnapshotRestoreManager manager =
                 new SnapshotRestoreManager(this.client(graphs));
@@ -350,6 +375,7 @@ public class SnapshotManagerTest {
         Path snapshotDir = serverDir.resolve("snapshot_data");
         this.writeBackup(backupDir);
         GraphsManager graphs = this.rocksDbGraphs();
+        this.bindRestoreCheckpoint(graphs, snapshotDir);
         Mockito.doAnswer(invocation -> {
             throw new SocketTimeoutException("Read timed out");
         }).when(graphs).resumeSnapshot(GRAPH);
@@ -394,6 +420,122 @@ public class SnapshotManagerTest {
         Mockito.verify(graphs, Mockito.never()).checkSnapshotSupport();
     }
 
+    @Test
+    public void testRestoreRejectsServerCheckpointAtAnotherDirectory()
+                                                               throws Exception {
+        Path backupDir = this.temporary.newFolder("backup").toPath();
+        Path serverDir = this.temporary.newFolder("server").toPath();
+        Path requested = serverDir.resolve("snapshot_data");
+        Path actual = serverDir.resolve("actual_snapshot_data");
+        Files.createDirectories(actual.resolve("g"));
+        Files.write(actual.resolve("g/CURRENT"),
+                    "old-server-checkpoint".getBytes(StandardCharsets.UTF_8));
+        this.writeBackup(backupDir);
+        GraphsManager graphs = this.rocksDbGraphs();
+        Mockito.doAnswer(invocation -> {
+            throw new IllegalStateException("snapshot path already exists");
+        }).when(graphs).createSnapshot(GRAPH);
+
+        SnapshotRestoreManager manager =
+                new SnapshotRestoreManager(this.client(graphs));
+        ToolsException failure = (ToolsException) Assert.assertThrows(
+                ToolsException.class,
+                () -> manager.restore(
+                        GRAPH, this.restoreCommand(backupDir, requested)));
+        Assert.assertContains("Restore aborted before snapshot_resume",
+                              failure.getMessage());
+        Assert.assertContains("No graph data was replaced",
+                              failure.getMessage());
+        Assert.assertFalse(Files.exists(requested));
+        Assert.assertArrayEquals(
+                "old-server-checkpoint".getBytes(StandardCharsets.UTF_8),
+                Files.readAllBytes(actual.resolve("g/CURRENT")));
+        Mockito.verify(graphs, Mockito.never()).resumeSnapshot(GRAPH);
+    }
+
+    @Test
+    public void testRestoreRejectsCreateCheckpointOutsideSuppliedPath()
+                                                               throws Exception {
+        Path backupDir = this.temporary.newFolder("backup").toPath();
+        Path serverDir = this.temporary.newFolder("server").toPath();
+        Path requested = serverDir.resolve("snapshot_data");
+        Path actual = serverDir.resolve("actual_snapshot_data");
+        this.writeBackup(backupDir);
+        GraphsManager graphs = this.rocksDbGraphs();
+        Mockito.doAnswer(invocation -> {
+            Files.createDirectories(actual.resolve("g"));
+            Files.write(actual.resolve("g/CURRENT"),
+                        "probe".getBytes(StandardCharsets.UTF_8));
+            return Map.of(GRAPH, "snapshot_created");
+        }).when(graphs).createSnapshot(GRAPH);
+
+        SnapshotRestoreManager manager =
+                new SnapshotRestoreManager(this.client(graphs));
+        ToolsException failure = (ToolsException) Assert.assertThrows(
+                ToolsException.class,
+                () -> manager.restore(
+                        GRAPH, this.restoreCommand(backupDir, requested)));
+        Assert.assertContains("did not appear at --snapshot-dir",
+                              failure.getMessage());
+        Assert.assertContains("No graph data was replaced",
+                              failure.getMessage());
+        Assert.assertFalse(Files.exists(requested));
+        Assert.assertEquals("probe", new String(
+                Files.readAllBytes(actual.resolve("g/CURRENT")),
+                StandardCharsets.UTF_8));
+        Mockito.verify(graphs, Mockito.never()).resumeSnapshot(GRAPH);
+    }
+
+    @Test
+    public void testVerifyReportsEveryVersionSharingCorruptObject()
+                                                               throws Exception {
+        Path backupDir = this.temporary.newFolder("backup-verify").toPath();
+        Path source = this.temporary.newFolder("source-verify").toPath();
+        Files.createDirectories(source.resolve("g"));
+        Files.write(source.resolve("g/IDENTITY"),
+                    "db".getBytes(StandardCharsets.UTF_8));
+        Files.write(source.resolve("g/CURRENT"),
+                    "MANIFEST-000001\n".getBytes(StandardCharsets.UTF_8));
+        SnapshotFileEntry current;
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backupDir, GRAPH)) {
+            repository.lock();
+            repository.backup(source, SnapshotMode.INCREMENTAL, 0,
+                              Clock.systemUTC());
+            SnapshotManifest second = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0,
+                    Clock.systemUTC());
+            current = second.getFiles().stream()
+                    .filter(entry -> entry.getPath().equals("g/CURRENT"))
+                    .findFirst().orElseThrow();
+        }
+        Path object = backupDir.resolve(GRAPH).resolve("objects")
+                               .resolve(current.getSha256());
+        Files.write(object, "x".repeat((int) Files.size(object))
+                                .getBytes(StandardCharsets.UTF_8));
+
+        HugeGraphCommand command = new HugeGraphCommand();
+        command.jcommander().parse(
+                "snapshot-verify", "--directory", backupDir.toString());
+        ToolsException failure = (ToolsException) Assert.assertThrows(
+                ToolsException.class,
+                () -> SnapshotVerifyManager.verify(
+                        GRAPH, command.subCommand("snapshot-verify")));
+        Assert.assertContains("Snapshot verification failed for 2 version",
+                              failure.getMessage());
+
+        HugeGraphCommand one = new HugeGraphCommand();
+        one.jcommander().parse(
+                "snapshot-verify", "--directory", backupDir.toString(),
+                "--version", "1");
+        ToolsException oneFailure = (ToolsException) Assert.assertThrows(
+                ToolsException.class,
+                () -> SnapshotVerifyManager.verify(
+                        GRAPH, one.subCommand("snapshot-verify")));
+        Assert.assertContains("failed for 1 version",
+                              oneFailure.getMessage());
+    }
+
     private void writeBackup(Path backupDir) throws Exception {
         Path source = this.temporary.newFolder("source").toPath();
         Files.createDirectories(source.resolve("g"));
@@ -405,6 +547,32 @@ public class SnapshotManagerTest {
             repository.backup(source, SnapshotMode.FULL, 0,
                               Clock.systemUTC());
         }
+    }
+
+    private void bindRestoreCheckpoint(GraphsManager graphs,
+                                       Path snapshotDir) {
+        Mockito.doAnswer(invocation -> {
+            Path store = snapshotDir.resolve("g");
+            Files.createDirectories(store);
+            Files.write(store.resolve("CURRENT"),
+                        "verification-checkpoint".getBytes(
+                                StandardCharsets.UTF_8));
+            return Map.of(GRAPH, "snapshot_created");
+        }).when(graphs).createSnapshot(GRAPH);
+    }
+
+    private void writeCheckpointUnits(Path snapshotDir) throws Exception {
+        for (String unit : new String[]{"g", "m", "s"}) {
+            this.writeCheckpointUnit(snapshotDir, unit);
+        }
+    }
+
+    private void writeCheckpointUnit(Path snapshotDir, String unit)
+                                     throws Exception {
+        Path store = snapshotDir.resolve(unit);
+        Files.createDirectories(store);
+        Files.write(store.resolve("CURRENT"),
+                    "MANIFEST-000001\n".getBytes(StandardCharsets.UTF_8));
     }
 
     private GraphsManager rocksDbGraphs() {

@@ -83,6 +83,7 @@ public class SubCommands {
         this.commands.put("snapshot-backup", new SnapshotBackup());
         this.commands.put("snapshot-restore", new SnapshotRestore());
         this.commands.put("snapshot-list", new SnapshotList());
+        this.commands.put("snapshot-verify", new SnapshotVerify());
         this.commands.put("migrate", new Migrate());
 
         this.commands.put("deploy", new Deploy());
@@ -365,6 +366,37 @@ public class SubCommands {
 
         public String directory() {
             return this.directory;
+        }
+    }
+
+    @Parameters(commandDescription = "Hash every object referenced by the " +
+                                     "selected or all retained physical " +
+                                     "snapshot versions")
+    public static class SnapshotVerify {
+
+        @Parameter(names = {"--directory", "-d"}, required = true,
+                   description = "Snapshot repository root directory")
+        private String directory;
+
+        @Parameter(names = {"--version"},
+                   description = "Numeric snapshot version to verify; all " +
+                                 "retained versions are verified by default")
+        private Long version;
+
+        @Parameter(names = {"--backup-id"},
+                   description = "Snapshot backup id to verify")
+        private String backupId;
+
+        public String directory() {
+            return this.directory;
+        }
+
+        public Long version() {
+            return this.version;
+        }
+
+        public String backupId() {
+            return this.backupId;
         }
     }
 

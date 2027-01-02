@@ -24,6 +24,7 @@ import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -68,12 +69,24 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  */
 public class SnapshotRepository implements AutoCloseable {
 
-    public static final int FORMAT_VERSION = 1;
+    public static final int FORMAT_VERSION = 2;
 
     private static final int BUFFER_SIZE = 128 * 1024;
+    private static final int ROCKSDB_LOG_HEADER_SIZE = 7;
+    private static final int ROCKSDB_FULL_RECORD = 1;
+    private static final int ROCKSDB_DB_ID_TAG = (1 << 13) + 1;
+    private static final int MAX_ROCKSDB_RECORD_SIZE = 64 * 1024;
     private static final boolean WINDOWS = File.separatorChar == '\\';
     private static final Pattern SHA256_PATTERN = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern MANIFEST_NAME_PATTERN = Pattern.compile("\\d+\\.json");
+    private static final Pattern SST_FILE_PATTERN =
+            Pattern.compile("\\d+\\.sst");
+    private static final Pattern CURRENT_MANIFEST_PATTERN =
+            Pattern.compile("MANIFEST-\\d+");
+    private static final Pattern DATABASE_ID_PATTERN =
+            Pattern.compile("[A-Za-z0-9._-]{8,128}");
+    private static final Pattern IMMUTABLE_IDENTITY_PATTERN =
+            Pattern.compile("rocksdb-sst:v1:[A-Za-z0-9._-]{8,128}:\\d+");
     private static final DateTimeFormatter BACKUP_ID_TIME =
             DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.ROOT)
                              .withZone(ZoneOffset.UTC);
@@ -88,6 +101,12 @@ public class SnapshotRepository implements AutoCloseable {
 
     private FileChannel lockChannel;
     private FileLock lock;
+    private final Map<Path, String> databaseIdentities = new HashMap<>();
+    private long sourceReadBytes;
+    private long repositoryReadBytes;
+    private long objectWriteBytes;
+    private int reusedFileCount;
+    private long reusedBytes;
 
     public SnapshotRepository(Path backupDirectory, String graph)
                               throws IOException {
@@ -110,6 +129,13 @@ public class SnapshotRepository implements AutoCloseable {
 
     public Path root() {
         return this.root;
+    }
+
+    public SnapshotCaptureStatistics lastCaptureStatistics() {
+        return new SnapshotCaptureStatistics(
+                this.sourceReadBytes, this.repositoryReadBytes,
+                this.objectWriteBytes, this.reusedFileCount,
+                this.reusedBytes);
     }
 
     private static String requireGraph(String graph) {
@@ -395,6 +421,20 @@ public class SnapshotRepository implements AutoCloseable {
      */
     public SnapshotManifest backup(Path source, SnapshotMode mode, int keepNum,
                                    Clock clock) throws IOException {
+        return this.backup(source, mode, keepNum, clock, Set.of());
+    }
+
+    /**
+     * Capture a source while requiring the listed physical units to be
+     * present. A higher-level coordinator such as HStore can supply its
+     * expected partition groups here; the single-node Server path supplies
+     * the RocksDB {@code g}, {@code m} and {@code s} units. No manifest is
+     * published and no prior version is pruned unless every required unit
+     * contributed at least one file.
+     */
+    public SnapshotManifest backup(Path source, SnapshotMode mode, int keepNum,
+                                   Clock clock, Set<String> requiredUnits)
+                                   throws IOException {
         this.ensureLocked();
         if (mode == null) {
             throw new IllegalArgumentException("Snapshot mode must not be null");
@@ -403,6 +443,11 @@ public class SnapshotRepository implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Snapshot keep-num must be non-negative: " + keepNum);
         }
+        Objects.requireNonNull(requiredUnits,
+                               "required snapshot units");
+        for (String unit : requiredUnits) {
+            validateRelativePath(unit);
+        }
         Objects.requireNonNull(clock, "clock");
         Path sourceDir = Objects.requireNonNull(source, "snapshot source")
                                  .toAbsolutePath().normalize();
@@ -410,6 +455,12 @@ public class SnapshotRepository implements AutoCloseable {
             throw new IOException(
                     "Snapshot source directory does not exist: " + sourceDir);
         }
+        this.databaseIdentities.clear();
+        this.sourceReadBytes = 0;
+        this.repositoryReadBytes = 0;
+        this.objectWriteBytes = 0;
+        this.reusedFileCount = 0;
+        this.reusedBytes = 0;
 
         List<SnapshotManifest> existing = this.listManifests();
         SnapshotManifest previous = existing.isEmpty() ?
@@ -449,24 +500,29 @@ public class SnapshotRepository implements AutoCloseable {
             validateRelativePath(relative);
             String fileKey = attrs.fileKey() == null ?
                              null : attrs.fileKey().toString();
+            String immutableIdentity =
+                    this.immutableIdentity(sourceDir, path, attrs);
             SnapshotFileEntry prior = previousFiles.get(relative);
             String sha256;
             if (effective == SnapshotMode.INCREMENTAL &&
-                this.canReuse(prior, attrs, fileKey)) {
+                this.canReuse(prior, attrs, fileKey, immutableIdentity)) {
                 sha256 = prior.getSha256();
+                this.reusedFileCount++;
+                this.reusedBytes += attrs.size();
             } else {
                 sha256 = this.storeObject(path, attrs.size());
             }
             entries.add(new SnapshotFileEntry(
                     relative, attrs.size(), sha256,
                     attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS),
-                    fileKey));
+                    fileKey, immutableIdentity));
         }
         if (entries.isEmpty()) {
             throw new IOException(
                     "Snapshot source contains no regular files: " + sourceDir);
         }
         entries.sort(Comparator.comparing(SnapshotFileEntry::getPath));
+        this.requireUnits(entries, requiredUnits);
 
         Map<String, SnapshotFileEntry> currentFiles = new HashMap<>();
         long totalBytes = 0;
@@ -520,17 +576,152 @@ public class SnapshotRepository implements AutoCloseable {
         return manifest;
     }
 
+    private void requireUnits(List<SnapshotFileEntry> entries,
+                              Set<String> requiredUnits) throws IOException {
+        List<String> missing = new ArrayList<>();
+        for (String unit : requiredUnits) {
+            String prefix = unit + "/";
+            if (entries.stream().noneMatch(
+                    entry -> entry.getPath().startsWith(prefix))) {
+                missing.add(unit);
+            }
+        }
+        if (!missing.isEmpty()) {
+            missing.sort(Comparator.naturalOrder());
+            throw new IOException(
+                    "Snapshot source is missing required units: " + missing);
+        }
+    }
+
     private boolean canReuse(SnapshotFileEntry prior, BasicFileAttributes attrs,
-                             String fileKey) throws IOException {
-        if (prior == null || prior.getSha256() == null ||
-            !SHA256_PATTERN.matcher(prior.getSha256()).matches() ||
-            prior.getSize() != attrs.size() ||
-            prior.getLastModifiedNanos() != attrs.lastModifiedTime()
-                                                   .to(TimeUnit.NANOSECONDS) ||
-            !Objects.equals(prior.getFileKey(), fileKey)) {
+                             String fileKey, String immutableIdentity)
+                             throws IOException {
+        if (!canReuseIdentity(
+                prior, attrs.size(),
+                attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS),
+                fileKey, immutableIdentity)) {
             return false;
         }
-        return this.objectMatches(prior.getSha256(), prior.getSize());
+        // Trusted RocksDB SST identity: the database identity, SST number,
+        // filesystem key, size and mtime all match. Do not read the old
+        // object here. Full verification is a separate operation, and
+        // restore always hashes every object it consumes.
+        return this.objectAvailable(prior.getSha256(), prior.getSize());
+    }
+
+    static boolean canReuseIdentity(SnapshotFileEntry prior, long size,
+                                    long lastModifiedNanos, String fileKey,
+                                    String immutableIdentity) {
+        return prior != null && prior.getSha256() != null &&
+               SHA256_PATTERN.matcher(prior.getSha256()).matches() &&
+               immutableIdentity != null && fileKey != null &&
+               immutableIdentity.equals(prior.getImmutableIdentity()) &&
+               prior.getSize() == size &&
+               prior.getLastModifiedNanos() == lastModifiedNanos &&
+               Objects.equals(prior.getFileKey(), fileKey);
+    }
+
+    private String immutableIdentity(Path sourceRoot, Path file,
+                                     BasicFileAttributes attrs)
+                                     throws IOException {
+        if (attrs.fileKey() == null) {
+            return null;
+        }
+        String name = file.getFileName().toString();
+        if (!SST_FILE_PATTERN.matcher(name).matches()) {
+            return null;
+        }
+        Path unit = file.getParent();
+        if (unit == null || !unit.startsWith(sourceRoot)) {
+            return null;
+        }
+        String databaseIdentity = this.databaseIdentity(unit);
+        if (databaseIdentity == null) {
+            return null;
+        }
+        return "rocksdb-sst:v1:" + databaseIdentity + ":" +
+               name.substring(0, name.length() - 4);
+    }
+
+    private String databaseIdentity(Path unit) throws IOException {
+        if (this.databaseIdentities.containsKey(unit)) {
+            return this.databaseIdentities.get(unit);
+        }
+        String identity = null;
+        Path current = unit.resolve("CURRENT");
+        if (Files.isRegularFile(current, LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isSymbolicLink(current)) {
+            byte[] currentBytes = Files.readAllBytes(current);
+            this.sourceReadBytes += currentBytes.length;
+            String currentName = new String(currentBytes,
+                                            StandardCharsets.US_ASCII)
+                                       .trim();
+            if (CURRENT_MANIFEST_PATTERN.matcher(currentName).matches()) {
+                Path manifest = unit.resolve(currentName);
+                if (Files.isRegularFile(manifest, LinkOption.NOFOLLOW_LINKS) &&
+                    !Files.isSymbolicLink(manifest)) {
+                    identity = this.databaseIdentityFromManifest(manifest);
+                }
+            }
+        }
+        this.databaseIdentities.put(unit, identity);
+        return identity;
+    }
+
+    /**
+     * RocksDB writes its persistent database id into the first VersionEdit
+     * record of a MANIFEST (tag kDbId, the forward-compatible
+     * {@code (1 << 13) + 1} tag). Checkpoints do not copy the standalone
+     * IDENTITY file, so the MANIFEST is the durable source available in the
+     * checkpoint directory.
+     */
+    private String databaseIdentityFromManifest(Path manifest)
+                                               throws IOException {
+        try (InputStream in = Files.newInputStream(manifest)) {
+            byte[] header = in.readNBytes(ROCKSDB_LOG_HEADER_SIZE);
+            if (header.length != ROCKSDB_LOG_HEADER_SIZE ||
+                header[6] != ROCKSDB_FULL_RECORD) {
+                return null;
+            }
+            int length = (header[4] & 0xFF) |
+                         ((header[5] & 0xFF) << 8);
+            if (length <= 0 || length > MAX_ROCKSDB_RECORD_SIZE) {
+                return null;
+            }
+            byte[] payload = in.readNBytes(length);
+            this.sourceReadBytes += ROCKSDB_LOG_HEADER_SIZE + payload.length;
+            if (payload.length != length) {
+                return null;
+            }
+            int[] position = {0};
+            long tag = readVarint(payload, position);
+            if (tag != ROCKSDB_DB_ID_TAG) {
+                return null;
+            }
+            long size = readVarint(payload, position);
+            if (size <= 0 || size > 128 ||
+                position[0] + size > payload.length) {
+                return null;
+            }
+            String identity = new String(
+                    payload, position[0], (int) size,
+                    StandardCharsets.US_ASCII);
+            return DATABASE_ID_PATTERN.matcher(identity).matches() ?
+                   identity : null;
+        }
+    }
+
+    private static long readVarint(byte[] bytes, int[] position) {
+        long value = 0;
+        for (int shift = 0; shift < 64 && position[0] < bytes.length;
+             shift += 7) {
+            int next = bytes[position[0]++] & 0xFF;
+            value |= (long) (next & 0x7F) << shift;
+            if ((next & 0x80) == 0) {
+                return value;
+            }
+        }
+        return -1;
     }
 
     private String storeObject(Path source, long expectedSize) throws IOException {
@@ -558,6 +749,7 @@ public class SnapshotRepository implements AutoCloseable {
                         "Snapshot source file changed while being read: " +
                         source);
             }
+            this.sourceReadBytes += copied;
             String sha256 = toHex(digest.digest());
             Path target = this.objectPath(sha256);
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
@@ -567,12 +759,10 @@ public class SnapshotRepository implements AutoCloseable {
                             "Snapshot object path is not a regular file: " +
                             target);
                 }
-                if (this.objectMatches(sha256, copied)) {
-                    return sha256;
-                }
             }
             forceFile(temp);
             moveReplacing(temp, target);
+            this.objectWriteBytes += copied;
             return sha256;
         } finally {
             Files.deleteIfExists(temp);
@@ -665,11 +855,15 @@ public class SnapshotRepository implements AutoCloseable {
     }
 
     public boolean verify(SnapshotManifest manifest) throws IOException {
-        this.validateMetadata(manifest);
+        this.validateManifest(manifest);
         for (SnapshotFileEntry entry : manifest.getFiles()) {
             this.verifyObject(entry);
         }
         return true;
+    }
+
+    public void validateManifest(SnapshotManifest manifest) throws IOException {
+        this.validateMetadata(manifest);
     }
 
     public void verifyObject(SnapshotFileEntry entry) throws IOException {
@@ -841,6 +1035,13 @@ public class SnapshotRepository implements AutoCloseable {
                 !SHA256_PATTERN.matcher(entry.getSha256()).matches()) {
                 throw new IOException(
                         "Snapshot file has an invalid checksum: " +
+                    entry.getPath());
+            }
+            String identity = entry.getImmutableIdentity();
+            if (identity != null &&
+                !IMMUTABLE_IDENTITY_PATTERN.matcher(identity).matches()) {
+                throw new IOException(
+                        "Snapshot file has an invalid immutable identity: " +
                         entry.getPath());
             }
             totalBytes += entry.getSize();
@@ -972,13 +1173,14 @@ public class SnapshotRepository implements AutoCloseable {
         }
     }
 
-    private boolean objectMatches(String sha256, long size) throws IOException {
+    private boolean objectAvailable(String sha256, long size)
+                                    throws IOException {
         Path object = this.objectPath(sha256);
         if (!Files.isRegularFile(object, LinkOption.NOFOLLOW_LINKS) ||
             Files.size(object) != size) {
             return false;
         }
-        return sha256.equals(hashFile(object));
+        return true;
     }
 
     private static String hashFile(Path file) throws IOException {

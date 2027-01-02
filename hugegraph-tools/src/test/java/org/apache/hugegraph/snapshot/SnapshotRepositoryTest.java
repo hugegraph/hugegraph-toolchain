@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.time.Clock;
@@ -29,6 +30,7 @@ import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -203,6 +205,246 @@ public class SnapshotRepositoryTest {
                                   this.tree(this.restore(
                                           repository, v2,
                                           "restore-rename")));
+        }
+    }
+
+    @Test
+    public void testReuseRequiresCompleteTrustedSstIdentity() throws Exception {
+        String identity = "rocksdb-sst:v1:database-identity:123";
+        SnapshotFileEntry prior = new SnapshotFileEntry(
+                "g/000123.sst", 100L, sha256("content"), 7L,
+                "file-key", identity);
+        Assert.assertTrue(SnapshotRepository.canReuseIdentity(
+                prior, 100L, 7L, "file-key", identity));
+        Assert.assertFalse(SnapshotRepository.canReuseIdentity(
+                prior, 100L, 7L, null, identity));
+        Assert.assertFalse(SnapshotRepository.canReuseIdentity(
+                prior, 100L, 7L, "file-key", null));
+        Assert.assertFalse(SnapshotRepository.canReuseIdentity(
+                prior, 100L, 7L, "other-key", identity));
+        Assert.assertFalse(SnapshotRepository.canReuseIdentity(
+                prior, 100L, 8L, "file-key", identity));
+        Assert.assertFalse(SnapshotRepository.canReuseIdentity(
+                prior, 101L, 7L, "file-key", identity));
+
+        SnapshotFileEntry mutable = new SnapshotFileEntry(
+                "g/CURRENT", 16L, sha256("MANIFEST-000001\n"), 7L,
+                "file-key");
+        Assert.assertFalse(SnapshotRepository.canReuseIdentity(
+                mutable, 16L, 7L, "file-key", null));
+    }
+
+    @Test
+    public void testSstWithoutDatabaseIdentityIsArchivedEveryTime()
+                                                               throws Exception {
+        Path backup = this.temporary.newFolder("backup").toPath();
+        Path source = this.temporary.newFolder("checkpoint").toPath();
+        this.write(source, "g/000001.sst", "sst-without-db-identity", 1);
+
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backup, GRAPH)) {
+            repository.lock();
+            SnapshotManifest first = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0, CLOCK);
+            Assert.assertNull(
+                    first.getFiles().get(0).getImmutableIdentity());
+            SnapshotManifest second = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0, CLOCK);
+            Assert.assertEquals(0,
+                                repository.lastCaptureStatistics()
+                                          .reusedFileCount());
+            Assert.assertEquals(0L,
+                                repository.lastCaptureStatistics()
+                                          .repositoryReadBytes());
+            SnapshotFileEntry sst = second.getFiles().get(0);
+            Assert.assertEquals(sha256("sst-without-db-identity"),
+                                sst.getSha256());
+        }
+    }
+
+    @Test
+    public void testBackupRequiresExpectedUnitsBeforePublishing()
+                                                               throws Exception {
+        Path backup = this.temporary.newFolder("backup-units").toPath();
+        Path source = this.temporary.newFolder("checkpoint-units").toPath();
+        for (String unit : new String[]{"g", "m", "s"}) {
+            this.writeRocksDbUnit(source, unit, "database-" + unit);
+            this.write(source, unit + "/000001.sst", "sst-" + unit, 1);
+        }
+
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backup, GRAPH)) {
+            repository.lock();
+            SnapshotManifest first = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0, CLOCK,
+                    Set.of("g", "m", "s"));
+            Path unitS = source.resolve("s");
+            Files.delete(unitS.resolve("000001.sst"));
+            Files.delete(unitS.resolve("CURRENT"));
+            Files.delete(unitS.resolve("MANIFEST-000001"));
+            Files.delete(unitS);
+
+            IOException failure = (IOException) Assert.assertThrows(
+                    IOException.class,
+                    () -> repository.backup(
+                            source, SnapshotMode.INCREMENTAL, 1, CLOCK,
+                            Set.of("g", "m", "s")));
+            Assert.assertContains("missing required units", failure.getMessage());
+            Assert.assertContains("[s]", failure.getMessage());
+            Assert.assertEquals(1, repository.listManifests().size());
+            Assert.assertTrue(repository.verify(first));
+        }
+    }
+
+    @Test
+    public void testSameSstNameInDifferentUnitsIsIndependent()
+                                                              throws Exception {
+        Path backup = this.temporary.newFolder("backup-duplicates").toPath();
+        Path source = this.temporary.newFolder("checkpoint-duplicates")
+                                      .toPath();
+        this.writeRocksDbUnit(source, "g", "database-g");
+        this.writeRocksDbUnit(source, "m", "database-m");
+        this.write(source, "g/000123.sst", "graph-unit", 1);
+        this.write(source, "m/000123.sst", "schema-unit", 2);
+
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backup, GRAPH)) {
+            repository.lock();
+            SnapshotManifest manifest = repository.backup(
+                    source, SnapshotMode.FULL, 0, CLOCK,
+                    Set.of("g", "m"));
+            SnapshotFileEntry graph = manifest.getFiles().stream()
+                    .filter(entry -> entry.getPath()
+                                          .equals("g/000123.sst"))
+                    .findFirst().orElseThrow();
+            SnapshotFileEntry schema = manifest.getFiles().stream()
+                    .filter(entry -> entry.getPath()
+                                          .equals("m/000123.sst"))
+                    .findFirst().orElseThrow();
+            Assert.assertNotEquals(graph.getSha256(), schema.getSha256());
+            if (graph.getImmutableIdentity() != null) {
+                Assert.assertNotNull(schema.getImmutableIdentity());
+                Assert.assertNotEquals(graph.getImmutableIdentity(),
+                                       schema.getImmutableIdentity());
+            }
+            Path restored = this.temporary.newFolder("restore-duplicates")
+                                         .toPath();
+            repository.materialize(manifest, restored);
+            Assert.assertEquals("graph-unit", new String(
+                    Files.readAllBytes(restored.resolve("g/000123.sst")),
+                    StandardCharsets.UTF_8));
+            Assert.assertEquals("schema-unit", new String(
+                    Files.readAllBytes(restored.resolve("m/000123.sst")),
+                    StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    public void testSameSizeMetadataRewriteIsNotReused() throws Exception {
+        Path backup = this.temporary.newFolder("backup").toPath();
+        Path source = this.temporary.newFolder("checkpoint").toPath();
+        Path unit = this.writeRocksDbUnit(source, "g", "database-one");
+        this.write(source, "g/000001.sst", "sst-one", 1);
+        Path current = unit.resolve("CURRENT");
+        Path manifest = unit.resolve("MANIFEST-000001");
+
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backup, GRAPH)) {
+            repository.lock();
+            SnapshotManifest first = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0, CLOCK);
+            FileTime originalTime = Files.getLastModifiedTime(current);
+            FileTime originalManifestTime =
+                    Files.getLastModifiedTime(manifest);
+            byte[] manifestBytes = Files.readAllBytes(manifest);
+            Path secondManifest = unit.resolve("MANIFEST-000002");
+            Files.write(secondManifest, manifestBytes);
+            Files.setLastModifiedTime(secondManifest,
+                                      originalManifestTime);
+            Files.write(current,
+                        bytes("MANIFEST-000002\n"));
+            Files.setLastModifiedTime(current, originalTime);
+
+            SnapshotManifest second = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0, CLOCK);
+            SnapshotFileEntry currentEntry = second.getFiles().stream()
+                    .filter(entry -> entry.getPath().equals("g/CURRENT"))
+                    .findFirst().orElseThrow();
+            SnapshotFileEntry firstCurrent = first.getFiles().stream()
+                    .filter(entry -> entry.getPath().equals("g/CURRENT"))
+                    .findFirst().orElseThrow();
+            Assert.assertNotEquals(firstCurrent.getSha256(),
+                                   currentEntry.getSha256());
+            Assert.assertEquals(sha256("MANIFEST-000002\n"),
+                                currentEntry.getSha256());
+            Assert.assertNull(currentEntry.getImmutableIdentity());
+            Assert.assertEquals(2, second.getAddedFileCount());
+
+            Path restored = this.temporary.newFolder("restore-metadata")
+                                         .toPath();
+            repository.materialize(second, restored);
+            Assert.assertArrayEquals(
+                    bytes("MANIFEST-000002\n"),
+            Files.readAllBytes(restored.resolve("g/CURRENT")));
+            Assert.assertArrayEquals(
+                    manifestBytes,
+                    Files.readAllBytes(
+                            restored.resolve("g/MANIFEST-000002")));
+        }
+    }
+
+    @Test
+    public void testTrustedSstSkipsRepositoryReadsButVerifyStillDetects()
+                                                               throws Exception {
+        Path backup = this.temporary.newFolder("backup").toPath();
+        Path source = this.temporary.newFolder("checkpoint").toPath();
+        this.writeRocksDbUnit(source, "g", "database-one");
+        Path sst = this.write(source, "g/000001.sst",
+                              "sst-content-".repeat(400), 1);
+        String fileKey = Files.readAttributes(
+                sst, BasicFileAttributes.class).fileKey() == null ? null :
+                         Files.readAttributes(sst, BasicFileAttributes.class)
+                              .fileKey().toString();
+        Assume.assumeTrue(
+                "The fast path requires a filesystem file key (POSIX)",
+                fileKey != null);
+
+        try (SnapshotRepository repository =
+                     new SnapshotRepository(backup, GRAPH)) {
+            repository.lock();
+            SnapshotManifest first = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0, CLOCK);
+            SnapshotFileEntry sstEntry = first.getFiles().stream()
+                    .filter(entry -> entry.getPath().equals("g/000001.sst"))
+                    .findFirst().orElseThrow();
+            Assert.assertTrue(sstEntry.getImmutableIdentity()
+                                      .startsWith("rocksdb-sst:v1:"));
+            Path object = this.object(repository, sstEntry.getSha256());
+            long size = Files.size(object);
+            Files.write(object, new byte[(int) size]);
+
+            SnapshotManifest second = repository.backup(
+                    source, SnapshotMode.INCREMENTAL, 0, CLOCK);
+            Assert.assertEquals(1,
+                                repository.lastCaptureStatistics()
+                                          .reusedFileCount());
+            Assert.assertEquals(0L,
+                                repository.lastCaptureStatistics()
+                                          .repositoryReadBytes());
+            Assert.assertEquals(sstEntry.getSha256(),
+                                second.getFiles().stream()
+                                      .filter(entry -> entry.getPath()
+                                                            .equals("g/000001.sst"))
+                                      .findFirst().orElseThrow().getSha256());
+            Assert.assertThrows(IOException.class,
+                                () -> repository.verify(second));
+
+            SnapshotManifest repaired = repository.backup(
+                    source, SnapshotMode.FULL, 0, CLOCK);
+            Assert.assertTrue(repository.verify(repaired));
+            Assert.assertArrayEquals(
+                    bytes("sst-content-".repeat(400)),
+                    Files.readAllBytes(object));
         }
     }
 
@@ -539,6 +781,28 @@ public class SnapshotRepositoryTest {
                 path, FileTime.from(Instant.parse("2026-12-31T00:00:00Z")
                                            .plusSeconds(seconds)));
         return path;
+    }
+
+    private Path writeRocksDbUnit(Path source, String unitName,
+                                  String databaseId) throws IOException {
+        Path unit = source.resolve(unitName);
+        Files.createDirectories(unit);
+        Files.write(unit.resolve("CURRENT"),
+                    bytes("MANIFEST-000001\n"));
+        byte[] identity = databaseId.getBytes(StandardCharsets.US_ASCII);
+        byte[] payload = new byte[3 + identity.length];
+        // kDbId = (kTagSafeIgnoreMask | 1), encoded as a varint.
+        payload[0] = (byte) 0x81;
+        payload[1] = 0x40;
+        payload[2] = (byte) identity.length;
+        System.arraycopy(identity, 0, payload, 3, identity.length);
+        byte[] record = new byte[7 + payload.length];
+        record[4] = (byte) (payload.length & 0xFF);
+        record[5] = (byte) ((payload.length >> 8) & 0xFF);
+        record[6] = 1;
+        System.arraycopy(payload, 0, record, 7, payload.length);
+        Files.write(unit.resolve("MANIFEST-000001"), record);
+        return unit;
     }
 
     private void assertTreeEquals(Map<String, byte[]> expected,
