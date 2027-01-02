@@ -79,6 +79,16 @@ public final class LoadOptions implements Cloneable {
             description = "Write benchmark batches to HStore with --pd-peers (requires -Pbypass).")
     public boolean direct = false;
 
+    @Parameter(names = {"--direct-fast-path"}, required = false, arity = 1,
+               description = "Opt-in raw byte[] fast path for eligible FILE CSV/TEXT sources " +
+                             "under --direct true (requires -Pbypass).")
+    public boolean directFastPath = false;
+
+    @Parameter(names = {"--direct-src-cache"}, required = false, arity = 1,
+               description = "Opt-in per-worker source-vertex encoding/hash cache for " +
+                             "--direct-fast-path (useful for sorted string IDs).")
+    public boolean directSrcCache = false;
+
     @Parameter(names = {"--route-type"}, required = false, arity = 1,
             description = "Used to select service url; [NODE_PORT(default), " +
                     "DDS, BOTH]")

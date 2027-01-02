@@ -174,7 +174,7 @@ public final class HugeGraphLoader {
 
     public HugeGraphLoader(LoadOptions options, LoadMapping mapping, boolean saveProgress) {
         validateReplayOptions(options);
-        if (options.direct) {
+        if (options.direct || options.directFastPath || options.directSrcCache) {
             DirectWriter.validate(options, mapping.structs());
         }
         for (ShortIdConfig config : options.shorterIDConfigs) {
@@ -286,11 +286,15 @@ public final class HugeGraphLoader {
                 this.clearAllDataIfNeeded();
             }
             this.prepareSchema();
-            if (this.options.direct) {
+            if (this.options.direct || this.options.directFastPath || this.options.directSrcCache) {
                 this.context.openDirectWriter(this.mapping.structs());
                 LOG.info("Writing batches directly to HStore");
             }
-            this.loadInputs();
+            if (this.options.directFastPath) {
+                this.loadDirectFast();
+            } else {
+                this.loadInputs();
+            }
             // Print load summary
             Printer.printSummary(this.context);
         } catch (Throwable t) {
@@ -725,6 +729,22 @@ public final class HugeGraphLoader {
         return !struct.skip() && struct.input() instanceof FileSource source &&
                source.type() == SourceType.FILE && source.format() == FileFormat.CSV &&
                source.compression() == Compression.NONE && source.splitCount() <= 1;
+    }
+
+    private void loadDirectFast() {
+        Printer.printRealtimeProgress(this.context);
+        LoadSummary summary = this.context.summary();
+        summary.initMetrics(this.mapping);
+        summary.startTotalTimer();
+        try {
+            DirectWriter.loadFast(this.context.directWriter(), this.context, this.mapping.structs());
+            this.context.throwIfFailed();
+        } finally {
+            summary.calculateTotalTime(ElemType.VERTEX);
+            summary.calculateTotalTime(ElemType.EDGE);
+            summary.stopTotalTimer();
+        }
+        Printer.printFinalProgress(this.context);
     }
 
     private void loadInputs() {
