@@ -178,7 +178,7 @@ public final class HstoreFastFileLoader {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     context.failLoading(e);
-                    firstFailure.compareAndSet(null, e);
+                    recordFailure(firstFailure, e);
                 } catch (Throwable t) {
                     Throwable cause = t.getCause() != null ? t.getCause() : t;
                     context.failLoading(cause);
@@ -207,15 +207,18 @@ public final class HstoreFastFileLoader {
                 processFile(sink, context, options, tasks.get(idx), buf);
             }
         } catch (Throwable failure) {
-            boolean rolledBack = false;
-            if (sink != null) {
-                sink.rollback(failure);
-                rolledBack = true;
-            }
             context.failLoading(failure);
             recordFailure(firstFailure, failure);
-            if (rolledBack) {
-                sink = null;
+            BatchSink toRollback = sink;
+            sink = null;
+            if (toRollback != null) {
+                try {
+                    toRollback.rollback(failure);
+                } catch (Throwable rollbackFailure) {
+                    if (rollbackFailure != failure) {
+                        failure.addSuppressed(rollbackFailure);
+                    }
+                }
             }
         } finally {
             if (sink != null) {
@@ -1120,7 +1123,9 @@ public final class HstoreFastFileLoader {
             try {
                 this.rollback.invokeExact(failure);
             } catch (Throwable t) {
-                if (failure != null && failure != t) {
+                if (failure == null) {
+                    rethrowIfFailed(t);
+                } else if (failure != t) {
                     failure.addSuppressed(t);
                 }
             }

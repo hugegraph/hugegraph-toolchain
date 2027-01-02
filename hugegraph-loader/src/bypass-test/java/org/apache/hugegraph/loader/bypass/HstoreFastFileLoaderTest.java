@@ -515,6 +515,24 @@ public class HstoreFastFileLoaderTest {
         Assert.assertEquals(1, commitFail.rollbacks.get());
         Assert.assertEquals(0L, ctx2.summary().vertexLoaded());
         Assert.assertEquals(2L, ctx2.summary().totalInsertFailures());
+
+        // Rollback throwing must preserve the original failure, attach suppressed, and skip close().
+        RecordingSink rollbackFail = new RecordingSink();
+        rollbackFail.commitFailure = new RuntimeException("primary-commit");
+        rollbackFail.rollbackFailure = new RuntimeException("secondary-rollback");
+        LoadContext ctx3 = newContext(options, struct);
+        try {
+            HstoreFastFileLoader.load(() -> rollbackFail, ctx3, List.of(struct));
+            Assert.fail("Expected primary commit failure");
+        } catch (RuntimeException expected) {
+            Assert.assertEquals("primary-commit", expected.getMessage());
+            Assert.assertEquals(1, expected.getSuppressed().length);
+            Assert.assertEquals("secondary-rollback", expected.getSuppressed()[0].getMessage());
+        }
+        Assert.assertEquals(1, rollbackFail.rollbacks.get());
+        Assert.assertEquals(0, rollbackFail.closes.get());
+        Assert.assertTrue(ctx3.stopped());
+        Assert.assertFalse(ctx3.noError());
     }
 
     @Test
@@ -789,6 +807,7 @@ public class HstoreFastFileLoaderTest {
         private final AtomicInteger closes = new AtomicInteger();
         private volatile boolean acceptPuts = true;
         private volatile RuntimeException commitFailure;
+        private volatile RuntimeException rollbackFailure;
 
         @Override
         public boolean put(String table, HgOwnerKey key, int code, byte[] value) {
@@ -810,6 +829,9 @@ public class HstoreFastFileLoaderTest {
         @Override
         public void rollback(Throwable failure) {
             this.rollbacks.incrementAndGet();
+            if (this.rollbackFailure != null) {
+                throw this.rollbackFailure;
+            }
         }
 
         @Override
@@ -831,6 +853,15 @@ public class HstoreFastFileLoaderTest {
         Assert.assertEquals(1, holder.worker.commits);
         Assert.assertEquals(1, holder.worker.rollbacks);
         Assert.assertEquals(1, holder.worker.closes);
+
+        // BoundBatchSink.rollback(null) must rethrow instead of swallowing.
+        holder.worker.rollbackFailure = new RuntimeException("rb-null");
+        try {
+            bound.rollback(null);
+            Assert.fail("Expected rollback(null) to rethrow");
+        } catch (RuntimeException expected) {
+            Assert.assertEquals("rb-null", expected.getMessage());
+        }
     }
 
     private static final class FakeBatchWorkerHolder {
@@ -848,6 +879,7 @@ public class HstoreFastFileLoaderTest {
             private int commits;
             private int rollbacks;
             private int closes;
+            private RuntimeException rollbackFailure;
 
             @Override
             public boolean put(String table, HgOwnerKey key, int code, byte[] value) {
@@ -863,6 +895,9 @@ public class HstoreFastFileLoaderTest {
             @Override
             public void rollback(Throwable failure) {
                 this.rollbacks++;
+                if (this.rollbackFailure != null) {
+                    throw this.rollbackFailure;
+                }
             }
 
             @Override
