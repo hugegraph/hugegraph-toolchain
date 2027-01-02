@@ -309,6 +309,7 @@ cd hugegraph-hubble/apache-hugegraph-hubble-*/bin
 
 **Key Features**:
 - Backup and restore graphs
+- Physical incremental backups and point-in-time RocksDB restores
 - Graph migration
 - Graph cloning
 - Metadata management
@@ -324,6 +325,11 @@ bin/hugegraph backup -t all -d ./backup
 # Restore graph
 bin/hugegraph restore -t all -d ./backup
 ```
+
+For single-node RocksDB deployments, use `snapshot-backup`,
+`snapshot-restore` and `snapshot-verify` for checkpoint-based incremental
+backups and independent integrity inspection. See
+[physical snapshot backup and restore](./docs/physical-snapshot-backup.md).
 
 📁 [Source](./hugegraph-tools)
 

@@ -31,6 +31,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.hugegraph.api.API;
 import org.apache.hugegraph.constant.AuthRestoreConflictStrategy;
 import org.apache.hugegraph.manager.TasksManager;
+import org.apache.hugegraph.snapshot.SnapshotMode;
 import org.apache.hugegraph.structure.constant.GraphMode;
 import org.apache.hugegraph.structure.constant.HugeType;
 import org.apache.hugegraph.util.E;
@@ -79,6 +80,10 @@ public class SubCommands {
         this.commands.put("schedule-backup", new ScheduleBackup());
         this.commands.put("dump", new DumpGraph());
         this.commands.put("restore", new Restore());
+        this.commands.put("snapshot-backup", new SnapshotBackup());
+        this.commands.put("snapshot-restore", new SnapshotRestore());
+        this.commands.put("snapshot-list", new SnapshotList());
+        this.commands.put("snapshot-verify", new SnapshotVerify());
         this.commands.put("migrate", new Migrate());
 
         this.commands.put("deploy", new Deploy());
@@ -239,6 +244,159 @@ public class SubCommands {
 
         public void types(List<HugeType> types) {
             this.types.types = types;
+        }
+    }
+
+    @Parameters(commandDescription = "Back up a RocksDB graph using physical " +
+                                     "Server checkpoints and a versioned, " +
+                                     "content-addressed snapshot repository. " +
+                                     "The checkpoint directory must be visible " +
+                                     "on this host (single-node/shared Filesystem).")
+    public static class SnapshotBackup {
+
+        @Parameter(names = {"--directory", "-d"}, required = true,
+                   description = "Snapshot repository root directory")
+        private String directory;
+
+        @Parameter(names = {"--mode", "-m"},
+                   validateWith = {SnapshotModeValidator.class},
+                   description = "Backup mode: incremental (default; the " +
+                                 "first run creates a full baseline) or full")
+        private String mode = "incremental";
+
+        @Parameter(names = {"--keep-num"},
+                   validateWith = {NonNegativeValidator.class},
+                   description = "Number of newest versions to retain, " +
+                                 "0 keeps all versions")
+        private int keepNum = 0;
+
+        @Parameter(names = {"--snapshot-dir"}, required = true,
+                   description = "HugeGraph Server graph checkpoint " +
+                                 "root to create, normally " +
+                                 "<server>/rocksdb-data/snapshot_data " +
+                                 "(contains the per-store g/m/s directories)")
+        private String snapshotDir;
+
+        @Parameter(names = {"--no-clean-snapshot"},
+                   description = "Keep the Server checkpoint directory " +
+                                 "after the command")
+        private boolean noCleanSnapshot = false;
+
+        public String directory() {
+            return this.directory;
+        }
+
+        public String mode() {
+            return this.mode;
+        }
+
+        public int keepNum() {
+            return this.keepNum;
+        }
+
+        public String snapshotDir() {
+            return this.snapshotDir;
+        }
+
+        public boolean cleanSnapshot() {
+            return !this.noCleanSnapshot;
+        }
+    }
+
+    @Parameters(commandDescription = "Restore a physical snapshot version by " +
+                                     "materializing it in the Server checkpoint " +
+                                     "directory and calling snapshot_resume. " +
+                                     "This replaces the graph's data; stop " +
+                                     "writes and pass --confirm.")
+    public static class SnapshotRestore {
+
+        @Parameter(names = {"--directory", "-d"}, required = true,
+                   description = "Snapshot repository root directory")
+        private String directory;
+
+        @Parameter(names = {"--snapshot-dir"}, required = true,
+                   description = "HugeGraph Server graph checkpoint " +
+                                 "directory used to stage the selected version")
+        private String snapshotDir;
+
+        @Parameter(names = {"--version"},
+                   description = "Numeric snapshot version to restore; the " +
+                                 "newest version is restored by default")
+        private Long version;
+
+        @Parameter(names = {"--backup-id"},
+                   description = "Snapshot backup id to restore; the newest " +
+                                 "version is restored by default")
+        private String backupId;
+
+        @Parameter(names = {"--confirm"},
+                   description = "Confirm replacing the target graph's " +
+                                 "physical data; required")
+        private boolean confirm = false;
+
+        public String directory() {
+            return this.directory;
+        }
+
+        public String snapshotDir() {
+            return this.snapshotDir;
+        }
+
+        public Long version() {
+            return this.version;
+        }
+
+        public String backupId() {
+            return this.backupId;
+        }
+
+        public boolean confirm() {
+            return this.confirm;
+        }
+
+    }
+
+    @Parameters(commandDescription = "List physical snapshot versions stored " +
+                                     "for a graph")
+    public static class SnapshotList {
+
+        @Parameter(names = {"--directory", "-d"}, required = true,
+                   description = "Snapshot repository root directory")
+        private String directory;
+
+        public String directory() {
+            return this.directory;
+        }
+    }
+
+    @Parameters(commandDescription = "Hash every object referenced by the " +
+                                     "selected or all retained physical " +
+                                     "snapshot versions")
+    public static class SnapshotVerify {
+
+        @Parameter(names = {"--directory", "-d"}, required = true,
+                   description = "Snapshot repository root directory")
+        private String directory;
+
+        @Parameter(names = {"--version"},
+                   description = "Numeric snapshot version to verify; all " +
+                                 "retained versions are verified by default")
+        private Long version;
+
+        @Parameter(names = {"--backup-id"},
+                   description = "Snapshot backup id to verify")
+        private String backupId;
+
+        public String directory() {
+            return this.directory;
+        }
+
+        public Long version() {
+            return this.version;
+        }
+
+        public String backupId() {
+            return this.backupId;
         }
     }
 
@@ -1258,6 +1416,35 @@ public class SubCommands {
             if (!file.exists() || !file.isDirectory()) {
                 throw new ParameterException(String.format(
                           "Invalid value of argument '%s': '%s'", name, value));
+            }
+        }
+    }
+
+    public static class SnapshotModeValidator implements IParameterValidator {
+
+        @Override
+        public void validate(String name, String value) {
+            try {
+                SnapshotMode.parse(value);
+            } catch (IllegalArgumentException e) {
+                throw new ParameterException(
+                        "Parameter " + name + " is invalid: " + e.getMessage());
+            }
+        }
+    }
+
+    public static class NonNegativeValidator implements IParameterValidator {
+
+        @Override
+        public void validate(String name, String value) {
+            try {
+                if (Long.parseLong(value) < 0) {
+                    throw new NumberFormatException("negative");
+                }
+            } catch (NumberFormatException e) {
+                throw new ParameterException(
+                        "Parameter " + name + " requires a non-negative " +
+                        "integer, got '" + value + "'");
             }
         }
     }

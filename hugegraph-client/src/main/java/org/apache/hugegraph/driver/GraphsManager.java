@@ -107,6 +107,25 @@ public class GraphsManager {
     }
 
     /**
+     * Create a RocksDB checkpoint of the graph. The Server owns the snapshot
+     * directory; see hugegraph-tools' snapshot commands for physical backup.
+     */
+    public Map<String, String> createSnapshot(String graph) {
+        return this.graphsAPI.createSnapshot(graph);
+    }
+
+    /**
+     * Restore the Server checkpoint directory prepared by hugegraph-tools.
+     */
+    public Map<String, String> resumeSnapshot(String graph) {
+        return this.graphsAPI.resumeSnapshot(graph);
+    }
+
+    public void checkSnapshotSupport() {
+        this.graphsAPI.checkSnapshotSupport();
+    }
+
+    /**
      * @deprecated Current Server per-graph management accepts only update.
      *             Use {@link #reload()} for a whole-server graph reload.
      */
