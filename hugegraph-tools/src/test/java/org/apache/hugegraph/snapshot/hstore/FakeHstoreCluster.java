@@ -36,9 +36,12 @@ final class FakeHstoreCluster implements HstoreCluster {
     private boolean running;
     private int stopCount;
     private int startCount;
+    private int stopFailureAt = -1;
     private int startFailureAt = -1;
     private boolean failTopology;
     private Runnable afterStop;
+    private Runnable beforeStop;
+    private Runnable beforeStart;
 
     FakeHstoreCluster(Path root) throws IOException {
         this("hugegraph", defaultNodes(root));
@@ -100,8 +103,14 @@ final class FakeHstoreCluster implements HstoreCluster {
     }
 
     @Override
-    public void stopAll() {
+    public void stopAll() throws IOException {
         this.stopCount++;
+        if (this.beforeStop != null) {
+            this.beforeStop.run();
+        }
+        if (this.stopCount == this.stopFailureAt) {
+            throw new IOException("simulated stop failure");
+        }
         this.running = false;
         if (this.afterStop != null) {
             this.afterStop.run();
@@ -111,6 +120,9 @@ final class FakeHstoreCluster implements HstoreCluster {
     @Override
     public void startAll() throws Exception {
         this.startCount++;
+        if (this.beforeStart != null) {
+            this.beforeStart.run();
+        }
         if (this.startCount == this.startFailureAt) {
             throw new IOException("simulated start failure");
         }
@@ -135,6 +147,18 @@ final class FakeHstoreCluster implements HstoreCluster {
 
     void afterStop(Runnable action) {
         this.afterStop = action;
+    }
+
+    void beforeStop(Runnable action) {
+        this.beforeStop = action;
+    }
+
+    void beforeStart(Runnable action) {
+        this.beforeStart = action;
+    }
+
+    void failStopAt(int invocation) {
+        this.stopFailureAt = invocation;
     }
 
     void failStartAt(int invocation) {

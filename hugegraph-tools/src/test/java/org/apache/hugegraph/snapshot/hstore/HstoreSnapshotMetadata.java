@@ -25,12 +25,15 @@ public class HstoreSnapshotMetadata {
     public static final int FORMAT_VERSION = 1;
     public static final String KIND = "hstore-cold-cluster";
     public static final String CONSISTENCY = "cold";
+    public static final String TOPOLOGY_PHASE_PRE_STOP = "pre-stop";
 
     private int formatVersion = FORMAT_VERSION;
     private String kind = KIND;
     private String consistency = CONSISTENCY;
     private String graph;
     private String capturedAt;
+    private String topologyPhase = TOPOLOGY_PHASE_PRE_STOP;
+    private String topologyCapturedAt;
     private List<Node> nodes = new ArrayList<>();
     private HstoreClusterTopology topology;
 
@@ -72,6 +75,22 @@ public class HstoreSnapshotMetadata {
 
     public void setCapturedAt(String capturedAt) {
         this.capturedAt = capturedAt;
+    }
+
+    public String getTopologyPhase() {
+        return this.topologyPhase;
+    }
+
+    public void setTopologyPhase(String topologyPhase) {
+        this.topologyPhase = topologyPhase;
+    }
+
+    public String getTopologyCapturedAt() {
+        return this.topologyCapturedAt;
+    }
+
+    public void setTopologyCapturedAt(String topologyCapturedAt) {
+        this.topologyCapturedAt = topologyCapturedAt;
     }
 
     public List<Node> getNodes() {

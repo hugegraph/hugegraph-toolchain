@@ -152,21 +152,43 @@ The staged tree contains `cluster.json` plus one `nodes/<service>` directory
 for every data node. `cluster.json` records the graph, capture time, node
 inventory, raw PD health/members/Stores/partitions/graphs responses, the
 Server `/versions` response and Compose image references. It does not record
-the PD secret.
+the PD secret. The topology is captured while the cluster is healthy before
+any service is stopped and is marked with `topologyPhase=pre-stop` and a
+separate `topologyCapturedAt`. Store shutdown can move leaders and change
+terms, so this topology is audit metadata rather than an exact Raft position.
+Restore does not reconstruct Raft state from it; the complete PD and Store
+directories are restored together.
 
 The runner authenticates every PD REST request. Depending on the image, even
 `/v1/health` may require the same Basic credentials; the Server `/versions`
 request is unauthenticated.
 
-The runner refuses to publish if any data node directory is missing or empty,
-if topology capture fails, or if any copy/repository step fails. It restarts a
+The runner refuses to use a backup destination whose repository, work or
+rollback paths overlap any live PD/Store data directory. Paths are resolved
+through existing ancestors so a symlinked destination cannot hide an overlap.
+It refuses to publish if any data node directory is missing or empty, if
+topology capture fails, or if any copy or repository step fails. It restarts a
 cluster it stopped. If repository publication succeeded but restart failed,
 the operation reports that the complete manifest exists and that the restart
-failed; it does not claim the capture was incomplete.
+failed; it does not claim the capture was incomplete. `SnapshotRepository`
+hashes each object during ingest; restore verifies every object again before
+changing data.
 
-Restore verifies the manifest and every object hash, materializes to staging
-and validates the metadata node set before stopping the cluster. It copies the
-current node directories to:
+Backup and restore operations take a cross-process lock derived from the
+cluster data directories. The repository lock is held for the same full
+maintenance sequence, including recovery and restart, so a second backup or
+restore cannot interleave with a stopped cluster.
+
+Restore verifies the manifest and every object hash, materializes to staging,
+validates the metadata node set, and prepares the replacement directories
+before stopping the cluster. On POSIX file systems it also applies the live
+node tree's owner, group and permissions to the replacement tree. The runner
+must therefore run as root or as the owner identity used by the HugeGraph
+containers (for the Compose topology, UID/GID `10001:10001`); if the ownership
+cannot be preserved, restore fails before entering the maintenance window.
+Non-POSIX file systems skip this ownership step.
+
+After stopping all services, restore copies the current node directories to:
 
 ```text
 <backup-dir>/hstore-poc-rollbacks/rollback-<backup-id>-<suffix>/
@@ -177,6 +199,11 @@ If startup fails after replacement, the runner stops any partially started
 cluster, reverses the directory swaps and starts the original data again. A
 recovery failure is reported with the rollback path and must be handled by an
 operator.
+
+Restore always stops and restarts the complete Server, Stores and PD. The
+Server's in-memory schema, vertex and edge caches are therefore rebuilt from
+restored state; preserving those caches across restore without a restart is
+not a goal of this PoC.
 
 The public `hugegraph snapshot-backup`, `snapshot-restore` and `snapshot-list`
 commands are unchanged and still target the single-node RocksDB path.

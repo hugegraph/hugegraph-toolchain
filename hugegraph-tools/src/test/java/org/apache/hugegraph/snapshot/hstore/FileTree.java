@@ -23,8 +23,13 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -112,6 +117,82 @@ final class FileTree {
             });
         } catch (DirectoryScanException e) {
             throw e.cause;
+        }
+    }
+
+    /**
+     * Apply the live node tree's POSIX ownership and permission policy to a
+     * replacement tree before it is swapped into place. Existing paths keep
+     * their live owner/group/mode; new paths inherit the live node root's
+     * owner/group and a writable equivalent. Non-POSIX file systems are left
+     * untouched.
+     */
+    static void applyPosixMetadata(Path liveDirectory, Path replacement)
+                                                               throws IOException {
+        Path live = liveDirectory.toAbsolutePath().normalize();
+        Path target = replacement.toAbsolutePath().normalize();
+        PosixFileAttributeView liveView = Files.getFileAttributeView(
+                live, PosixFileAttributeView.class,
+                LinkOption.NOFOLLOW_LINKS);
+        if (liveView == null) {
+            return;
+        }
+        PosixFileAttributes root = liveView.readAttributes();
+        List<Path> targetPaths;
+        try (Stream<Path> stream = Files.walk(target)) {
+            targetPaths = stream.sorted().collect(Collectors.toList());
+        }
+        for (Path path : targetPaths) {
+            BasicFileAttributes targetAttrs = Files.readAttributes(
+                    path, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (targetAttrs.isSymbolicLink()) {
+                throw new IOException(
+                        "Restore target contains a symbolic link: " + path);
+            }
+            Path relative = target.relativize(path);
+            Path livePath = relative.toString().isEmpty() ?
+                            live : live.resolve(relative.toString());
+            PosixFileAttributes desired = root;
+            boolean matchedLive = relative.toString().isEmpty();
+            if (!relative.toString().isEmpty() &&
+                Files.exists(livePath, LinkOption.NOFOLLOW_LINKS)) {
+                BasicFileAttributes liveAttrs = Files.readAttributes(
+                        livePath, BasicFileAttributes.class,
+                        LinkOption.NOFOLLOW_LINKS);
+                if (!liveAttrs.isSymbolicLink() &&
+                    liveAttrs.isDirectory() == targetAttrs.isDirectory() &&
+                    liveAttrs.isRegularFile() ==
+                    targetAttrs.isRegularFile()) {
+                    desired = Files.readAttributes(
+                            livePath, PosixFileAttributes.class,
+                            LinkOption.NOFOLLOW_LINKS);
+                    matchedLive = true;
+                }
+            }
+            PosixFileAttributeView targetView = Files.getFileAttributeView(
+                    path, PosixFileAttributeView.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (targetView == null) {
+                throw new IOException(
+                        "POSIX attributes are not available for " + path);
+            }
+            targetView.setOwner(desired.owner());
+            targetView.setGroup(desired.group());
+            Set<PosixFilePermission> permissions =
+                    EnumSet.noneOf(PosixFilePermission.class);
+            permissions.addAll(desired.permissions());
+            if (!matchedLive) {
+                if (targetAttrs.isDirectory()) {
+                    permissions.add(PosixFilePermission.OWNER_READ);
+                    permissions.add(PosixFilePermission.OWNER_WRITE);
+                    permissions.add(PosixFilePermission.OWNER_EXECUTE);
+                } else {
+                    permissions.add(PosixFilePermission.OWNER_READ);
+                    permissions.add(PosixFilePermission.OWNER_WRITE);
+                }
+            }
+            targetView.setPermissions(permissions);
         }
     }
 

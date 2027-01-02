@@ -27,6 +27,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.hugegraph.snapshot.SnapshotManifest;
 import org.apache.hugegraph.snapshot.SnapshotRepository;
@@ -164,6 +165,92 @@ public class HstoreColdSnapshotRestoreTest {
         Assert.assertTrue(cluster.isRunning());
         Assert.assertEquals("current-before-restore",
                             Files.readString(pd.resolve("node.dat")));
+    }
+
+    @Test
+    public void testRestoreRejectsRepositoryInsideNodeDirectory()
+                                                               throws Exception {
+        Path backup = this.temporary.newFolder("overlap-restore").toPath();
+        FakeHstoreCluster cluster = new FakeHstoreCluster(
+                this.temporary.newFolder("overlap-restore-cluster").toPath());
+        new HstoreColdSnapshot(cluster, backup, CLOCK).backup();
+        Path unsafeBackup = cluster.nodes().get(3).dataDirectory()
+                                   .resolve("repository");
+        HstoreColdSnapshot unsafe = new HstoreColdSnapshot(
+                cluster, unsafeBackup, CLOCK);
+
+        Throwable failure = Assert.assertThrows(
+                IOException.class, () -> unsafe.restore(1L, null));
+
+        Assert.assertTrue(failure.getMessage().contains("overlap"));
+        Assert.assertEquals(1, cluster.stopCount());
+        Assert.assertTrue(cluster.isRunning());
+        Assert.assertFalse(Files.exists(unsafeBackup));
+    }
+
+    @Test
+    public void testStopFailureDoesNotClaimCompleteRollbackCopy()
+                                                                 throws Exception {
+        Path backup = this.temporary.newFolder("stop-failure").toPath();
+        FakeHstoreCluster cluster = new FakeHstoreCluster(
+                this.temporary.newFolder("stop-failure-cluster").toPath());
+        HstoreColdSnapshot snapshot = new HstoreColdSnapshot(
+                cluster, backup, CLOCK);
+        snapshot.backup();
+        cluster.failStopAt(2);
+
+        Throwable failure = Assert.assertThrows(
+                IOException.class, () -> snapshot.restore(1L, null));
+
+        Assert.assertTrue(failure.getMessage()
+                                 .contains("No complete rollback copy"));
+        Assert.assertFalse(failure.getMessage()
+                                  .contains("Rollback copy: "));
+        Assert.assertTrue(cluster.isRunning());
+    }
+
+    @Test
+    public void testHoldsRepositoryLockThroughMaintenance() throws Exception {
+        Path backup = this.temporary.newFolder("restore-lock").toPath();
+        FakeHstoreCluster cluster = new FakeHstoreCluster(
+                this.temporary.newFolder("restore-lock-cluster").toPath());
+        HstoreColdSnapshot snapshot = new HstoreColdSnapshot(
+                cluster, backup, CLOCK);
+        snapshot.backup();
+        AtomicBoolean repositoryLockAvailable = new AtomicBoolean();
+        cluster.beforeStop(() -> {
+            try (SnapshotRepository concurrent =
+                         new SnapshotRepository(backup, "hugegraph")) {
+                concurrent.lock();
+                repositoryLockAvailable.set(true);
+            } catch (Exception ignored) {
+                // Expected while restore still owns the repository lock.
+            }
+        });
+
+        snapshot.restore(1L, null);
+
+        Assert.assertFalse(repositoryLockAvailable.get());
+    }
+
+    @Test
+    public void testRestoreRejectsConcurrentClusterMaintenance()
+                                                                throws Exception {
+        Path backup = this.temporary.newFolder("restore-busy").toPath();
+        FakeHstoreCluster cluster = new FakeHstoreCluster(
+                this.temporary.newFolder("restore-busy-cluster").toPath());
+        HstoreColdSnapshot snapshot = new HstoreColdSnapshot(
+                cluster, backup, CLOCK);
+        snapshot.backup();
+
+        try (HstoreClusterLock lock =
+                     new HstoreClusterLock(cluster.nodes())) {
+            Throwable failure = Assert.assertThrows(
+                    IOException.class, () -> snapshot.restore(1L, null));
+            Assert.assertTrue(failure.getMessage().contains("already used"));
+            Assert.assertEquals(1, cluster.stopCount());
+            Assert.assertTrue(cluster.isRunning());
+        }
     }
 
     private void write(Path directory, String name, String value)

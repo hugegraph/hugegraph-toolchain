@@ -25,6 +25,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -69,152 +70,179 @@ public class HstoreColdSnapshot {
     public SnapshotManifest backup() throws Exception {
         String graph = this.cluster.graph();
         List<HstoreClusterNode> nodes = this.validatedNodes();
-        HstoreClusterTopology topology = this.cluster.captureTopology();
-        if (topology == null) {
-            throw new IOException("Cluster topology capture is empty");
-        }
-        this.requireDataDirectories(nodes);
-        Files.createDirectories(this.backupDirectory);
-        Path work = this.backupDirectory.resolve(WORK_DIRECTORY);
-        Files.createDirectories(work);
-        Path staging = Files.createTempDirectory(
-                work, "backup-");
-        SnapshotManifest manifest = null;
-        Exception failure = null;
-        boolean maintenanceAttempted = false;
-        try (SnapshotRepository repository =
-                     new SnapshotRepository(this.backupDirectory, graph)) {
-            repository.lock();
-            maintenanceAttempted = true;
-            this.cluster.stopAll();
-            for (HstoreClusterNode node : nodes) {
-                FileTree.copyDirectory(
-                        node.dataDirectory(),
-                        staging.resolve(NODES_DIRECTORY)
-                               .resolve(node.service()));
-            }
-            this.writeMetadata(staging, graph, nodes, topology);
-            manifest = repository.backup(
-                    staging, SnapshotMode.FULL, 0, this.clock);
-            if (!repository.verify(manifest)) {
-                throw new IOException(
-                        "Published snapshot could not be verified");
-            }
-        } catch (Exception e) {
-            failure = e;
-        }
+        this.validateStoragePaths(nodes, graph);
 
-        Exception restartFailure = null;
-        if (maintenanceAttempted) {
-            try {
-                this.cluster.startAll();
+        try (HstoreClusterLock clusterLock =
+                     new HstoreClusterLock(nodes)) {
+            this.requireDataDirectories(nodes);
+            HstoreClusterTopology topology = this.cluster.captureTopology();
+            if (topology == null) {
+                throw new IOException("Cluster topology capture is empty");
+            }
+            Instant topologyCapturedAt = this.clock.instant();
+
+            SnapshotManifest manifest = null;
+            Exception failure = null;
+            Exception restartFailure = null;
+            boolean maintenanceAttempted = false;
+            Path staging = null;
+            try (SnapshotRepository repository =
+                         new SnapshotRepository(this.backupDirectory, graph)) {
+                repository.lock();
+                Files.createDirectories(this.backupDirectory);
+                Path work = this.backupDirectory.resolve(WORK_DIRECTORY);
+                Files.createDirectories(work);
+                staging = Files.createTempDirectory(work, "backup-");
+                try {
+                    maintenanceAttempted = true;
+                    this.cluster.stopAll();
+                    for (HstoreClusterNode node : nodes) {
+                        FileTree.copyDirectory(
+                                node.dataDirectory(),
+                                staging.resolve(NODES_DIRECTORY)
+                                       .resolve(node.service()));
+                    }
+                    this.writeMetadata(staging, graph, nodes, topology,
+                                       topologyCapturedAt);
+                    // The repository hashes every object while writing it.
+                    // Restore performs another full verification before it
+                    // changes any live data.
+                    manifest = repository.backup(
+                            staging, SnapshotMode.FULL, 0, this.clock);
+                } catch (Exception e) {
+                    failure = e;
+                }
+                if (maintenanceAttempted) {
+                    try {
+                        this.cluster.startAll();
+                    } catch (Exception e) {
+                        restartFailure = e;
+                    }
+                }
             } catch (Exception e) {
-                restartFailure = e;
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            } finally {
+                FileTree.deleteRecursivelyQuietly(staging);
             }
-        }
-        FileTree.deleteRecursivelyQuietly(staging);
 
-        if (failure != null) {
+            if (failure != null) {
+                if (restartFailure != null) {
+                    failure.addSuppressed(restartFailure);
+                }
+                if (manifest != null) {
+                    throw new IOException(
+                            "Snapshot version " + manifest.getVersion() +
+                            " was published, but the backup did not complete " +
+                            "cleanly", failure);
+                }
+                throw failure;
+            }
             if (restartFailure != null) {
-                failure.addSuppressed(restartFailure);
+                if (manifest != null) {
+                    throw new IOException(
+                            "Snapshot version " + manifest.getVersion() +
+                            " was published, but the cluster restart failed",
+                            restartFailure);
+                }
+                throw restartFailure;
             }
-            throw failure;
-        }
-        if (restartFailure != null) {
-            if (manifest != null) {
-                throw new IOException(
-                        "Snapshot version " + manifest.getVersion() +
-                        " was published, but the cluster restart failed",
-                        restartFailure);
+            if (manifest == null) {
+                throw new IOException("Snapshot backup produced no manifest");
             }
-            throw restartFailure;
+            return manifest;
         }
-        if (manifest == null) {
-            throw new IOException("Snapshot backup produced no manifest");
-        }
-        return manifest;
     }
 
     public HstoreRestoreResult restore(Long version, String backupId)
                                                                throws Exception {
         String graph = this.cluster.graph();
         List<HstoreClusterNode> targetNodes = this.validatedNodes();
-        Path work = this.backupDirectory.resolve(WORK_DIRECTORY);
-        Files.createDirectories(work);
-        Path staging = Files.createTempDirectory(work, "restore-");
-        SnapshotManifest manifest;
-        try (SnapshotRepository repository =
-                     new SnapshotRepository(this.backupDirectory, graph)) {
-            repository.lock();
-            manifest = repository.select(version, backupId);
-            if (!repository.verify(manifest)) {
-                throw new IOException(
-                        "Snapshot verification failed for version " +
-                        manifest.getVersion());
-            }
-            repository.materialize(manifest, staging);
-        } catch (Exception e) {
-            FileTree.deleteRecursivelyQuietly(staging);
-            throw e;
-        }
+        this.validateStoragePaths(targetNodes, graph);
 
-        try {
-            this.validateMaterializedMetadata(staging, graph, targetNodes);
-        } catch (Exception e) {
-            FileTree.deleteRecursivelyQuietly(staging);
-            throw e;
-        }
-
-        String safeBackupId = manifest.getBackupId()
-                                      .replaceAll("[^A-Za-z0-9._-]", "_");
-        Path rollbackDirectory = this.backupDirectory.resolve(
-                ROLLBACK_DIRECTORY).resolve(
-                "rollback-" + safeBackupId + "-" +
-                UUID.randomUUID().toString().substring(0, 8));
-        NodeDirectoryInstaller installer = new NodeDirectoryInstaller();
-        boolean maintenanceAttempted = false;
-        try {
-            maintenanceAttempted = true;
-            this.cluster.stopAll();
-            Path rollbackNodes = rollbackDirectory.resolve(NODES_DIRECTORY);
-            Files.createDirectories(rollbackNodes);
-            for (HstoreClusterNode node : targetNodes) {
-                FileTree.copyDirectory(
-                        node.dataDirectory(),
-                        rollbackNodes.resolve(node.service()));
-            }
-            for (HstoreClusterNode node : targetNodes) {
-                installer.prepare(
-                        staging.resolve(NODES_DIRECTORY)
-                               .resolve(node.service()),
-                        node.dataDirectory());
-            }
-            installer.commit();
-            this.cluster.startAll();
-            installer.finish();
-            return new HstoreRestoreResult(manifest, rollbackDirectory);
-        } catch (Exception failure) {
-            if (!maintenanceAttempted) {
-                throw failure;
-            }
-            String recovery;
+        try (HstoreClusterLock clusterLock =
+                     new HstoreClusterLock(targetNodes)) {
+            NodeDirectoryInstaller installer = new NodeDirectoryInstaller();
+            Path staging = null;
             try {
-                this.cluster.stopAll();
-                installer.rollback();
-                this.cluster.startAll();
-                recovery = "original data was restored and the cluster " +
-                           "restarted";
-            } catch (Exception recoveryFailure) {
-                failure.addSuppressed(recoveryFailure);
-                recovery = "automatic recovery failed and the cluster may " +
-                           "need manual recovery";
+                try (SnapshotRepository repository =
+                             new SnapshotRepository(this.backupDirectory,
+                                                    graph)) {
+                    repository.lock();
+                    Files.createDirectories(this.backupDirectory);
+                    Path work = this.backupDirectory.resolve(WORK_DIRECTORY);
+                    Files.createDirectories(work);
+                    staging = Files.createTempDirectory(work, "restore-");
+                    SnapshotManifest manifest = repository.select(
+                            version, backupId);
+                    if (!repository.verify(manifest)) {
+                        throw new IOException(
+                                "Snapshot verification failed for version " +
+                                manifest.getVersion());
+                    }
+                    repository.materialize(manifest, staging);
+                    this.validateMaterializedMetadata(
+                            staging, graph, targetNodes);
+                    // Prepare replacements before stopping the cluster so
+                    // validation and POSIX metadata failures cost no downtime.
+                    for (HstoreClusterNode node : targetNodes) {
+                        installer.prepare(
+                                staging.resolve(NODES_DIRECTORY)
+                                       .resolve(node.service()),
+                                node.dataDirectory());
+                    }
+
+                    String safeBackupId = manifest.getBackupId().replaceAll(
+                            "[^A-Za-z0-9._-]", "_");
+                    Path rollbackDirectory = this.backupDirectory.resolve(
+                            ROLLBACK_DIRECTORY).resolve(
+                            "rollback-" + safeBackupId + "-" +
+                            UUID.randomUUID().toString().substring(0, 8));
+                    boolean rollbackComplete = false;
+                    try {
+                        this.cluster.stopAll();
+                        Path rollbackNodes = rollbackDirectory.resolve(
+                                NODES_DIRECTORY);
+                        Files.createDirectories(rollbackNodes);
+                        for (HstoreClusterNode node : targetNodes) {
+                            FileTree.copyDirectory(
+                                    node.dataDirectory(),
+                                    rollbackNodes.resolve(node.service()));
+                        }
+                        rollbackComplete = true;
+                        installer.commit();
+                        this.cluster.startAll();
+                        installer.finish();
+                        return new HstoreRestoreResult(
+                                manifest, rollbackDirectory);
+                    } catch (Exception failure) {
+                        String recovery;
+                        try {
+                            this.cluster.stopAll();
+                            installer.rollback();
+                            this.cluster.startAll();
+                            recovery = "original data was restored and the " +
+                                       "cluster restarted";
+                        } catch (Exception recoveryFailure) {
+                            failure.addSuppressed(recoveryFailure);
+                            recovery = "automatic recovery failed and the " +
+                                       "cluster may need manual recovery";
+                        }
+                        String rollback = rollbackComplete ?
+                                "Rollback copy: " + rollbackDirectory :
+                                "No complete rollback copy was created";
+                        throw new IOException(
+                                "HStore restore failed; " + recovery + ". " +
+                                rollback, failure);
+                    }
+                }
+            } finally {
+                installer.close();
+                FileTree.deleteRecursivelyQuietly(staging);
             }
-            throw new IOException(
-                    "HStore restore failed; " + recovery +
-                    ". Rollback copy: " + rollbackDirectory, failure);
-        } finally {
-            installer.close();
-            FileTree.deleteRecursivelyQuietly(staging);
         }
     }
 
@@ -274,13 +302,52 @@ public class HstoreColdSnapshot {
         }
     }
 
+    private void validateStoragePaths(List<HstoreClusterNode> nodes,
+                                      String graph) throws IOException {
+        List<Path> storagePaths = List.of(
+                this.backupDirectory.resolve(graph),
+                this.backupDirectory.resolve(WORK_DIRECTORY),
+                this.backupDirectory.resolve(ROLLBACK_DIRECTORY));
+        for (Path storagePath : storagePaths) {
+            Path canonicalStorage;
+            try {
+                canonicalStorage = HstorePaths.canonicalize(storagePath);
+            } catch (IOException e) {
+                throw new IOException(
+                        "Unable to resolve backup storage path: " +
+                        storagePath, e);
+            }
+            for (HstoreClusterNode node : nodes) {
+                Path canonicalNode;
+                try {
+                    canonicalNode = HstorePaths.canonicalize(
+                            node.dataDirectory());
+                } catch (IOException e) {
+                    throw new IOException(
+                            "Unable to resolve data directory for " +
+                            node.service() + ": " + node.dataDirectory(), e);
+                }
+                if (HstorePaths.overlaps(canonicalStorage, canonicalNode)) {
+                    throw new IOException(
+                            "Backup storage path overlaps cluster data " +
+                            "directory: " + storagePath + " <-> " +
+                            node.dataDirectory());
+                }
+            }
+        }
+    }
+
     private void writeMetadata(Path staging, String graph,
                                List<HstoreClusterNode> nodes,
-                               HstoreClusterTopology topology)
+                               HstoreClusterTopology topology,
+                               Instant topologyCapturedAt)
                                                            throws IOException {
         HstoreSnapshotMetadata metadata = new HstoreSnapshotMetadata();
         metadata.setGraph(graph);
         metadata.setCapturedAt(this.clock.instant().toString());
+        metadata.setTopologyPhase(
+                HstoreSnapshotMetadata.TOPOLOGY_PHASE_PRE_STOP);
+        metadata.setTopologyCapturedAt(topologyCapturedAt.toString());
         metadata.setTopology(topology);
         List<HstoreSnapshotMetadata.Node> metadataNodes = new ArrayList<>();
         for (HstoreClusterNode node : nodes) {
@@ -344,6 +411,13 @@ public class HstoreColdSnapshot {
             metadata.getTopology() == null) {
             throw new IOException(
                     "Snapshot metadata is missing capture metadata");
+        }
+        if (!HstoreSnapshotMetadata.TOPOLOGY_PHASE_PRE_STOP.equals(
+                metadata.getTopologyPhase()) ||
+            metadata.getTopologyCapturedAt() == null ||
+            metadata.getTopologyCapturedAt().trim().isEmpty()) {
+            throw new IOException(
+                    "Snapshot metadata is missing pre-stop topology metadata");
         }
         List<HstoreSnapshotMetadata.Node> metadataNodes =
                 metadata.getNodes();

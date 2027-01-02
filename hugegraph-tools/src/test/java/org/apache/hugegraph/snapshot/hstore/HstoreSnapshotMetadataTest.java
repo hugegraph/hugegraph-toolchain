@@ -41,6 +41,8 @@ public class HstoreSnapshotMetadataTest {
         HstoreSnapshotMetadata metadata = new HstoreSnapshotMetadata();
         metadata.setGraph("hugegraph");
         metadata.setCapturedAt("2027-01-01T00:00:00Z");
+        metadata.setTopologyPhase("pre-stop");
+        metadata.setTopologyCapturedAt("2027-01-01T00:00:00Z");
         metadata.setTopology(topology);
         HstoreSnapshotMetadata.Node node =
                 new HstoreSnapshotMetadata.Node();
@@ -59,6 +61,9 @@ public class HstoreSnapshotMetadataTest {
         Assert.assertEquals("hugegraph", restored.getGraph());
         Assert.assertEquals("2027-01-01T00:00:00Z",
                             restored.getCapturedAt());
+        Assert.assertEquals("pre-stop", restored.getTopologyPhase());
+        Assert.assertEquals("2027-01-01T00:00:00Z",
+                            restored.getTopologyCapturedAt());
         Assert.assertEquals(1, restored.getNodes().size());
         Assert.assertEquals("/data/pd",
                             restored.getNodes().get(0).getDataDirectory());

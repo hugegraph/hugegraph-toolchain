@@ -30,6 +30,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 
 import org.apache.hugegraph.driver.GraphManager;
@@ -84,9 +86,11 @@ public class HstoreColdSnapshotIT {
         HstoreColdSnapshot snapshot = new HstoreColdSnapshot(cluster, backup);
         cluster.startAll();
         try {
+            Map<String, Set<String>> schemaBefore;
             try (HugeClient client = this.client(server, graph)) {
                 seed(client, graph);
-                verifySchema(client);
+                schemaBefore = schemaSnapshot(client);
+                verifySchema(client, schemaBefore);
                 verify(client, 1);
             }
 
@@ -101,15 +105,18 @@ public class HstoreColdSnapshotIT {
             this.verifyMetadata(manifest, backup, graph);
 
             try (HugeClient client = this.client(server, graph)) {
+                verifySchema(client, schemaBefore);
                 verify(client, 1);
             }
             try (HugeClient client = this.client(server, graph)) {
                 mutate(client);
+                verifySchema(client, schemaBefore);
                 verify(client, 2);
             }
             SnapshotManifest afterDelete = snapshot.backup();
             Assert.assertTrue(afterDelete.getVersion() > version);
             try (HugeClient client = this.client(server, graph)) {
+                verifySchema(client, schemaBefore);
                 verify(client, 2);
             }
 
@@ -124,6 +131,7 @@ public class HstoreColdSnapshotIT {
                                 () -> corrupt.restore(
                                         afterDelete.getVersion(), null));
             try (HugeClient client = this.client(server, graph)) {
+                verifySchema(client, schemaBefore);
                 verify(client, 2);
             }
 
@@ -134,7 +142,7 @@ public class HstoreColdSnapshotIT {
             Assert.assertTrue(Files.isDirectory(
                     afterDeleteResult.getRollbackDirectory()));
             try (HugeClient client = this.client(server, graph)) {
-                verifySchema(client);
+                verifySchema(client, schemaBefore);
                 verify(client, 2);
             }
 
@@ -145,7 +153,7 @@ public class HstoreColdSnapshotIT {
             Assert.assertTrue(Files.isDirectory(
                     baselineResult.getRollbackDirectory()));
             try (HugeClient client = this.client(server, graph)) {
-                verifySchema(client);
+                verifySchema(client, schemaBefore);
                 verify(client, 1);
             }
         } finally {
@@ -185,6 +193,8 @@ public class HstoreColdSnapshotIT {
                 inspect.resolve(HstoreColdSnapshot.METADATA_FILE).toFile(),
                 HstoreSnapshotMetadata.class);
         Assert.assertEquals(4, metadata.getNodes().size());
+        Assert.assertEquals("pre-stop", metadata.getTopologyPhase());
+        Assert.assertNotNull(metadata.getTopologyCapturedAt());
         Assert.assertNotNull(metadata.getTopology().getPdHealth());
         Assert.assertNotNull(metadata.getTopology().getPdMembers());
         Assert.assertNotNull(metadata.getTopology().getPdStores());
@@ -280,15 +290,42 @@ public class HstoreColdSnapshotIT {
         verify(client, 2);
     }
 
-    private static void verifySchema(HugeClient client) {
-        Assert.assertNotNull(client.schema().getPropertyKey("name"));
-        Assert.assertNotNull(client.schema().getPropertyKey("title"));
-        Assert.assertNotNull(client.schema().getPropertyKey("value"));
-        Assert.assertNotNull(client.schema().getPropertyKey("weight"));
-        Assert.assertNotNull(client.schema().getVertexLabel("person"));
-        Assert.assertNotNull(client.schema().getVertexLabel("memo"));
-        Assert.assertNotNull(client.schema().getEdgeLabel("knows"));
-        Assert.assertNotNull(client.schema().getEdgeLabel("links"));
+    private Map<String, Set<String>> schemaSnapshot(HugeClient client) {
+        SchemaManager schema = client.schema();
+        Map<String, Set<String>> result = new LinkedHashMap<>();
+        Set<String> propertyKeys = new TreeSet<>();
+        for (PropertyKey key : schema.getPropertyKeys()) {
+            propertyKeys.add(key.name());
+        }
+        result.put("propertyKeys", propertyKeys);
+        Set<String> vertexLabels = new TreeSet<>();
+        for (VertexLabel label : schema.getVertexLabels()) {
+            vertexLabels.add(label.name());
+        }
+        result.put("vertexLabels", vertexLabels);
+        Set<String> edgeLabels = new TreeSet<>();
+        for (EdgeLabel label : schema.getEdgeLabels()) {
+            edgeLabels.add(label.name());
+        }
+        result.put("edgeLabels", edgeLabels);
+        Set<String> indexLabels = new TreeSet<>();
+        for (IndexLabel label : schema.getIndexLabels()) {
+            indexLabels.add(label.name());
+        }
+        result.put("indexLabels", indexLabels);
+        return result;
+    }
+
+    private void verifySchema(HugeClient client,
+                              Map<String, Set<String>> expected) {
+        Assert.assertEquals(Set.of("name", "title", "value", "weight"),
+                            expected.get("propertyKeys"));
+        Assert.assertEquals(Set.of("person", "memo"),
+                            expected.get("vertexLabels"));
+        Assert.assertEquals(Set.of("knows", "links"),
+                            expected.get("edgeLabels"));
+        Assert.assertTrue(expected.get("indexLabels").isEmpty());
+        Assert.assertEquals(expected, schemaSnapshot(client));
     }
 
     private static void verify(HugeClient client, int version) {

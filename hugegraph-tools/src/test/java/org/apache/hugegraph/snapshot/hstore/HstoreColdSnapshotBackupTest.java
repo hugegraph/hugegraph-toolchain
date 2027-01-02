@@ -18,6 +18,7 @@
 package org.apache.hugegraph.snapshot.hstore;
 
 import java.io.IOException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -25,11 +26,13 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.hugegraph.snapshot.SnapshotManifest;
 import org.apache.hugegraph.snapshot.SnapshotMode;
 import org.apache.hugegraph.snapshot.SnapshotRepository;
 import org.apache.hugegraph.testutil.Assert;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -88,6 +91,9 @@ public class HstoreColdSnapshotBackupTest {
         Assert.assertEquals("cold", metadata.getConsistency());
         Assert.assertEquals("2027-01-01T05:00:00Z",
                             metadata.getCapturedAt());
+        Assert.assertEquals("pre-stop", metadata.getTopologyPhase());
+        Assert.assertEquals("2027-01-01T05:00:00Z",
+                            metadata.getTopologyCapturedAt());
         Assert.assertEquals(4, metadata.getNodes().size());
         Assert.assertEquals(3, metadata.getTopology().getPdStores()
                                                 .get("storeCount").asInt());
@@ -160,5 +166,89 @@ public class HstoreColdSnapshotBackupTest {
             Assert.assertTrue(repository.verify(
                     repository.readManifest(1)));
         }
+    }
+
+    @Test
+    public void testRejectsBackupDirectoryInsideNodeBeforeStopping()
+                                                                  throws Exception {
+        FakeHstoreCluster cluster = new FakeHstoreCluster(
+                this.temporary.newFolder("overlap-cluster").toPath());
+        Path backup = cluster.nodes().get(3).dataDirectory()
+                             .resolve("repository");
+        HstoreColdSnapshot snapshot = new HstoreColdSnapshot(
+                cluster, backup, CLOCK);
+
+        Throwable failure = Assert.assertThrows(
+                IOException.class, snapshot::backup);
+
+        Assert.assertTrue(failure.getMessage().contains("overlap"));
+        Assert.assertEquals(0, cluster.stopCount());
+        Assert.assertEquals(0, cluster.startCount());
+        Assert.assertTrue(cluster.isRunning());
+        Assert.assertFalse(Files.exists(backup));
+    }
+
+    @Test
+    public void testHoldsRepositoryLockThroughRestart() throws Exception {
+        Path backup = this.temporary.newFolder("backup-lock").toPath();
+        FakeHstoreCluster cluster = new FakeHstoreCluster(
+                this.temporary.newFolder("cluster-lock").toPath());
+        HstoreColdSnapshot snapshot = new HstoreColdSnapshot(
+                cluster, backup, CLOCK);
+        AtomicBoolean repositoryLockAvailable = new AtomicBoolean();
+        cluster.beforeStart(() -> {
+            try (SnapshotRepository concurrent =
+                         new SnapshotRepository(backup, "hugegraph")) {
+                concurrent.lock();
+                repositoryLockAvailable.set(true);
+            } catch (Exception ignored) {
+                // Expected while the backup still owns the repository lock.
+            }
+        });
+
+        snapshot.backup();
+
+        Assert.assertFalse(repositoryLockAvailable.get());
+    }
+
+    @Test
+    public void testRejectsConcurrentClusterMaintenance() throws Exception {
+        Path backup = this.temporary.newFolder("backup-busy").toPath();
+        FakeHstoreCluster cluster = new FakeHstoreCluster(
+                this.temporary.newFolder("cluster-busy").toPath());
+        HstoreColdSnapshot snapshot = new HstoreColdSnapshot(
+                cluster, backup, CLOCK);
+
+        try (HstoreClusterLock lock =
+                     new HstoreClusterLock(cluster.nodes())) {
+            Throwable failure = Assert.assertThrows(
+                    IOException.class, snapshot::backup);
+            Assert.assertTrue(failure.getMessage().contains("already used"));
+            Assert.assertEquals(0, cluster.stopCount());
+            Assert.assertTrue(cluster.isRunning());
+        }
+    }
+
+    @Test
+    public void testRejectsOverlapThroughSymlinkedAncestor() throws Exception {
+        Assume.assumeTrue(
+                "Symbolic links require a POSIX file system",
+                FileSystems.getDefault().supportedFileAttributeViews()
+                            .contains("posix"));
+        FakeHstoreCluster cluster = new FakeHstoreCluster(
+                this.temporary.newFolder("symlink-cluster").toPath());
+        Path store2 = cluster.nodes().get(3).dataDirectory();
+        Path alias = this.temporary.getRoot().toPath().resolve("store-alias");
+        Files.createSymbolicLink(alias, store2);
+        Path backup = alias.resolve("repository");
+        HstoreColdSnapshot snapshot = new HstoreColdSnapshot(
+                cluster, backup, CLOCK);
+
+        Throwable failure = Assert.assertThrows(
+                IOException.class, snapshot::backup);
+
+        Assert.assertTrue(failure.getMessage().contains("overlap"));
+        Assert.assertEquals(0, cluster.stopCount());
+        Assert.assertFalse(Files.exists(alias.resolve("repository")));
     }
 }

@@ -54,6 +54,7 @@ final class NodeDirectoryInstaller implements AutoCloseable {
                 "." + name + ".poc-restore-previous-" + id);
         try {
             FileTree.copyDirectory(staged, replacement);
+            FileTree.applyPosixMetadata(live, replacement);
         } catch (IOException | RuntimeException e) {
             FileTree.deleteRecursivelyQuietly(replacement);
             throw e;

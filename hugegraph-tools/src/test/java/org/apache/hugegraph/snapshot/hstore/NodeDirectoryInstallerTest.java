@@ -21,11 +21,18 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
+import java.nio.file.attribute.UserPrincipalLookupService;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.apache.hugegraph.testutil.Assert;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -108,6 +115,94 @@ public class NodeDirectoryInstallerTest {
             Assert.assertThrows(IOException.class,
                                 () -> installer.prepare(
                                         staged, parent.resolve("missing")));
+        }
+    }
+
+    @Test
+    public void testPreservesPosixDirectoryPermissionsAndOwnership()
+                                                                  throws Exception {
+        Assume.assumeTrue(
+                "POSIX file attributes are required",
+                java.nio.file.FileSystems.getDefault()
+                              .supportedFileAttributeViews().contains("posix"));
+        Path parent = this.temporary.newFolder("posix-nodes").toPath();
+        Path live = parent.resolve("node0");
+        Path nested = live.resolve("nested");
+        Path staged = this.temporary.newFolder("posix-staged").toPath();
+        this.write(live, "value.txt", "old");
+        this.write(live.resolve("nested"), "data.txt", "old-nested");
+        this.write(staged, "value.txt", "new");
+        this.write(staged.resolve("nested"), "data.txt", "new-nested");
+        Set<PosixFilePermission> rootPermissions =
+                PosixFilePermissions.fromString("rwxr-----");
+        Set<PosixFilePermission> nestedPermissions =
+                PosixFilePermissions.fromString("rwx--x---");
+        Set<PosixFilePermission> filePermissions =
+                PosixFilePermissions.fromString("rw-------");
+        Files.setPosixFilePermissions(live, rootPermissions);
+        Files.setPosixFilePermissions(nested, nestedPermissions);
+        Files.setPosixFilePermissions(live.resolve("value.txt"),
+                                      filePermissions);
+        UserPrincipal owner = Files.getOwner(live);
+        PosixFileAttributes liveAttrs = Files.readAttributes(
+                live, PosixFileAttributes.class);
+        UserPrincipal group = liveAttrs.group();
+
+        try (NodeDirectoryInstaller installer =
+                     new NodeDirectoryInstaller()) {
+            installer.prepare(staged, live);
+            installer.commit();
+
+            Assert.assertEquals(rootPermissions,
+                                Files.getPosixFilePermissions(live));
+            Assert.assertEquals(nestedPermissions,
+                                Files.getPosixFilePermissions(nested));
+            Assert.assertEquals(filePermissions,
+                                Files.getPosixFilePermissions(
+                                        live.resolve("value.txt")));
+            Assert.assertEquals(owner, Files.getOwner(live));
+            Assert.assertEquals(group, Files.readAttributes(
+                    live, PosixFileAttributes.class).group());
+            Assert.assertEquals(owner, Files.getOwner(nested));
+            Assert.assertEquals(group, Files.readAttributes(
+                    nested, PosixFileAttributes.class).group());
+        }
+    }
+
+    @Test
+    public void testPreservesDifferentPosixOwnerWhenPermitted()
+                                                              throws Exception {
+        Assume.assumeTrue(
+                "POSIX file attributes are required",
+                java.nio.file.FileSystems.getDefault()
+                              .supportedFileAttributeViews().contains("posix"));
+        Path parent = this.temporary.newFolder("posix-owner-nodes").toPath();
+        Path live = parent.resolve("node0");
+        Path staged = this.temporary.newFolder("posix-owner-staged").toPath();
+        this.write(live, "value.txt", "old");
+        this.write(staged, "value.txt", "new");
+        UserPrincipalLookupService lookup = live.getFileSystem()
+                                                .getUserPrincipalLookupService();
+        UserPrincipal other;
+        try {
+            other = lookup.lookupPrincipalByName("nobody");
+            Files.setOwner(live, other);
+            Files.setOwner(live.resolve("value.txt"), other);
+        } catch (Exception e) {
+            Assume.assumeTrue(
+                    "Changing file ownership requires a privileged POSIX " +
+                    "user and a 'nobody' principal", false);
+            return;
+        }
+
+        try (NodeDirectoryInstaller installer =
+                     new NodeDirectoryInstaller()) {
+            installer.prepare(staged, live);
+            installer.commit();
+
+            Assert.assertEquals(other, Files.getOwner(live));
+            Assert.assertEquals(other,
+                                Files.getOwner(live.resolve("value.txt")));
         }
     }
 
